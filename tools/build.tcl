@@ -18,15 +18,26 @@ proc script_root {} {
 set ROOT [script_root]
 proc Rp {args} { return [file join $::ROOT {*}$args] }
 
-# Payload root: the shared workspace r/ tree.
+# Payload root: the shared workspace .workspace/r tree.
 set R ""
-foreach cand {C:/src/r C:/src2/r} {
+set candidates {}
+if {[info exists ::env(WORKSPACE_HOME)] && $::env(WORKSPACE_HOME) ne ""} {
+    lappend candidates [file join $::env(WORKSPACE_HOME) r]
+}
+lappend candidates [file join [file dirname $ROOT] .workspace r]
+foreach cand $candidates {
     if {[file isdirectory [file join $cand tcltk]]} { set R $cand; break }
 }
-if {$R eq ""} { error "build.tcl: workspace payloads not found (C:/src/r, C:/src2/r)" }
+if {$R eq ""} { error "build.tcl: workspace payloads not found under WORKSPACE_HOME/r" }
 
 set TCLTK     [file join $R tcltk 9.0.3]
 set gcc       [file join $R msys2 ucrt64 bin gcc.exe]
+
+# gcc needs its own bin directory on PATH to find cc1 and its DLLs; invoked by
+# absolute path from a clean shell it exits 1 with no output at all. The old
+# C:\src environment arranged this ambiently; after the .workspace migration, arrange it
+# here so the build works from any shell.
+set ::env(PATH) "[file nativename [file join $R msys2 ucrt64 bin]];$::env(PATH)"
 set strip     [file join $R msys2 ucrt64 bin strip.exe]
 set tclshs    [file join $TCLTK tcl9s bin tclsh90s.exe]
 set inc       [file join $TCLTK tcl9 include]
