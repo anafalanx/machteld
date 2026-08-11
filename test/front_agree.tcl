@@ -232,7 +232,285 @@ foreach a $ws b $ms { if {$a ne $b} { incr sbad ; if {$sbad < 4} { puts "  works
 if {[llength $ws] != [llength $ms]} { incr sbad }
 puts [format "scout table      : %d lines, %s" [llength $ws] [expr {$sbad ? "$sbad DIFFER" : "identical"}]]
 
-if {[llength $differ] || [llength $mine_refused] || [llength $pbad] || $ptotal < 20 || $vbad || $sbad} {
+# --- cdirs: the first command that must NOT agree with workspace.exe ----------------------
+#
+# EVERY OTHER ENTRY IN THIS FILE ASSERTS EQUALITY. This one asserts a SUPERSET
+# WITH A NAMED CAUSE, and it is asserted on TWO subjects because either one alone
+# is satisfiable by a defect:
+#
+#   C:/src        -- no non-surrogate reparse point exists in it, so the two veto
+#                    rules coincide and the lists must be EQUAL BOTH WAYS. This is
+#                    the BOUND. A walker that descended junctions satisfies every
+#                    superset clause below and fails only here.
+#   %USERPROFILE% -- OneDrive at depth 1, tag 0x9000701a, surrogate bit clear. workspace.exe
+#                    stops; machteld descends. This is the divergence, and it is
+#                    124,144 real local directories at full depth.
+#
+# WHY THE SUPERSET CLAUSE IS THE WEAKEST OF THE SIX, stated so nobody reads a
+# green line here as more than it is: `workspace.exe subset-of mt` survives over-listing,
+# fabrication, a vanished divergence and a wrong attribution alike. The bound
+# (equality on C:/src), the non-emptiness clause, the identical-spelling clause
+# and the external existence probe are what carry the claim.
+#
+# workspace.exe's LIST IS READ FROM A FILE, NEVER FROM CAPTURED STDOUT. `workspace cdirs --stdout`
+# through `run` is capped at 1 MiB (src/proc.c: `size_t cap = 1u << 20`) and
+# truncates in SILENCE -- measured on this machine, --max-depth 6 printed 16,817
+# lines and `run` returned 16,423, exit 0, `truncated` set to `out`. The 394 lost
+# lines come back as 394 extras attributable to nothing, and TRUNCATION MAKES A
+# SUPERSET GATE PASS HARDER, which is a gate strengthened by its own bug. The
+# count is cross-checked against workspace.exe's own stats line as well, so a short file is
+# caught even coming off disk.
+set CDIRS_DEEP [expr {[lsearch -exact $argv --deep] >= 0}]
+set CDIRS_T0 [clock seconds]
+set MTEXE [info nameofexecutable]
+set CDTMP [string map {\\ /} $env(TEMP)]
+
+proc cdirsW {wexe root cap} {
+    set out [file join $::CDTMP wcd_[pid]_[clock clicks].txt]
+    set a [list cdirs --root [file nativename $root] --out [file nativename $out] --quiet]
+    if {$cap ne ""} { lappend a --max-depth $cap }
+    set r [run -timeout 900s -- $wexe {*}$a]
+    if {[dict get $r exit] != 0} { error "workspace cdirs failed: [dict get $r err]" }
+    set claimed -1
+    regexp {cdirs:\s+(\d+)\s+directories} [dict get $r out] -> claimed
+    set fh [open $out r] ; fconfigure $fh -encoding utf-8
+    set text [read $fh] ; close $fh
+    file delete -force $out $out.errors.txt
+    set l {}
+    foreach line [split [string map {\r\n \n} [string trimright $text]] \n] {
+        if {$line ne ""} { lappend l [string map {\\ /} $line] }
+    }
+    return [list $l $claimed [dict get $r truncated]]
+}
+
+# machteld's list comes off disk too, for symmetry -- but its COUNT and its
+# attribution rows come from the `-json` report, which is the command under test
+# describing its own run. That is not circular: clause A below is what stops the
+# report explaining away anything workspace.exe found, since a report cannot conjure a
+# directory into a list it is not in.
+proc cdirsMt {mt root cap} {
+    set out [file join $::CDTMP mtcd_[pid]_[clock clicks].txt]
+    set a [list front cdirs $root -out $out -json]
+    if {$cap ne ""} { lappend a -depth $cap }
+    set r [run -timeout 900s -- $mt {*}$a]
+    if {[dict get $r exit] != 0} { error "mt cdirs failed: [dict get $r err]" }
+    set rep [json decode [dict get $r out]]
+    set fh [open $out r] ; fconfigure $fh -encoding utf-8
+    set text [read $fh] ; close $fh
+    file delete -force $out [file rootname $out].json
+    set l {}
+    foreach line [split [string map {\r\n \n} [string trimright $text]] \n] {
+        if {$line ne ""} { lappend l $line }
+    }
+    return [list $l $rep]
+}
+
+# PREFIX CONTAINMENT WITHOUT `string match`. This home tree contains
+# `C:/Users/owner/drive/[19] folder`, so a path used as a glob PATTERN is a bug
+# that only fires on one machine's data -- and fires as a false pass, since the
+# bracket expression simply fails to match.
+proc cdirsUnder {prefix path} {
+    return [string equal -nocase -length [string length $prefix] $prefix $path]
+}
+
+proc cdirsCompare {label wexe mt root cap expectEqual} {
+    lassign [cdirsW $wexe $root $cap] wl wclaim wtrunc
+    lassign [cdirsMt $mt $root $cap] ml rep
+
+    set bad 0
+    # THE ORACLE IS CHECKED BEFORE IT IS BELIEVED.
+    if {$wtrunc ne ""} { puts "  workspace.exe's stats capture was TRUNCATED ($wtrunc)" ; incr bad }
+    if {$wclaim >= 0 && $wclaim != [llength $wl]} {
+        puts "  workspace.exe wrote [llength $wl] lines but claims $wclaim -- short file" ; incr bad
+    }
+    if {[dict get $rep dirs] != [llength $ml]} {
+        puts "  mt wrote [llength $ml] lines but reports [dict get $rep dirs] -- short file" ; incr bad
+    }
+
+    set wset {} ; foreach p $wl { dict set wset [string tolower $p] $p }
+    set mset {} ; foreach p $ml { dict set mset [string tolower $p] $p }
+    # E: MULTIPLICITY. A set difference cannot see a duplicate; `glob -- * .*`
+    # once walked every dot-directory twice, overcounted by 77%, and terminated
+    # normally.
+    set wdup [expr {[llength $wl] - [dict size $wset]}]
+    set mdup [expr {[llength $ml] - [dict size $mset]}]
+    if {$wdup || $mdup} { puts "  duplicates: workspace $wdup, mt $mdup" ; incr bad }
+
+    set onlyw {} ; set churn 0
+    foreach k [dict keys $wset] {
+        if {[dict exists $mset $k]} continue
+        set p [dict get $wset $k]
+        # CHURN IS NOT A MISS, and the discriminator is EXTERNAL. workspace.exe walks first
+        # and machteld second; a directory deleted in between is in workspace.exe's list and
+        # not in machteld's, and that is not a defect. Tcl's own stat answers,
+        # not either walker -- and it is reported OUT LOUD, because a green run
+        # that leaned on this exception is a run with a narrower claim.
+        if {![file isdirectory $p]} { incr churn } else { lappend onlyw $p }
+    }
+    if {$churn} { puts "  $churn path(s) workspace.exe saw are gone from disk (churn, not a miss)" }
+
+    # A: THE SUPERSET.
+    if {[llength $onlyw]} {
+        puts "  MISSED [llength $onlyw] director[expr {[llength $onlyw]==1?{y}:{ies}}]\
+workspace.exe found: [lrange $onlyw 0 5]"
+        incr bad
+    }
+
+    # D: THE SPELLING of everything both found. Case-insensitive membership is
+    # the right identity on NTFS and it HIDES name mangling -- CP_ACP in place of
+    # CP_UTF8 turns two distinct names into the same bytes -- so this is a
+    # separate clause rather than part of the set comparison.
+    set spell 0
+    foreach k [dict keys $wset] {
+        if {![dict exists $mset $k]} continue
+        if {[dict get $wset $k] ne [dict get $mset $k]} {
+            if {$spell < 3} { catch {puts "  spelling: workspace [dict get $wset $k] / mt [dict get $mset $k]"} }
+            incr spell
+        }
+    }
+    if {$spell} { puts "  $spell shared path(s) spelled differently" ; incr bad }
+
+    set extra {}
+    foreach k [dict keys $mset] { if {![dict exists $wset $k]} { lappend extra [dict get $mset $k] } }
+
+    if {$expectEqual} {
+        # F: THE BOUND. On a tree with no non-surrogate reparse point the two
+        # rules coincide, so a superset here is over-listing and nothing else.
+        #
+        # CHURN IS EXEMPTED IN BOTH DIRECTIONS, which it was not. The `onlyw`
+        # side above has a `file isdirectory` filter and the divergence branch
+        # below has a `ctime` one, but the BOUND -- the clause this file calls
+        # the one that carries the whole claim -- had neither. workspace.exe walks first and
+        # machteld second, so a directory CREATED in between is machteld-only and
+        # is not over-listing; `C:/src` is an active build tree and its count was
+        # observed moving 21841 -> 21804 -> 21841 across three runs minutes
+        # apart. Reported out loud, because a green run that leaned on this
+        # exemption is a run with a narrower claim.
+        set born 0 ; set over {}
+        foreach p $extra {
+            if {![catch {file stat $p st}] && $st(ctime) >= $::CDIRS_T0} { incr born ; continue }
+            lappend over $p
+        }
+        if {$born} { puts "  $born path(s) created after workspace.exe's walk began (churn, not over-listing)" }
+        set extra $over
+        if {[llength $extra]} {
+            puts "  OVER-LISTED [llength $extra] on a tree where the two rules coincide:\
+[lrange $extra 0 5]"
+            incr bad
+        }
+        puts [format "%-17s: workspace %d, mt %d, equal both ways%s" $label \
+                  [llength $wl] [llength $ml] [expr {$bad ? " -- $bad PROBLEM(S)" : ""}]]
+        return [list $bad {}]
+    }
+
+    # B: THE DIVERGENCE MUST ACTUALLY BE UNDER TEST. A gate that goes quiet when
+    # OneDrive is unmounted has emptied itself, which is the exact shape gate 8
+    # in the suite was rewritten to avoid.
+    if {![llength $extra]} {
+        puts "  NO EXTRAS AT ALL under $root -- the divergence is not being exercised."
+        puts "  (no non-surrogate reparse point in reach? say so and pick another subject;"
+        puts "   a silent pass here is the gate emptying itself.)"
+        incr bad
+    }
+
+    # C: EVERY EXTRA ATTRIBUTABLE TO A ROW MACHTELD ITSELF PUBLISHED. The
+    # `entered` rows come from the same walk cdirs performed, so this is machteld
+    # explaining itself -- and clause A is what stops that being circular, since
+    # nothing it says can explain away a directory workspace.exe found and machteld did not.
+    #
+    # BUT "MACHTELD EXPLAINING ITSELF" IS ONLY A CHECK IF THE EXPLANATION CAN BE
+    # WRONG, and it could not be. Measured by breaking it: with the `entered`
+    # rows changed to name `[file dirname $path]`, the report attributed all
+    # 14,625 extras to `C:/Users/owner` -- the walk root itself -- and this file
+    # went FULLY GREEN, printing `all below 1 disclosed non-surrogate root(s)`.
+    # A row naming an ancestor of everything makes the clause unconditionally
+    # true, and the summary printed only the COUNT of gates, so a human reading
+    # it could not tell. Two answers, both mechanical:
+    #
+    #   the gate must lie STRICTLY BELOW the walk root -- a row naming the root
+    #   or an ancestor of it explains nothing; and
+    #
+    #   workspace.exe must have listed NOTHING under it. That is what "workspace.exe stopped here" MEANS,
+    #   and it is the property the whole attribution rests on. Measured today: workspace.exe
+    #   lists `C:/Users/owner/OneDrive` itself and zero paths below it.
+    #
+    # The paths are printed as well, so the line a human reads names the places
+    # rather than counting them -- which is this command's own doctrine applied
+    # to its gate.
+    set gates {} ; set rootpre "[string trimright $root /]/"
+    foreach e [dict get $rep entered] {
+        if {[dict get $e surrogate] != 0} continue
+        set gp [dict get $e path]
+        if {![cdirsUnder $rootpre "$gp/"] || [string equal -nocase $gp [string trimright $root /]]} {
+            puts "  DISCLOSED ROW IS NOT BELOW THE WALK ROOT: $gp -- it explains nothing"
+            incr bad ; continue
+        }
+        set wunder 0
+        foreach k [dict keys $wset] { if {[cdirsUnder "[string tolower $gp]/" $k]} { incr wunder } }
+        if {$wunder} {
+            puts "  workspace.exe listed $wunder path(s) BELOW $gp -- it did not stop there,\
+so it cannot account for machteld's extras"
+            incr bad ; continue
+        }
+        lappend gates "$gp/"
+    }
+    set unattr {} ; set newborn 0
+    foreach p $extra {
+        set ok 0
+        foreach g $gates { if {[cdirsUnder $g $p]} { set ok 1 ; break } }
+        if {$ok} continue
+        # A NEW directory is churn in the other direction: created after workspace.exe's walk
+        # began, so workspace.exe never had a chance to list it.
+        if {![catch {file stat $p st}] && $st(ctime) >= $::CDIRS_T0} { incr newborn ; continue }
+        lappend unattr $p
+    }
+    if {$newborn} { puts "  $newborn extra(s) created after workspace.exe's walk began (churn)" }
+    if {[llength $unattr]} {
+        puts "  [llength $unattr] extra(s) attributable to NOTHING: [lrange $unattr 0 5]"
+        incr bad
+    }
+    puts [format "%-17s: workspace %d, mt %d, +%d extra, all below %d disclosed non-surrogate root(s)%s" \
+              $label [llength $wl] [llength $ml] [llength $extra] [llength $gates] \
+              [expr {$bad ? " -- $bad PROBLEM(S)" : ""}]]
+    # NAMED, NOT COUNTED -- the doctrine this command is built on, applied to the
+    # line that reports on it. `1 disclosed root` is exactly the sentence that
+    # let an ancestor-of-everything through unnoticed.
+    foreach g $gates {
+        set n 0
+        foreach p $extra { if {[cdirsUnder $g $p]} { incr n } }
+        puts [format "                 : %s accounts for %d of them" [string trimright $g /] $n]
+    }
+    return [list $bad $extra]
+}
+
+set cbad 0
+# THE BOUND FIRST: if this fails, nothing the divergence subject says means
+# anything.
+lassign [cdirsCompare "cdirs C:/src" $wexe $MTEXE C:/src "" 1] b _
+incr cbad $b
+set cdhome [string map {\\ /} $env(USERPROFILE)]
+lassign [cdirsCompare "cdirs home" $wexe $MTEXE $cdhome \
+             [expr {$CDIRS_DEEP ? "" : 6}] 0] b cdextras
+incr cbad $b
+
+# THE EXTRAS EXIST. Everything above is set arithmetic between two walkers, and
+# would be equally satisfied by a walker that INVENTS paths -- a mis-joined
+# component, a stale buffer, a lexical prefix applied to the wrong parent. The
+# oracle here is Tcl's own stat: a third implementation, asked one path at a
+# time. EXHAUSTIVE RATHER THAN SAMPLED, because a sample is the shape that misses
+# the one bad name in two hundred thousand.
+set cdt0 [clock milliseconds]
+set cdphantom {}
+foreach p $cdextras { if {![file isdirectory $p]} { lappend cdphantom $p } }
+if {[llength $cdphantom]} {
+    catch {puts "  [llength $cdphantom] extra(s) DO NOT EXIST: [lrange $cdphantom 0 5]"}
+    incr cbad
+}
+puts [format "cdirs extras     : %d probed, %d phantom, %d ms%s" [llength $cdextras] \
+          [llength $cdphantom] [expr {[clock milliseconds] - $cdt0}] \
+          [expr {$CDIRS_DEEP ? "" : "  (--deep for the full walk)"}]]
+
+if {[llength $differ] || [llength $mine_refused] || [llength $pbad] || $ptotal < 20 || $vbad || $sbad || $cbad} {
     puts "DISAGREEMENT"
     exit 1
 }
