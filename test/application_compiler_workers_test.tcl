@@ -34,6 +34,8 @@ record .shop { label: text }
 worker .shop_by_id($q: .query) -> result<.shop,problem> =>
     sql_one<.shop>($q.database, 'SELECT label FROM shops WHERE id=?1', $q.id)
 export fn .read_shop($q: .query) -> result<.shop,problem> => await(start .shop_by_id($q))
+export fn .by_id($database: text, $id: text) -> result<.shop,problem> =>
+    .read_shop(make<.query>(id: $id, database: $database))
 distinct .code = text
 distinct .gain = binary64
 worker .exit_report($v: process_exit) -> result<process_exit,problem> => ok($v)
@@ -212,10 +214,13 @@ if {$mode eq "sibling"} {
 }
 if {$mode eq "sql"} {
     ::application::workers handle $owner apply [list {} {
-        set ::answer [::application::jobs::read_shop [dict create database [file join [pwd] observations.db] id 007]]
+        set file [file join [pwd] observations.db]
+        set supplied [::application::jobs::read_shop [dict create database $file id 007]]
+        set built [::application::jobs::by_id $file 007]
+        set ::answer [list $supplied $built]
     }]
     waitFor ::answer
-    assert [expr {$answer eq {ok {label West}}}] "typed SQL worker returned $answer"
+    assert [expr {$answer eq {{ok {label West}} {ok {label West}}}}] "typed SQL worker returned $answer"
     puts ok
     return
 }
