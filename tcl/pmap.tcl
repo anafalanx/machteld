@@ -101,15 +101,15 @@ proc ::machteld::pmap {args} {
     set out {}
     foreach r $replies {
         if {![dict exists $r ok] || ![dict get $r ok]} {
-            set msg  [expr {[dict exists $r msg] ? [dict get $r msg] : "item failed"}]
-            set code [expr {[dict exists $r code] ? [dict get $r code] : ""}]
+            set msg [dict getdef $r msg "item failed"]
+            set code [dict getdef $r code {}]
             # A handler that raised a plain `error` has errorcode NONE, which
             # nothing can trap on. Passing that through would hand back a code
             # that means nothing, so it becomes a pmap failure instead.
             if {$code eq "" || $code eq "NONE"} { Fail PMAP failed $msg }
             return -code error -errorcode $code $msg
         }
-        lappend out [expr {[dict exists $r result] ? [dict get $r result] : ""}]
+        lappend out [dict getdef $r result {}]
     }
     return $out
 }

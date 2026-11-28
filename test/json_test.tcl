@@ -56,6 +56,27 @@ check "encode escapes"          [expr {[json encode "a\"b\nc"] eq {"a\"b\nc"}}]
 check "a sentence stays a string"  [expr {[json encode "hello world"] eq {"hello world"}}]
 check "...and a real list does not" [expr {[json encode [list hello world]] eq {["hello","world"]}}]
 check "a real dict is an object"    [expr {[json encode [dict create a 1]] eq {{"a":1}}}]
+proc checkEmptyJsonValues {} {
+    set literal ""
+    set computed [string range abc 9 end]
+    foreach {source value} [list literal $literal computed $computed \
+            decoded-array [json decode {[]}] decoded-object [json decode {{}}]] {
+        check "empty $source at root and as an object member" [expr {
+            [json encode $value] eq {""} &&
+            [json encode -plain -dict [dict create name $value]] eq {{"name":""}}}]
+    }
+    # These operations can change the shared empty literal's representation.
+    # Verify the same value before and after each use as a container.
+    json encode -list $literal
+    check "empty text after list conversion" [expr {
+        [json encode [list $literal $computed]] eq {["",""]}}]
+    json encode -dict $literal
+    check "empty text after dict conversion" [expr {[json encode $literal] eq {""}}]
+    check "explicit empty containers keep their shapes" [expr {
+        [json encode -list $literal] eq {[]} && [json encode -dict $literal] eq {{}} &&
+        [json encode [dict create a [json value array {}] b [json value object {}]]] eq {{"a":[],"b":{}}}}]
+}
+checkEmptyJsonValues
 # `lseq` builds Tcl 9's other list representation; it is a list in every sense.
 check "an lseq value is an array"    [expr {[json encode [lseq 3]] eq {[0,1,2]}}]
 check "-dict and -list are exclusive" [expr {

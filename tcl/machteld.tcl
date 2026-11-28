@@ -350,12 +350,38 @@ proc ::machteld::_inside {parent child} {
     set child [_path_key $child]
     return [expr {$child eq $parent || [string first "$parent/" $child] == 0}]
 }
-proc ::machteld::_zip_entries {root {rel ""}} {
+
+# Zipfs can open a member by name even when a directory walk cannot reach
+# it. Verify the same flat member table that zipfs uses for lookups.
+proc ::machteld::_mounted_zip_entries {root} {
+    set prefix "[string trimright $root /]/"
+    set offset [string length $prefix]
+    set folded {}
     set out {}
-    set dir [expr {$rel eq "" ? $root : [file join $root $rel]}]
+    foreach path [zipfs list] {
+        if {[string first $prefix $path] != 0} continue
+        set name [string range $path $offset end]
+        if {![file isdirectory [file dirname $path]]} {
+            Fail PACK badvalue "archive member has a non-directory parent: $name"
+        }
+        set key [string tolower $name]
+        if {[dict exists $folded $key]} {
+            Fail PACK badvalue "archive member names differ only by case: [dict get $folded $key] and $name"
+        }
+        dict set folded $key $name
+        if {[file type $path] ne "directory"} { lappend out $path $name }
+    }
+    return $out
+}
+proc ::machteld::_zip_entries {root {rel ""}} {
+    if {$rel eq "" && [file system $root] eq "zipfs zip"} {
+        return [_mounted_zip_entries $root]
+    }
+    set out {}
+    set dir [file join $root $rel]
     foreach item [::machteld::_children $dir] {
         set name [file tail $item]
-        set zrel [expr {$rel eq "" ? $name : [file join $rel $name]}]
+        set zrel [file join $rel $name]
         if {[file type $item] eq "directory"} {
             lappend out {*}[::machteld::_zip_entries $root $zrel]
         } else {
@@ -715,7 +741,8 @@ proc ::machteld::_pack_plan {input {entryOverride ""} {selectionManifest ""}} {
         [string equal -nocase [file extension $input] ".dict"] && [catch {::machteld::EntryCheck $input}])}]
     set manifestSnapshot {}
     set metadata {}
-    set entry [expr {$entryOverride eq "" ? "main.tcl" : [_pack_relative $entryOverride]}]
+    set entry main.tcl
+    if {$entryOverride ne ""} { set entry [_pack_relative $entryOverride] }
     if {$project} {
         if {$selectionManifest eq ""} {
             set spec [_pack_manifest $input]
@@ -749,10 +776,12 @@ proc ::machteld::_pack_plan {input {entryOverride ""} {selectionManifest ""}} {
     if {$project && ![dict exists $records $entry]} {
         Fail PACK badvalue "pack: entry must appear in files with its on-disk spelling"
     }
-    set entryPath [expr {$single && !$project ? $input : [file join $sourceRoot $entry]}]
+    set entryPath [file join $sourceRoot $entry]
+    if {$single && !$project} { set entryPath $input }
     set entries {}; set inventory {}
     dict for {name record} $records {
-        set member [expr {$single && !$project ? "main.tcl" : $name}]
+        set member $name
+        if {$single && !$project} { set member main.tcl }
         if {[string equal -nocase [lindex [split $member /] 0] "machteld-inventory.dict"]} {
             Fail PACK badvalue "pack: machteld-inventory.dict is reserved"
         }

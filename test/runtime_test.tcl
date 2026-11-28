@@ -18,7 +18,7 @@ proc errcode_of {script} {
     return [dict get $options -errorcode]
 }
 proc result_of {reply} {
-    return [expr {[dict exists $reply result] ? [dict get $reply result] : ""}]
+    return [dict getdef $reply result {}]
 }
 
 # The expected version is DERIVED from src/machteld.h -- the same canonical
@@ -454,6 +454,13 @@ check "pmap returns plain ordered results" [expr {
 check "pmap round-trips non-ASCII text" [expr {
     [pmap [list [dict create op echo text $unicode_text]] -width 1 -timeout 30s -- $MT $WORKER]
         eq [list $unicode_text]}]
+set spellings {007 7 0x1F 1.50 1e3 { 12 } NaN}
+set requests [lmap value $spellings {dict create op echo text $value}]
+set rc [catch {pmap $requests -width 1 -timeout 30s -- $MT $WORKER} results]
+check "pmap preserves numeric-looking text results" [expr {!$rc && $results eq $spellings}]
+set rc [catch {pmap {{op reject message NaN code 007}} -width 1 -timeout 30s -- $MT $WORKER} msg opts]
+check "pmap preserves numeric-looking error messages and codes" [expr {
+    $rc && $msg eq "NaN" && [dict get $opts -errorcode] eq "007"}]
 set before [child list]
 check "pmap preserves worker error domain" [expr {
     [errcode_of [list pmap [list {op coded}] -width 1 -timeout 30s -- $MT $WORKER]]

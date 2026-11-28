@@ -232,9 +232,11 @@ dict/list/scalar values and keeps number text exact; JSON `null` maps to the
 empty Tcl string and booleans to integers, so those three values do not
 round-trip as distinct JSON types; duplicate object keys keep the last value;
 an escaped unpaired UTF-16 surrogate is a parse error - machteld does not
-manufacture replacement characters from broken input. `encode` follows a Tcl
-object's internal dict/list representation; `-dict` and `-list` force the
-container reading when needed; a scalar string that is exactly a JSON number
+manufacture replacement characters from broken input. `encode` emits empty
+Tcl text as `""` and otherwise follows the object's internal dict/list
+representation. Use `-dict` or `-list` for an empty outer container, or
+`json value object {}` and `json value array {}` for nested empty containers.
+A scalar string that is exactly a JSON number
 literal encodes as a number. Use `--` when an option-like scalar must be
 data: `json encode -- -dict` encodes the string `"-dict"`. The reader stands
 on the pinned yyjson core; the emitter's byte choices (lowercase `\u00xx`

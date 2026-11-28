@@ -59,6 +59,34 @@ try {
             [lsort [dict keys [dict get $inv files]]] eq [lsort $selected] && ![file exists [file join $root secret.txt]]}]
         check "hidden bytes and exact SHA-256 are recorded" [expr {
             [dict get $inv files .theme sha256] eq [hash file sha256 $asset] && [readBytes [file join $root .theme]] eq "data"}]
+
+        # Verify every mounted member even if directory traversal omits one.
+        # This uses an ordinary archive and hides only a directory-list result.
+        rename ::machteld::_children ::machteld::_allChildren
+        proc ::machteld::_children {directory} {
+            return [lsearch -all -inline -not -exact [_allChildren $directory] [file join $directory .theme]]
+        }
+        try {
+            set verified {}
+            ::machteld::ArchiveEntry $root {} verified
+            check "verification accounts for files independently of directory listings" [expr {
+                [lsort [dict keys $verified]] eq [lsort $selected]}]
+
+            set partialIndex [file join $work partial.dict]
+            dict unset inv files .theme
+            bytes $partialIndex [encoding convertto utf-8 $inv]
+            set incomplete [file join $work incomplete.machteld]
+            zipfs lmkzip $incomplete [list $entry main.tcl $asset .theme $partialIndex machteld-inventory.dict]
+            ::machteld::WithAppArchive $incomplete partialRoot {
+                set rc [catch {::machteld::ArchiveEntry $partialRoot} message options]
+                check "a mounted file omitted from both the listing and inventory is rejected" [expr {
+                    $rc == 1 && [dict get $options -errorcode] eq {MACHTELD ENTRY inventory} &&
+                    [string match {*unexpected member: .theme} $message]}]
+            }
+        } finally {
+            rename ::machteld::_children {}
+            rename ::machteld::_allChildren ::machteld::_children
+        }
     } finally {zipfs unmount packed}
     foreach {label files} {
         duplicate {main.tcl main.tcl} case-collision {main.tcl MAIN.TCL} traversal {main.tcl ../secret.txt}

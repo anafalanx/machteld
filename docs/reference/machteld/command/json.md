@@ -27,9 +27,10 @@ json children VALUE
 Plain `decode` accepts exactly one complete JSON value. `-typed` returns an
 opaque typed value carrying real JSON identity, with strict decoding.
 `-maxbytes` (typed only) sets the input byte limit, whose default is 16 MiB
-and hard cap is 64 MiB. `encode` uses a Tcl object's internal
-dict/list representation when available; `-dict` or `-list` forces the outer
-container interpretation and they are mutually exclusive; `-plain` refuses
+and hard cap is 64 MiB. `encode` emits empty Tcl text as the JSON string
+`""`. For other plain values it uses the Tcl object's internal dict/list
+representation when available. `-dict` or `-list` forces the outer container
+interpretation and they are mutually exclusive. `-plain` refuses
 typed values by name - it is the wire paths' guard. `--` ends option parsing
 so an option-shaped scalar can be encoded.
 
@@ -156,7 +157,11 @@ literal such as `-dict` that must be data.
 #### Results
 
 Returns compact valid JSON. Typed values anywhere in the tree are written
-with their real JSON types.
+with their real JSON types. A plain empty list or dictionary has the same Tcl
+text as an empty string and encodes as `""` by default. Use `-list` or `-dict`
+for an empty outer container. Inside another value, use `json value array {}`
+for `[]` and `json value object {}` for `{}`. Use `json decode -typed` to
+preserve these distinctions when re-encoding a JSON document.
 
 #### Errors
 

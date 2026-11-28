@@ -86,6 +86,14 @@ if {$argv eq {finish}} {exit 37}
 
     set bytes [binary decode hex 00ff100d0a00e59bbd]
     writeBytes [file join $source assets {catalogue data.bin}] $bytes
+    set alternate [file join $work alternate]
+    foreach name {007 7} {
+        writeScript [file join $alternate $name] "package require machteld\nputs $name\n"
+    }
+    set plan [::machteld::wrap $alternate --entry 007 --plan -o [file join $work alternate.exe]]
+    check "a numeric-looking entry selects its exact filename" [expr {[dict get $plan entry] eq "app/007"}]
+    set numericNames {007 7 1.50 003/item}
+    foreach name $numericNames { writeBytes [file join $source $name] $name }
     writeScript [file join $source lib demo pkgIndex.tcl] {
 package ifneeded catalogue 1 [list source [file join $dir catalogue.tcl]]
 }
@@ -106,6 +114,15 @@ puts [list [catalogueTitle] [binary encode hex $bytes] $refused]
 }
     host $caller 0 pack $source -o $archive
     file delete -force $source
+    host $caller 0 --check $archive
+    set mount [zipfs mount $archive names-[pid]]
+    try {
+        foreach name $numericNames {
+            set path [file join $mount $name]
+            check "archive preserves the name and contents of $name" [expr {
+                [file isfile $path] && [hash file sha256 $path] eq [hash sum sha256 $name]}]
+        }
+    } finally { zipfs unmount $mount }
     set digest [hash file sha256 $archive]
     set result [host $caller 0 $relative]
     check "directory archive loads its own package and reads its binary asset after source removal" \

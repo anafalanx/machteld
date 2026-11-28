@@ -731,10 +731,14 @@ static int json_quote_obj(Tcl_Interp *interp, Tcl_DString *out, Tcl_Obj *value) 
 
 static int json_emit(Tcl_Interp *interp, Tcl_Obj *v, Tcl_DString *out, int as_dict, int depth, int plainOnly);
 
-static int json_emit_list(Tcl_Interp *interp, Tcl_Obj *v, Tcl_DString *out, int depth, int plainOnly) {
+static int json_emit_list(Tcl_Interp *interp, Tcl_Obj *v, Tcl_DString *out, int depth, int plainOnly, int forced) {
     Tcl_Size n;
     Tcl_Obj **el;
     if (Tcl_ListObjGetElements(interp, v, &n, &el) != TCL_OK) return TCL_ERROR;
+    if (!forced && n == 0 && Tcl_GetString(v)[0] == '\0') {
+        Tcl_DStringAppend(out, "\"\"", 2);
+        return TCL_OK;
+    }
     Tcl_DStringAppend(out, "[", 1);
     for (Tcl_Size i = 0; i < n; i++) {
         if (i) Tcl_DStringAppend(out, ",", 1);
@@ -744,11 +748,16 @@ static int json_emit_list(Tcl_Interp *interp, Tcl_Obj *v, Tcl_DString *out, int 
     return TCL_OK;
 }
 
-static int json_emit_dict(Tcl_Interp *interp, Tcl_Obj *v, Tcl_DString *out, int depth, int plainOnly) {
+static int json_emit_dict(Tcl_Interp *interp, Tcl_Obj *v, Tcl_DString *out, int depth, int plainOnly, int forced) {
     Tcl_DictSearch s;
     Tcl_Obj *k, *val;
     int done;
     if (Tcl_DictObjFirst(interp, v, &s, &k, &val, &done) != TCL_OK) return TCL_ERROR;
+    if (!forced && done && Tcl_GetString(v)[0] == '\0') {
+        Tcl_DictObjDone(&s);
+        Tcl_DStringAppend(out, "\"\"", 2);
+        return TCL_OK;
+    }
     Tcl_DStringAppend(out, "{", 1);
     int first = 1;
     for (; !done; Tcl_DictObjNext(&s, &k, &val, &done)) {
@@ -779,9 +788,10 @@ static int json_emit_dict(Tcl_Interp *interp, Tcl_Obj *v, Tcl_DString *out, int 
  *
  * So the decision is the object's own current representation, which Tcl already
  * tracks: a dict is an object, a list is an array, anything else is a scalar.
- * `json decode` builds real dict and list objects, so a document round-trips
- * exactly; `dict create` and `list` do the same for a document built by hand.
- * -dict and -list force the reading when a value has no type of its own.
+ * The shared empty Tcl literal can acquire either container representation.
+ * Always emit empty text as a string unless the caller supplies a JSON type
+ * or forces the outer shape with -dict or -list. Inspect a container's text
+ * only when it has no elements, avoiding stringification of nested trees.
  *
  * The honest caveat, documented in the contract: Tcl converts representations
  * on demand, so calling `llength` on a plain string can leave it a list object
@@ -819,10 +829,8 @@ static int json_emit(Tcl_Interp *interp, Tcl_Obj *v, Tcl_DString *out, int as_di
         free(s);
         return TCL_OK;
     }
-    if (as_dict) return json_emit_dict(interp, v, out, depth, plainOnly);
-
-    if (json_dict_typed(v)) return json_emit_dict(interp, v, out, depth, plainOnly);
-    if (json_list_typed(v)) return json_emit_list(interp, v, out, depth, plainOnly);
+    if (as_dict || json_dict_typed(v)) return json_emit_dict(interp, v, out, depth, plainOnly, as_dict);
+    if (json_list_typed(v)) return json_emit_list(interp, v, out, depth, plainOnly, 0);
 
     Tcl_Size n;
     const char *s = Tcl_GetStringFromObj(v, &n);
@@ -1242,7 +1250,7 @@ static int JsonCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     Tcl_DString out;
     Tcl_DStringInit(&out);
     if (as_list) {
-        if (json_emit_list(interp, val, &out, 0, plainOnly) != TCL_OK) { Tcl_DStringFree(&out); return TCL_ERROR; }
+        if (json_emit_list(interp, val, &out, 0, plainOnly, 1) != TCL_OK) { Tcl_DStringFree(&out); return TCL_ERROR; }
         Tcl_SetObjResult(interp, Tcl_NewStringObj(Tcl_DStringValue(&out), Tcl_DStringLength(&out)));
         Tcl_DStringFree(&out);
         return TCL_OK;
