@@ -63,6 +63,22 @@ A renamed copy such as `notes.exe` runs an opted-in `notes.tcl` next to it when 
 
 Use `machteld.exe wrap app.dict -o FieldNotes.exe --gui` for a standalone Windows app. The executable always runs its own verified entry, even if a matching `.tcl` file is beside it. Arguments such as `--help` and `--docs` reach that entry. `app launch` adds an internal generation check when starting another instance. The full host carries the searchable offline manual. Wrapped executables carry their licenses and the app's selected assets.
 
+## Replacing a copy that runs
+
+A running `machteld.exe` can be renamed, and a new one can take its name, on a
+local disk and on a shared folder. Programs that run go on with the copy they
+started from; workers that they start with `app launch` run on the new one.
+Windows does not let a running executable be overwritten or, on a local disk,
+deleted. Rename it first and delete it when it has ended. On a shared folder the
+renamed file can be deleted at once.
+
+The executable reads its libraries from its own file when they are needed. A
+program that runs from a shared folder therefore needs that folder for as long
+as it runs.
+
+A wrapped program cannot be renamed or replaced while it runs, because its
+workers must start from the same bytes.
+
 ## Errors and lifetime
 
 Entry validation happens before evaluation. A missing or inconsistent archive inventory raises `MACHTELD ENTRY inventory`. File, encoding, entry declaration and version failures prevent startup. An archive remains pinned while one of its processes holds the generation. An ordinary new launch can open an updated archive while the old application finishes. The application owns the source files, per-user data paths and update policy. An inventory detects content changes and provides no publisher authentication.

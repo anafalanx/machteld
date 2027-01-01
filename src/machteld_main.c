@@ -1,5 +1,5 @@
 /* Windows console host for opted-in programs and the interactive REPL.
- * It requires a Unicode, static Tcl/Tk build so AppHook can self-mount zipfs. */
+ * It requires a Unicode, static Tcl/Tk build. */
 #undef USE_TCL_STUBS
 #include "tk.h"
 #define WIN32_LEAN_AND_MEAN
@@ -58,9 +58,9 @@ select_companion(void)
 #endif
 
 /*
- * _tmain -- console entry (wmain under -municode). Normalize argv[0], let
- * TclZipfs_AppHook self-mount the zip appended to this executable, then hand off to
- * Tcl_Main. argv[1..] reach the interpreter as $argv.
+ * _tmain -- console entry (wmain under -municode). Mount the zip appended to
+ * this executable, select what to run, then hand off to Tcl_Main. argv[1..]
+ * reach the interpreter as $argv.
  */
 int
 _tmain(
@@ -72,15 +72,9 @@ _tmain(
     setlocale(LC_ALL, "C");
 
 #ifdef MACHTELD_WRAPPED_APP
-    WCHAR image[32768];
-    DWORD length = GetModuleFileNameW(NULL, image, (DWORD)(sizeof(image) / sizeof(*image)));
-    if (!length || length >= sizeof(image) / sizeof(*image) ||
-            Machteld_PinWrappedImage(image) != TCL_OK) {
-        fprintf(stderr, "cannot pin wrapped executable (Windows error %lu)\n", GetLastError());
-        return 1;
-    }
-    argv[0] = image;
+    int wrapped = 1;
 #else
+    int wrapped = 0;
     if (argc >= 2 && _tcscmp(argv[1], _T("--machteld-wrapped-generation")) == 0) {
         fputs("wrapped application generation requires its original executable\n", stderr);
         return 1;
@@ -92,25 +86,19 @@ _tmain(
         }
     }
 
-#ifdef MACHTELD_WRAPPED_APP
-    /* Mount only our own image. An application argument is never a Tcl
-     * startup selector, even if this executable is missing its payload. */
     Tcl_FindExecutable(NULL);
-    if (Machteld_MountWrappedImage() != TCL_OK) {
-        fputs("cannot mount the pinned wrapped executable\n", stderr);
+    if (Machteld_MountImage(wrapped) != TCL_OK) {
+        fputs("the executable cannot be read or has lost its embedded runtime payload\n", stderr);
         return 1;
     }
-    int mount_argc = 1;
-    TCHAR *mount_words[] = {argv[0], NULL};
-    TCHAR **mount_argv = mount_words;
-    TclZipfs_AppHook(&mount_argc, &mount_argv);
+    /* The mount is there; this finds the script library and encodings in it. */
+    TclZipfs_AppHook(&argc, &argv);
+
+#ifdef MACHTELD_WRAPPED_APP
+    /* An application argument is never a Tcl startup selector. */
     Tcl_SetStartupScript(Tcl_NewStringObj("machteld-wrapped-entry", -1), "utf-8");
     Machteld_SetHostMode(MACHTELD_HOST_WRAPPED);
 #else
-#if defined(UNICODE)
-    TclZipfs_AppHook(&argc, &argv);
-#endif
-
     /* Application arguments follow the selected program on the command line. */
     Tcl_Obj *startup = Tcl_GetStartupScript(NULL);
     /* A previously captured archive worker must still verify its supplied

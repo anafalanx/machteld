@@ -6,31 +6,34 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-/* The OS closes this handle on process exit, including Tcl's exit paths.
- * Keep writers and deleters out while zipfs reads our executable by name. */
+/* A wrapped app keeps its executable open until the process ends, without
+ * sharing writes and deletes: `app launch` starts the same bytes again. The
+ * OS closes the handle, also when Tcl's exit paths do not run. */
 static HANDLE pinned_image = INVALID_HANDLE_VALUE;
 
+/* Mount the ZIP appended to this executable. TclZipfs_AppHook would do it for
+ * the full host, but Tcl opens files without sharing deletes. Windows forgets
+ * that when the handle closes, a file server does not: it keeps the open file
+ * for as long as the client has it mapped. One PC that runs Machteld from a
+ * share would then stop everybody from renaming or replacing it there. A
+ * mapped file stays readable after either. */
 int
-Machteld_PinWrappedImage(const wchar_t *path)
+Machteld_MountImage(int wrapped)
 {
-    pinned_image = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+    WCHAR path[32768];
+    DWORD length = GetModuleFileNameW(NULL, path, (DWORD)(sizeof(path) / sizeof(*path)));
+    if (length == 0 || length >= sizeof(path) / sizeof(*path)) return TCL_ERROR;
+    HANDLE image = CreateFileW(path, GENERIC_READ, wrapped ? FILE_SHARE_READ :
+            FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    return pinned_image == INVALID_HANDLE_VALUE ? TCL_ERROR : TCL_OK;
-}
-
-int
-Machteld_IsWrappedHost(void)
-{
-    return pinned_image != INVALID_HANDLE_VALUE;
-}
-
-int
-Machteld_MountWrappedImage(void)
-{
-    /* Read the ZIP through the same handle we hash. A renamed parent or a
+    if (image == INVALID_HANDLE_VALUE) return TCL_ERROR;
+    /* Read the ZIP through the handle that is hashed. A renamed parent or a
      * retargeted directory junction cannot switch application generations
      * between opening the executable and Tcl mapping its appended ZIP. */
-    return Machteld_MountPinnedFile(NULL, pinned_image, "app");
+    int status = Machteld_MountPinnedFile(NULL, image, "app");
+    if (wrapped) pinned_image = image;
+    else CloseHandle(image);
+    return status;
 }
 
 static int
@@ -67,7 +70,7 @@ image_is_gui(void)
 }
 
 int
-Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *root, Tcl_Obj *prefix)
+Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *prefix)
 {
     char digest[65];
     if (image_digest(interp, digest) != TCL_OK) return TCL_ERROR;
@@ -95,7 +98,7 @@ Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *root, Tcl_Obj *prefix)
                 TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG)) return TCL_ERROR;
 
     Tcl_Obj *cmd[] = {Tcl_NewStringObj("::machteld::ArchiveEntry", -1),
-                      Tcl_ObjPrintf("%s/app", Tcl_GetString(root))};
+                      Tcl_NewStringObj(MACHTELD_PAYLOAD "/app", -1)};
     for (int i = 0; i < 2; ++i) Tcl_IncrRefCount(cmd[i]);
     int status = Tcl_EvalObjv(interp, 2, cmd, TCL_EVAL_GLOBAL);
     for (int i = 0; i < 2; ++i) Tcl_DecrRefCount(cmd[i]);
@@ -141,15 +144,16 @@ invalid:
 }
 
 int
-Machteld_WrapTemplate(void *root, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
+Machteld_WrapTemplate(void *unused, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 {
+    (void)unused;
     int gui;
     if (objc != 3) {
         Tcl_WrongNumArgs(interp, 1, objv, "newPath gui");
         return TCL_ERROR;
     }
     if (Tcl_GetBooleanFromObj(interp, objv[2], &gui) != TCL_OK) return TCL_ERROR;
-    Tcl_Obj *path = Tcl_ObjPrintf("%s/basekit/app.exe", Tcl_GetString((Tcl_Obj *)root));
+    Tcl_Obj *path = Tcl_NewStringObj(MACHTELD_PAYLOAD "/basekit/app.exe", -1);
     Tcl_IncrRefCount(path);
     Tcl_Channel in = Tcl_FSOpenFileChannel(interp, path, "rb", 0);
     Tcl_DecrRefCount(path);

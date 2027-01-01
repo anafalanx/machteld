@@ -55,12 +55,17 @@ Machteld_ValueBytes(Tcl_Obj *value, Tcl_Size *length, Tcl_DString *scratch)
     return (const unsigned char *)Tcl_DStringValue(scratch);
 }
 
-/* Locate and pin the script libraries in the executable's own zipfs mount.
- * Called by each host before Tcl_Init (and therefore before Tk_Init). */
+/* Where both hosts mount the ZIP appended to their own executable. Everything
+ * the runtime loads of itself lies below it. */
+#define MACHTELD_PAYLOAD "//zipfs:/app"
+int Machteld_MountImage(int wrapped);
+
+/* Check the payload and take the script libraries from it. Called by each
+ * host before Tcl_Init (and therefore before Tk_Init). */
 int Machteld_PreInit(Tcl_Interp *interp);
 
 /* Register the statically-linked native libraries and source the Tcl prelude
- * from the payload retained by Machteld_PreInit. */
+ * from the payload. */
 int Machteld_RegisterLibs(Tcl_Interp *interp);
 
 /*
@@ -68,16 +73,10 @@ int Machteld_RegisterLibs(Tcl_Interp *interp);
  * after the machteld package has been registered but before Tcl_Main evaluates
  * a user entry file.  It is the opt-in boundary for direct script execution.
  */
-int Machteld_EntryGate(Tcl_Interp *interp, Tcl_Obj *payload_root);
-int Machteld_PinWrappedImage(const wchar_t *path);
-int Machteld_MountWrappedImage(void);
-int Machteld_IsWrappedHost(void);
-/* The temporary Tcl filesystem adapter opens a duplicate of an existing
- * read-only Windows handle. Its path identifies the source in zipfs mounts. */
-#define MACHTELD_SNAPSHOT_PATH "//machteld-snapshot:/archive"
+int Machteld_EntryGate(Tcl_Interp *interp);
 int Machteld_MountPinnedFile(Tcl_Interp *interp, void *file, const char *mount);
-int Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *root, Tcl_Obj *prefix);
-int Machteld_WrapTemplate(void *root, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]);
+int Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *prefix);
+int Machteld_WrapTemplate(void *unused, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]);
 int Machteld_MountApp(Tcl_Interp *interp, Tcl_Obj *origin, Tcl_Obj *ticket, Tcl_Obj *prefix);
 int Machteld_SnapshotSha256(Tcl_Interp *interp, const unsigned char *data, size_t size, char hex[65]);
 int Machteld_EntryError(Tcl_Interp *interp, const char *code,

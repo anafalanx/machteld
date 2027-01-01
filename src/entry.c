@@ -703,7 +703,7 @@ AppDataRootCmd(void *client_data, Tcl_Interp *interp, int objc, Tcl_Obj *const o
 }
 
 int
-Machteld_EntryGate(Tcl_Interp *interp, Tcl_Obj *payload_root)
+Machteld_EntryGate(Tcl_Interp *interp)
 {
     /* The packers call the same parser used by direct startup. Keeping this as a
      * private, capitalized command avoids a second grammar-sensitive checker. */
@@ -791,7 +791,7 @@ Machteld_EntryGate(Tcl_Interp *interp, Tcl_Obj *payload_root)
     if (host_mode == MACHTELD_HOST_WRAPPED || host_mode == MACHTELD_HOST_GENERATION ||
             (extension != NULL && _stricmp(extension, ".machteld") == 0)) {
         int status = host_mode == MACHTELD_HOST_WRAPPED ?
-            Machteld_SelectWrappedApp(interp, payload_root, prefix) :
+            Machteld_SelectWrappedApp(interp, prefix) :
             select_archive_entry(interp, startup, prefix);
         if (status != TCL_OK) {
             Machteld_Fatal(interp);
