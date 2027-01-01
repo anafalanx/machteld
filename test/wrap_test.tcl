@@ -221,6 +221,21 @@ proc checkWrap {work fixture} {
         [dict get $scriptPlan entry] eq "app/main.tcl" && [dict keys [dict get $scriptPlan files]] eq "main.tcl" &&
         [dict get $dirPlan entry] eq "app/main.tcl" && [lsort [dict keys [dict get $dirPlan files]]] eq {main.tcl notes.txt} &&
         [dict get $dirPlan host] eq "console" && ![file exists $plainOut]}
+    # What publish says about an output that may not be replaced is what the
+    # caller of wrap hears, and the manifest of wrap names it.
+    writeText $plainOut "another program"
+    foreach {code hold release} {
+        busy {set held [open $plainOut r]} {close $held}
+        denied {file attributes $plainOut -readonly 1} {file attributes $plainOut -readonly 0}
+    } {
+        eval $hold
+        set failed [catch {wrap [file join $ordinary main.tcl] -o $plainOut} message options]
+        eval $release
+        verify "an output that is $code says so and stays" {
+            $failed && [dict get $options -errorcode] eq [list MACHTELD WRAP $code] &&
+            $code in [dict get [manifest] wrap codes] && [readText $plainOut] eq "another program"} $message
+    }
+    file delete $plainOut
     set legacySpec [file join $source selection.dict]
     writeText $legacySpec [dict remove $project entry]
     set oldPlan [wrap $source --entry ui/start.tcl --manifest $legacySpec -o $console --plan]

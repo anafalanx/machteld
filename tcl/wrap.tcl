@@ -208,5 +208,5 @@ proc ::machteld::_wrap_build {plan output gui preview} {
 }
 
 ::machteld::MetaDefine wrap [dict create kind tcl args args domain WRAP \
-    codes {badvalue encoding inventory notfound optin oserror syntax unsupported usage version} \
+    codes {badvalue busy denied encoding inventory notfound optin oserror syntax unsupported usage version} \
     options {--console --entry --gui --manifest --plan -o} doc machteld/command/wrap]

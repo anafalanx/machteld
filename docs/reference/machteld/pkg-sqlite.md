@@ -16,7 +16,7 @@ The command copies the live main database using SQLite's backup API into a priva
 
 ## Errors and lifetime
 
-One create-only Windows rename publishes the verified file. If the destination exists or another writer creates it first, its contents survive and the caller receives `MACHTELD SQLITE exists`. A failed verification raises `MACHTELD SQLITE verify`. Invalid connection names and paths can raise `connection` and `path` in the same error domain. SQLite and filesystem errors propagate. The helper closes its own connections and cleans up its staged files. The caller retains the original connection.
+One create-only Windows rename publishes the verified file. If the destination exists or another writer creates it first, its contents survive and the caller receives `MACHTELD SQLITE exists`. A failed verification raises `MACHTELD SQLITE verify`. Invalid connection names and paths can raise `connection` and `path` in the same error domain. SQLite errors propagate. A destination that Windows refuses reports `denied`, `busy`, `notfound` or `oserror` in the same domain. The helper closes its own connections and cleans up its staged files. The caller retains the original connection.
 
 Backup runs synchronously with no operation-wide timeout. A GUI can run it on a separately opened worker connection. The application chooses when to back up, how long to retain files and which copy to restore.
 

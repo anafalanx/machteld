@@ -156,8 +156,8 @@ try {
 }
 ```
 
-`publish`, `dirs`, `links`, `canon`, `store`, `log` and the files package use the
-same words for the same answers of Windows. `notfound` says that a name does not
+`publish`, `wrap`, `dirs`, `links`, `canon`, `store`, `log` and the files package use
+the same words for the same answers of Windows. `notfound` says that a name does not
 exist, `denied` that there is no access to it, and `busy` that another program
 keeps the file to itself. A server that does not answer is `oserror`. So only
 `notfound` tells a program that something is gone.
