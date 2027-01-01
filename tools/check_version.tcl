@@ -2,9 +2,12 @@
 # Root Markdown, docs/**/*.md and examples/**/README.md are strict UTF-8.
 # Machteld has one version, a natural number: the product, the Windows file and
 # the Tcl package all carry it. Releases before 31 were dotted, 0.51 the last.
-# A claim names either form: "machteld 22", "package require machteld 22-" (a
-# floor, or the floor of a range such as 22-24), "Machteld 0.21". A number
-# joined to a word ("22x", "x64") is none.
+# A claim names either form: "machteld 22", "Machteld 0.21". A number joined to
+# a word ("22x", "x64") is none.
+# "package require machteld 22-" is no claim about the current release. It names
+# the lowest number a program was tested with, and stays as it is when the
+# number is raised. The current release only has to meet it: 24 meets "22-" and
+# "22-26", but not "25-", "22-24", "22" or "-exact machteld 22".
 # Named Machteld/runtime claims and version-first root/docs headings are current
 # unless enclosed in balanced, standalone history markers:
 #   <!-- machteld-version-history: begin -->
@@ -99,7 +102,16 @@ set prosePattern [claimPattern {(?:^[ \t]*(?:[-*>][ \t]+)?|[.!?][ \t]+)version[ 
 # A heading number followed by "." or ")" ("### 1. Typed JSON") enumerates.
 set headingPattern [claimPattern {^[ \t]*#{1,6}[ \t]+(?:v(?:ersion[ \t]+)?)?[*`]*VERSION(?![.)])}]
 set allVersions [claimPattern {(?:^|[^[:alnum:]_.])VERSION}]
+# What precedes the number in a requirement.
+set requirementStart {\mpackage[ \t]+(?:require|present)[ \t]+(-exact[ \t]+)?machteld[ \t]+[*`]*$}
+# Whether the current release meets a requirement. Tcl decides, as it does for
+# the program itself.
+proc met {exact requirement} {
+    if {$exact ne {}} { return [expr {$requirement eq $::current}] }
+    expr {![catch {package vsatisfies $::current $requirement} yes] && $yes}
+}
 set problems {}
+set requirements 0
 set claims 0
 set historicalClaims 0
 set roadmapCurrent 0
@@ -138,9 +150,9 @@ foreach page $pages {
                 continue
             }
         }
-        # In a fenced example, a manifest's `version 1.0` belongs to its app;
-        # named Machteld/package requirements still describe the runtime.
-        # Annotation examples inside fences are inert, like other code text.
+        # In a fenced example, a manifest's `version 1.0` belongs to its app; a
+        # Machteld version or requirement there is still checked. Annotation
+        # examples inside fences are inert, like other code text.
         set markedCurrent [expr {$fenceChar eq {} && [string first $currentMarker $row] >= 0}]
         if {$fenceChar eq {} && [regexp -nocase {<!--[ \t]*machteld-version-} $row]} {
             if {$frontMatter} { fail "$relative:$line version annotations are forbidden in front matter" }
@@ -192,6 +204,18 @@ foreach page $pages {
             set roadmapCurrent 1
         }
         dict for {position version} $found {
+            # A dotted number has no place in a requirement: it stays a claim.
+            if {!$markedCurrent && [regexp {^[1-9][0-9]*$} $version] &&
+                    [regexp -nocase $requirementStart [string range $row 0 $position-1] -> exact]} {
+                incr requirements
+                regexp {^[0-9.-]+} [string range $row $position end] requirement
+                set requirement [string trimright $requirement .]
+                if {![met $exact $requirement]} {
+                    if {$exact ne {}} { set requirement "exactly $requirement" }
+                    lappend problems "$relative:$line requires $requirement, which $current does not meet"
+                }
+                continue
+            }
             incr claims
             if {$version ne $current} {
                 lappend problems "$relative:$line claims $version"
@@ -207,4 +231,4 @@ if {[llength $problems]} {
 if {!$roadmapCurrent} {
     fail "docs/roadmap.md has no current-version heading outside history for $current"
 }
-puts "check_version: $claims claims agree with src/machteld.h ($current); $historicalClaims historical claims retained; prelude and roadmap agree"
+puts "check_version: $claims claims agree with src/machteld.h ($current), which meets $requirements requirements; $historicalClaims historical claims retained; prelude and roadmap agree"

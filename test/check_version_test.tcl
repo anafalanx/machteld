@@ -78,10 +78,30 @@ try {
     case "stale longer number" [dict create README.md {Machteld 220 is current.}] {*claims 220*}
     case "stale three-part claim" [dict create README.md {Machteld 0.20.1 is current.}] {*claims 0.20.1*}
     case "stale formatted named claim" [dict create README.md {Machteld version `21` is current.}] {*claims 21*}
-    case "stale exact package requirement" [dict create README.md {package require -exact machteld 21}] {*claims 21*}
-    case "stale package floor" [dict create README.md {package require machteld 21-}] {*claims 21*}
-    case "stale package range" [dict create README.md {package require machteld 21-23}] {*claims 21*}
-    case "current floor and range agree" [dict create README.md "package require machteld 22-\npackage require machteld 22-24\n"] {}
+    case "a stale package number is a claim" [dict create README.md {It provides package `machteld 21`.}] {*claims 21*}
+    # A requirement names the lowest number a program was tested with. It stays
+    # as it is when the number is raised, as long as the new release meets it.
+    case "a requirement the current release meets is right" [dict create README.md \
+        "package require machteld 21-\npackage require machteld 9-24\npackage present machteld 21-.\n"] {}
+    case "a requirement may name the current number" [dict create README.md \
+        "package require machteld 22-\npackage require machteld 22-24\npackage require machteld 22\npackage require -exact machteld 22\n"] {}
+    case "an old floor outlives many releases" [dict create README.md {package require machteld 22-}] {} 105
+    foreach {name requirement reported} {
+        "a floor above the current number" {machteld 23-} {requires 23-, which 22 does not meet}
+        "a range above the current number" {machteld 23-24} {requires 23-24, which 22 does not meet}
+        "a range that ends at the current number" {machteld 20-22} {requires 20-22, which 22 does not meet}
+        "another release alone" {machteld 21} {requires 21, which 22 does not meet}
+        "exactly another release" {-exact machteld 21} {requires exactly 21, which 22 does not meet}
+        "an exact requirement with a hyphen" {-exact machteld 22-} {requires exactly 22-, which 22 does not meet}
+        "a requirement Tcl cannot read" {machteld 22-24-26} {requires 22-24-26, which 22 does not meet}
+        "a dotted floor" {machteld 22.0-} {claims 22.0}
+    } {
+        case "$name is refused" [dict create README.md "package require $requirement"] "*README.md:1 $reported*"
+    }
+    case "every requirement on a line is checked" [dict create README.md \
+        {Use `package require machteld 21-`, not `package require machteld 23-`.}] {*README.md:1 requires 23-*}
+    case "a requirement does not exempt a same-line stale claim" [dict create README.md \
+        {Machteld 21 programs begin with `package require machteld 21-`.}] {*README.md:1 claims 21*}
     case "stale standalone Version prose" [dict create README.md {Version 21 is the runtime.}] {*claims 21*}
     case "stale runtime version prose" [dict create README.md {The runtime version 21 is embedded.}] {*claims 21*}
     case "stale numeric heading" [dict create README.md {## 21 consolidation}] {*claims 21*}
@@ -94,12 +114,13 @@ try {
     case "nested documentation is checked" [dict create docs/deep/nested/page.md {Machteld 21}] {*docs/deep/nested/page.md:1 claims 21*}
     case "root handoff is checked" [dict create HANDOFF.md {Machteld 0.21}] {*HANDOFF.md:1 claims 0.21*}
     case "numeric arguments after an archive name belong to the application" [dict create README.md {machteld.exe sum.machteld 20 22}] {}
-    case "nested example README is checked" [dict create examples/deep/tool/README.md {package require machteld 21-}] {*examples/deep/tool/README.md:1 claims 21*}
+    case "nested example README is checked" [dict create examples/deep/tool/README.md {package require machteld 23-}] {*examples/deep/tool/README.md:1 requires 23-*}
     case "dependency and link versions are not runtime claims" [dict create README.md {Tcl/Tk 9.0.4, yyjson 0.12.0, SQLite 3.53.4, [license](yyjson-0.12.0.txt).}] {}
     case "app versions and measured numbers are not runtime claims" [dict create README.md {The sample uses -appversion 0.42 and application version 7. It takes 25 seconds on build 26200, x64.}] {}
     case "example version-first heading belongs to the application" [dict create examples/tool/README.md "## 0.42 sample application\n## 7 sample application\n"] {}
     case "fenced inert app manifest version is not runtime prose" [dict create README.md "```tcl\nversion 1.0\nversion 7\n```\n"] {}
-    case "fenced package requirements remain runtime claims" [dict create README.md "```tcl\npackage require machteld 21-\n```\n"] {*claims 21*}
+    case "fenced package requirements are checked" [dict create README.md "```tcl\npackage require machteld 21\n```\n"] {*README.md:2 requires 21*}
+    case "a fenced floor below the current number is right" [dict create README.md "```tcl\npackage require machteld 21-  ;# 21 and later\n```\n"] {}
     case "tilde-fenced app version is not runtime prose" [dict create README.md "~~~~tcl\nversion 1.0\n~~~~\n"] {}
     case "short inner fence cannot turn app value into prose" [dict create README.md "````tcl\n```\nversion 1.0\n````\n"] {}
     case "claims after a matching fence remain checked" [dict create README.md "```tcl\nversion 1.0\n```\nVersion 21 is current.\n"] {*claims 21*}
@@ -117,6 +138,7 @@ try {
     case "current marker checks otherwise ambiguous values" [dict create README.md "Returns 21. $currentMarker"] {*claims 21*}
     case "current marker accepts matching bare value" [dict create README.md "Returns 22; $currentMarker"] {}
     case "current marker checks every version on its line" [dict create README.md "22 / 0.21 $currentMarker"] {*claims 0.21*}
+    case "current marker checks a requirement as a claim" [dict create README.md "package require machteld 21- $currentMarker"] {*claims 21*}
     case "current marker ignores numbers inside words" [dict create README.md "Returns 22 on x64; $currentMarker"] {}
     case "empty current marker is rejected" [dict create README.md "No version here. $currentMarker"] {*current annotation has no version*}
     case "duplicate current marker is rejected" [dict create README.md "22 $currentMarker $currentMarker"] {*malformed version annotation*}

@@ -34,7 +34,6 @@ file. A `.machteld` archive uses the entry named in its verified inventory.
 package require machteld             ;# any release
 package require machteld 31-         ;# 31 and every later release
 package require machteld 31-40       ;# 31 through 39
-package require -exact machteld 31   ;# 31 alone
 ```
 
 Machteld has one version, a natural number. The Tcl package, the `version`
@@ -42,10 +41,11 @@ command, `machteld.exe --version` and the Windows file properties all give it.
 Every release raises it, and a release may change or remove commands.
 [Release notes](release-notes.md)
 
-Name the lowest number your program was tested with, followed by a hyphen. Tcl
-treats each whole number as a major version, so a number without the hyphen
-accepts that release alone. Add an upper bound for a program that must be
-reviewed before it runs on a later release. Tcl excludes the bound itself.
+Name the lowest number your program was tested with, followed by a hyphen. Add
+an upper bound for a program that must be reviewed before it runs on a later
+release. Tcl excludes the bound itself. Tcl treats each whole number as a major
+version, so a number without the hyphen accepts that release alone. So does
+`package require -exact machteld` with a number.
 
 In 0.50 and 0.51 the Tcl package had a number of its own, `30`. A program that
 names `30-` also passes this check on every release from 31. One that names `30`
