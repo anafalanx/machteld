@@ -3,7 +3,7 @@
 # Sourced by the C host from zipfs before Tcl_Main evaluates an entry file.
 
 namespace eval ::machteld {
-    variable version 30
+    variable version 31
     # MANIFEST is appended to this prelude at build time by tools/genmanifest.tcl
     # from the explicit native specification, after checking its command set
     # against src/*.c. Declared empty here so an unpackaged prelude never invents
@@ -12,20 +12,14 @@ namespace eval ::machteld {
     variable TCL_MANIFEST {}
 }
 
-proc ::machteld::version {args} {
+proc ::machteld::version {} {
     variable version
-    if {![llength $args]} {return $version}
-    if {$args eq {-product}} {
-        variable productVersion
-        return $productVersion
-    }
-    return -code error -errorcode {TCL WRONGARGS} {wrong # args: should be "version ?-product?"}
+    return $version
 }
 
 proc ::machteld::VersionHost {args} {
-    if {![llength $args]} {return [version -product]}
-    if {$args eq {--api}} {return [version]}
-    return -code error {usage: machteld.exe --version ?--api?}
+    if {[llength $args]} {return -code error {usage: machteld.exe --version}}
+    return [version]
 }
 
 # Explicit public facts for Tcl-authored verbs. Command bodies are programs,
@@ -108,7 +102,7 @@ proc ::machteld::manifest {} {
     return $m
 }
 
-::machteld::MetaDefine version [dict create kind tcl args {?-product?} options {-product} doc machteld/command/version]
+::machteld::MetaDefine version [dict create kind tcl args {} doc machteld/command/version]
 ::machteld::MetaDefine manifest [dict create kind tcl args {} doc machteld/command/manifest]
 ::machteld::MetaDefine scope [dict create kind tcl args {body} doc machteld/command/scope]
 
@@ -908,7 +902,7 @@ package provide machteld $::machteld::version
 # (tcl_prompt1 is never invoked in non-interactive/script mode, so scripts stay
 # silent.)
 set ::tcl_prompt1 {
-    puts "Machteld [::machteld::version -product] - compact Windows runtime for Tcl/Tk 9 (Tcl [info patchlevel])"
+    puts "Machteld [::machteld::version] - compact Windows runtime for Tcl/Tk 9 (Tcl [info patchlevel])"
     set ::tcl_prompt1 {puts -nonewline "machteld % "; flush stdout}
     puts -nonewline "machteld % "
     flush stdout

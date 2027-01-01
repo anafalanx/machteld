@@ -14,11 +14,11 @@ Each section contains a complete program. Save its Tcl block as a UTF-8 file and
 The generated script opts into the host itself. Its standard output carries the worker protocol. The parent prints the reply's result, `42`.
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 set work [file tempdir]
 try {
     set script [file join $work worker.tcl]
-    publish bytes $script {package require machteld 30-
+    publish bytes $script {package require machteld 31-
 worker on double {value} {expr {2 * $value}}
 worker serve}
     set pool [pool create -width 1 -timeout 30s -- [info nameofexecutable] $script]
@@ -36,11 +36,11 @@ worker serve}
 Pass each argument as a separate Tcl value. The child echoes the argument containing spaces. The parent captures stdout, checks the exit status and closes its handle.
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 set work [file tempdir]
 try {
     set script [file join $work echo.tcl]
-    publish bytes $script {package require machteld 30-
+    publish bytes $script {package require machteld 31-
 puts [lindex $argv 0]}
     set token [child start -console none -timeout 30s -- [info nameofexecutable] $script {two words}]
     try {
@@ -56,10 +56,10 @@ puts [lindex $argv 0]}
 This project lists its entry point explicitly. Both packaging and running the resulting archive use the same executable. A successful run prints `from the archive`.
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 set work [file tempdir]
 try {
-    publish bytes [file join $work main.tcl] {package require machteld 30-
+    publish bytes [file join $work main.tcl] {package require machteld 31-
 puts "from the archive"}
     set manifest [file join $work app.dict]
     publish bytes $manifest [dict create schema 1 entry main.tcl files {main.tcl}]
@@ -78,7 +78,7 @@ puts "from the archive"}
 The backup helper verifies the copy and publishes it to a new path. This example closes the source, reopens the snapshot read-only and prints its saved value, `Gardening`.
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 package require machteld::sqlite
 set work [file tempdir]
 try {

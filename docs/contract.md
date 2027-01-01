@@ -10,10 +10,9 @@ tags: [machteld, contract, api, errors]
 This file states the cross-command rules. Command-specific vocabulary is in the
 [palette](palette.md); the live authority is `manifest`.
 
-This contract describes Machteld 0.51 and its Tcl package API `30`.
-Existing API-30 applications can move from signed 0.50 to this release.
-Consult the selected executable's embedded reference
-and artifact identity for the commands it actually provides. [Roadmap](roadmap.md)
+This contract describes Machteld 31. Consult the selected executable's embedded
+reference and artifact identity for the commands it actually provides.
+[Roadmap](roadmap.md)
 
 ## Platform
 
@@ -22,7 +21,7 @@ Server 2025 (build 26100) or newer. Windows 10 and Server 2022/2019 are below
 the contracted floor, and ARM64 is not a target. These are the platform policy,
 not a claim of acceptance on every listed OS. The baseline was tested on the
 Windows 11 build PC and in hosted Windows Server 2025 CI. Record fresh
-acceptance results for the 0.51 candidate on both target families.
+acceptance results for every release on both target families.
 The binary may start on older builds — ConPTY has existed since Windows 10
 1809 — but that API minimum does not widen the supported platform policy.
 
@@ -32,17 +31,25 @@ A program begins with one of these literal commands in its readable UTF-8 entry
 file. A `.machteld` archive uses the entry named in its verified inventory.
 
 ```tcl
-package require machteld
-package require machteld 30-
-package require -exact machteld 30
+package require machteld             ;# any release
+package require machteld 31-         ;# 31 and every later release
+package require machteld 31-40       ;# 31 through 39
+package require -exact machteld 31   ;# 31 alone
 ```
 
-The unpublished 0.22 and 0.30 baselines used Tcl package versions `22`
-and `30`. The integrated build keeps package API `30`. Tcl treats each whole number as a major
-version. A request for `22` accepts only major version 22. The range
-`22-` accepts 22 and all later runtimes. Use `22-30` for a program that
-must be reviewed before running on 30. Its upper bound excludes 30.
-Only a runtime change advances the package version.
+Machteld has one version, a natural number. The Tcl package, the `version`
+command, `machteld.exe --version` and the Windows file properties all give it.
+Every release raises it, and a release may change or remove commands.
+[Release notes](release-notes.md)
+
+Name the lowest number your program was tested with, followed by a hyphen. Tcl
+treats each whole number as a major version, so a number without the hyphen
+accepts that release alone. Add an upper bound for a program that must be
+reviewed before it runs on a later release. Tcl excludes the bound itself.
+
+In 0.50 and 0.51 the Tcl package had a number of its own, `30`. A program that
+names `30-` also passes this check on every release from 31. One that names `30`
+without the hyphen does not.
 
 The words must be simple literals; substitutions are not an opt-in. A UTF-8 BOM
 is accepted. The host parses this boundary before evaluating the file. A missing
@@ -56,7 +63,7 @@ by its absolute native path, `info script` identifies the mounted entry, and
 `argv` holds the program arguments. The caller's working directory is preserved.
 [Packaging guide](packaging.md)
 
-Once loaded, `package require machteld` returns `30`. All palette commands
+Once loaded, `package require machteld` returns the version. All palette commands
 have fully qualified names in `::machteld`. At top level, use their short
 names or the qualified-only `::machteld::clipboard`. A nested namespace can
 add `namespace path ::machteld::palette` to use the same short names.
@@ -205,7 +212,7 @@ transaction state and busy timeout. Programs can open an existing SQLite file or
 create one without deploying a driver or DLL.
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 package require sqlite3
 sqlite3 db :memory:
 try {
@@ -360,11 +367,11 @@ Scripts and archived applications use the same runtime package, palette, Tcl/Tk
 libraries and embedded reference. Run `machteld.exe --docs status` to identify
 its corpus. Archive failure `{MACHTELD ENTRY inventory}` covers a missing or
 invalid inventory and a mismatch between the mounted files and their records.
-Repack an unpublished 22 archive from its original sources before using it on 30.
+An archive from the unpublished 22 baseline has no inventory. Repack it from its
+original sources.
 
-A later runtime number may still remove a mistaken surface; a program that must
-be read again before it runs on one names an upper bound (see Entry and
-package). `version`, the manifest, the Tcl package version and the reference
-corpus identify the API. Windows' fixed numeric fields encode that API.
-`version -product`, `machteld.exe --version` and the Windows file and product
-version strings identify the public version.
+There is no promise that a command stays as it is: every release may change or
+remove one (see Entry and package). The version identifies a release, not a
+build. A development build gives the number of the release it leads to. The
+manifest and the reference corpus tell what the executable at hand provides.
+Windows' fixed numeric version fields hold the number followed by three zeros.

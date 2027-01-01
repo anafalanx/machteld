@@ -25,7 +25,7 @@ try {
     set good [dict create schema 1 channel development runtime_version $runtime \
         source_revision [string repeat a 40] input_sha256 [string repeat b 64] \
         reference_sha256 [string repeat c 64]]
-    check "identity separates API version, build inputs and reference" \
+    check "identity separates version, build inputs and reference" \
         [expr {[::machteld::buildidentity::validate $good] eq $good}]
     set path [file join $work identity.dict]
     ::machteld::buildidentity::write $path $good
@@ -62,21 +62,28 @@ try {
     set header [file join $work machteld.h]
     set rc [file join $work version.rc]
     set generator [list [info nameofexecutable] [file join $ROOT tools generate-version-resource.tcl] $header $rc]
-    foreach {label flags} {0.50-dev 2 0.50 0 0.51 0} {
-        bytes $header "#define MACHTELD_VERSION \"$runtime\"\n#define MACHTELD_PRODUCT_VERSION \"$label\"\n"
-        exec {*}$generator
-        set resource [slurp $rc]
-        check "PE generator displays $label and encodes its release state" [expr {
-            [string first "VALUE \"ProductVersion\", \"$label\\0\"" $resource] >= 0 &&
-            [string first "VALUE \"FileVersion\", \"$label\\0\"" $resource] >= 0 &&
-            [string first "FILEFLAGS 0x${flags}L" $resource] >= 0 &&
-            [string first "FILEVERSION $runtime,0,0,0" $resource] >= 0 &&
-            [string first "PRODUCTVERSION $runtime,0,0,0" $resource] >= 0}]
+    foreach number {31 105} {
+        bytes $header "#define MACHTELD_VERSION \"$number\"\n"
+        set failed [catch {exec {*}$generator 2>@1} message]
+        set resource [expr {$failed ? "" : [slurp $rc]}]
+        check "PE generator writes $number as text and as $number.0.0.0, with no prerelease flag" [expr {
+            [string first "VALUE \"ProductVersion\", \"$number\\0\"" $resource] >= 0 &&
+            [string first "VALUE \"FileVersion\", \"$number\\0\"" $resource] >= 0 &&
+            [string first "FILEFLAGS 0x0L" $resource] >= 0 &&
+            [string first "FILEVERSION $number,0,0,0" $resource] >= 0 &&
+            [string first "PRODUCTVERSION $number,0,0,0" $resource] >= 0}]
+        if {$failed} { puts $message }
     }
-    bytes $header "#define MACHTELD_VERSION \"$runtime\"\n"
-    check "an API-only header cannot accidentally label a new build for release" [expr {
-        [catch {exec {*}$generator 2>@1} message] &&
-        [string match {*canonical MACHTELD_PRODUCT_VERSION is absent*} $message]}]
+    foreach {label version} {
+        "a dotted version" 0.51
+        "a development suffix" 31-dev
+        "a number that no PE field holds" 65536
+    } {
+        bytes $header "#define MACHTELD_VERSION \"$version\"\n"
+        file delete $rc
+        check "PE generator refuses $label and writes nothing" [expr {
+            [catch {exec {*}$generator 2>@1}] && ![file exists $rc]}]
+    }
 
     # Exercise the actual packager with deliberately tiny dependency fixtures.
     set prefix [file join $work prefix]

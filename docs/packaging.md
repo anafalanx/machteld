@@ -105,7 +105,7 @@ Resolve assets relative to the entry. For example, an archive containing
 `lib/myapp/pkgIndex.tcl` can add its own package directory explicitly.
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 set here [file dirname [info script]]
 lappend auto_path [file join $here lib]
 package require myapp

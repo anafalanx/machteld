@@ -3,8 +3,9 @@
 # Usage:
 #   tclsh generate-version-resource.tcl HEADER OUTPUT.rc
 #
-# Windows displays the product label. The four fixed numeric fields retain
-# the runtime API numbering used by existing tools (API 30 is 30.0.0.0).
+# Machteld's version is one natural number. The string versions give it exactly
+# as the header does. Windows' fixed numeric version has four fields, so the
+# other three are zero: 31 is 31.0.0.0. No build carries a prerelease flag.
 
 if {[llength $argv] != 2} {
     puts stderr "usage: generate-version-resource.tcl HEADER OUTPUT.rc"
@@ -25,10 +26,6 @@ if {![regexp $pattern $text -> version]} {
     puts stderr "generate-version-resource.tcl: canonical MACHTELD_VERSION is absent"
     exit 1
 }
-if {![regexp -line {^#define[ \t]+MACHTELD_PRODUCT_VERSION[ \t]+"([0-9][0-9A-Za-z.-]*)"[ \t]*\r?$} $text -> productVersion]} {
-    puts stderr "generate-version-resource.tcl: canonical MACHTELD_PRODUCT_VERSION is absent"
-    exit 1
-}
 
 set numeric {}
 foreach component [list $version 0 0 0] {
@@ -40,10 +37,6 @@ foreach component [list $version 0 0 0] {
     lappend numeric $number
 }
 set fixed [join $numeric ,]
-set flags 0
-if {[string match *-dev $productVersion]} {
-    set flags 2
-}
 
 file mkdir [file dirname [file normalize $output]]
 set channel [open $output w]
@@ -55,7 +48,7 @@ try {
     puts $channel " FILEVERSION $fixed"
     puts $channel " PRODUCTVERSION $fixed"
     puts $channel { FILEFLAGSMASK 0x3fL}
-    puts $channel [format { FILEFLAGS 0x%xL} $flags]
+    puts $channel { FILEFLAGS 0x0L}
     puts $channel { FILEOS 0x00040004L}
     puts $channel { FILETYPE 0x1L}
     puts $channel { FILESUBTYPE 0x0L}
@@ -68,12 +61,12 @@ try {
             Author "Vincent Vercauteren" \
             CompanyName "Vincent Vercauteren" \
             FileDescription "machteld runtime" \
-            FileVersion $productVersion \
+            FileVersion $version \
             InternalName machteld \
             LegalCopyright "Copyright 2026 Vincent Vercauteren" \
             OriginalFilename machteld.exe \
             ProductName Machteld \
-            ProductVersion $productVersion] {
+            ProductVersion $version] {
         puts $channel "            VALUE \"$name\", \"$value\\0\""
     }
     puts $channel {        END}
@@ -87,4 +80,4 @@ try {
     close $channel
 }
 
-puts "version-resource: Machteld $productVersion -> [file nativename $output]"
+puts "version-resource: Machteld $version -> [file nativename $output]"

@@ -5,10 +5,10 @@
 #include <string.h>
 #include "tcl.h"
 
-/* The Tcl package and archive compatibility level is independent of the
- * product label displayed by the host and Windows file properties. */
-#define MACHTELD_VERSION "30"
-#define MACHTELD_PRODUCT_VERSION "0.51"
+/* The one version number, a natural number that every release raises. The
+ * host's --version, the Tcl package and the Windows file properties all give
+ * it. tcl/machteld.tcl declares it once more for the prelude. */
+#define MACHTELD_VERSION "31"
 
 /* The byte rule shared by every value-consuming native verb -- hash, store put,
  * http post, run/child -stdin: a byte array is its bytes exactly; any other

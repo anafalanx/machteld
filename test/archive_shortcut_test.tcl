@@ -1,4 +1,4 @@
-package require -exact machteld 30
+package require machteld 31-
 
 proc check {label condition} {
     if {!$condition} {error "FAIL $label"}

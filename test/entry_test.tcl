@@ -163,7 +163,7 @@ proc ::et::aclTests {versionRe} {
         check "ACL regression fixture permits exact open but denies parent enumeration" \
             [expr {$directOpen && $enumerationDenied}]
 
-        set result [host -exe $aclHost --version --api]
+        set result [host -exe $aclHost --version]
         check "standalone zipfs starts below an ACL-denied parent" \
             [expr {[dict get $result exit] == 0 && [regexp $versionRe [dict get $result out]]}] [dict get $result text]
 
@@ -311,13 +311,17 @@ proc ::et::entryTests {versionRe version} {
         [expr {[dict get $result exit] == 0 && [regexp "(?n)^ENTRY-EXACT:$versionRe\r?$" [dict get $result out]]}] \
         [dict get $result text]
 
-    # Exercise the actual entry gate and Tcl package resolver on scripts from
-    # the unpublished baseline. A rejected requirement must stop the body.
-    set legacy [file join $work baseline-version.tcl]
-    foreach {requirement accepts} {{machteld 22-} 1 {machteld 22-30} 0 {-exact machteld 22} 0} {
-        writeText $legacy "package require $requirement\nputs ENTRY-BASELINE-BODY\n"
-        set result [host $legacy]
-        set entered [string match *ENTRY-BASELINE-BODY* [dict get $result out]]
+    # Exercise the actual entry gate and Tcl package resolver on what earlier
+    # programs name: the package said 22 in the unpublished baseline and 30 in
+    # 0.50 and 0.51. A rejected requirement must stop the body.
+    set earlier [file join $work earlier-version.tcl]
+    foreach {requirement accepts} {
+        {machteld 22-} 1 {machteld 30-} 1
+        {machteld 30} 0 {-exact machteld 30} 0 {machteld 22-30} 0 {machteld 30-31} 0
+    } {
+        writeText $earlier "package require $requirement\nputs ENTRY-EARLIER-BODY\n"
+        set result [host $earlier]
+        set entered [string match *ENTRY-EARLIER-BODY* [dict get $result out]]
         check "entry requirement $requirement on $version" \
             [expr {$entered == $accepts && ([dict get $result exit] == 0) == $accepts}] \
             [dict get $result text]
@@ -571,31 +575,27 @@ puts [list [lsort [dict keys $contract]] [dict get $contract child subcommands w
         [dict get $browser result detected] && [dict get $browser result executable] eq $browserPath}] $browser
 }
 
-proc ::et::hostModeTests {version versionRe product} {
+proc ::et::hostModeTests {version versionRe} {
     variable work
     set help [host --help]
     set out [dict get $help out]
     check "--help is a host mode" [expr {[dict get $help exit] == 0 && [string length $out] > 0}] [dict get $help err]
     check "--help identifies the complete Machteld, Tcl, and Tk reference" \
-        [expr {[regexp -nocase {complete offline reference} $out] && [string trimright [lindex [split $out \n] 0] \r] eq "# Machteld $product" &&
-               [regexp {Tcl 9\.0\.4} $out] && [regexp {Tk 9\.0\.4} $out] &&
+        [expr {[string trimright [lindex [split $out \n] 0] \r] eq "# Machteld $version" &&
+               [string first "complete offline reference covers Machteld $version, Tcl 9.0.4, Tk 9.0.4 " $out] >= 0 &&
                [regexp -nocase -- {--docs} $out] && [regexp -nocase {search} $out]}] [dict get $help text]
     check "--help shows archive and standalone packaging" [expr {
         [string first {machteld.exe pack app-directory -o app.machteld} $out] >= 0 &&
         [string first {machteld.exe wrap app.dict -o MyApp.exe --gui} $out] >= 0
     }]
     set result [host --version]
-    check "--version returns the exact product label" \
-        [expr {[dict get $result exit] == 0 && [string trimright [dict get $result out] "\r\n"] eq $product &&
-            [dict get $result err] eq {}}] [dict get $result text]
-    set result [host --version --api]
-    check "--version --api returns the exact Tcl package API" \
+    check "--version prints the one version number" \
         [expr {[dict get $result exit] == 0 && [string trimright [dict get $result out] "\r\n"] eq $version &&
             [dict get $result err] eq {}}] [dict get $result text]
-    foreach invalid {{--product} {--api extra}} {
-        set result [host --version {*}$invalid]
-        check "--version rejects $invalid" [expr {[dict get $result exit] == 1 &&
-            [dict get $result out] eq {} && [string match {*usage: machteld.exe --version*} [dict get $result err]]}]
+    foreach invalid {--api --product extra} {
+        set result [host --version $invalid]
+        check "--version takes no $invalid" [expr {[dict get $result exit] == 1 && [dict get $result out] eq {} &&
+            [string trimright [dict get $result err] "\r\n"] eq {usage: machteld.exe --version}}] [dict get $result text]
     }
 
     set status [host --docs status --json]
@@ -768,9 +768,6 @@ proc ::et::main {argv} {
     # The version is one natural number, matched as a whole word: 22 does not
     # match inside 220 or 122.
     set versionRe "\\m$version\\M"
-    if {![regexp -line {^#define\s+MACHTELD_PRODUCT_VERSION\s+"([^"]+)"} $header -> product]} {
-        error "entry test: src/machteld.h has no canonical MACHTELD_PRODUCT_VERSION"
-    }
 
     set work [file join [file normalize $::env(TEMP)] machteld-entry-test-[pid]]
     file mkdir $work
@@ -783,7 +780,7 @@ proc ::et::main {argv} {
         } else {
             puts "--   host-crash checks skipped (no --fixture)"
         }
-        hostModeTests $version $versionRe $product
+        hostModeTests $version $versionRe
         inspectionTests $version
         # Exercise payload refusal using the tested runtime's PE sections.
         # The release artifact itself remains untouched.

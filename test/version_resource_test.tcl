@@ -1,8 +1,8 @@
 package require machteld 0.21
 
-# test/version_resource_test.tcl -- every host carries exact, milestone-aware
-# VERSIONINFO derived from the one canonical version, names its publisher, and
-# carries no path of the machine that built it.
+# test/version_resource_test.tcl -- every host carries exact VERSIONINFO derived
+# from the one canonical version, names its publisher, and carries no path of
+# the machine that built it.
 #
 #     machteld.exe test/version_resource_test.tcl RUNTIME ?--cache DIR?
 #
@@ -65,9 +65,8 @@ proc ::vr::checkResource {label path description internalName originalFilename v
                [field $info OriginalFilename] eq $originalFilename}] \
         "description={[field $info FileDescription]} internal={[field $info InternalName]} original={[field $info OriginalFilename]}"
     # VS_FF_DEBUG, PRERELEASE, PATCHED, PRIVATEBUILD, SPECIALBUILD.
-    set expectedFlags [expr {[string match *-dev $version] ? 2 : 0}]
-    check "$label carries the declared prerelease flag" \
-        [expr {([dict get $info flags] & [dict get $info flagsMask] & 0x2f) == $expectedFlags}] "flags=[dict get $info flags]"
+    check "$label carries no debug, prerelease or private-build flag" \
+        [expr {([dict get $info flags] & [dict get $info flagsMask] & 0x2f) == 0}] "flags=[dict get $info flags]"
 }
 
 proc ::vr::embeddedBuildPaths {path cache} {
@@ -114,16 +113,14 @@ proc ::vr::main {argv} {
     set header [open [file join $root src machteld.h] r]
     set text [read $header]
     close $header
-    # Windows' fixed version keeps the package API; the strings display the product.
+    # The version is one natural number. Windows' fixed version pads it with
+    # three zeros (31 is 31.0.0.0), and the string versions are exact.
     if {![regexp {(?n)^#define\s+MACHTELD_VERSION\s+"([1-9][0-9]*)"\s*$} $text -> version]} {
         error "src/machteld.h has no canonical MACHTELD_VERSION"
     }
     set numeric [list $version 0 0 0]
-    if {![regexp -line {^#define\s+MACHTELD_PRODUCT_VERSION\s+"([^"]+)"} $text -> product]} {
-        error "src/machteld.h has no canonical MACHTELD_PRODUCT_VERSION"
-    }
 
-    checkResource "full executable" $runtime "machteld runtime" machteld machteld.exe $product $numeric
+    checkResource "full executable" $runtime "machteld runtime" machteld machteld.exe $version $numeric
     set paths [embeddedBuildPaths $runtime $cache]
     check "full executable carries no repository or dependency-cache path" [expr {[llength $paths] == 0}] [join $paths {, }]
     if {$failures} {

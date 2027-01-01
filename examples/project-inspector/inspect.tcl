@@ -1,4 +1,4 @@
-package require machteld
+package require machteld 31-
 
 # Deliberately read-only. Potentially slow filesystem calls live in this child,
 # not a Tk callback. stdout is JSONL; stderr is human-readable diagnostics.

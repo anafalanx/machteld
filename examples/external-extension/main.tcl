@@ -1,4 +1,4 @@
-package require machteld
+package require machteld 31-
 fconfigure stdout -encoding utf-8 -translation lf
 fconfigure stderr -encoding utf-8 -translation lf
 try {

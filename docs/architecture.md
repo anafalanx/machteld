@@ -14,7 +14,7 @@ The product has three layers:
    WinHTTP, BCrypt, JSON, and statically linked SQLite.
 2. **Tcl runtime.** The prelude adds `version`, `manifest`, `scope`,
    `pty expect/strip`, `cli`, `log`, `worker`, `pool`, `pmap`, `docs` and `help`,
-   then provides package `machteld 30`.
+   then provides package `machteld 31`.
 3. **Program.** An opted-in entry remains ordinary Tcl. It receives normal
    `argv` and resolves the public short names through `::machteld::palette`
    on the global namespace path. Clipboard ownership is queried through the
@@ -51,7 +51,7 @@ executable path component when an ancestor can be traversed but not enumerated.
 
 Incremental development builds carry an inert `build-info.dict` at the archive
 root, beside `machteld.tcl`. It records schema `1`, channel `development`, the
-runtime API version, the working tree's base source revision, an input
+runtime version, the working tree's base source revision, an input
 SHA-256, and the reference corpus SHA-256. The revision is not a clean-checkout
 claim: the input digest identifies the actual build ingredients, including
 uncommitted runtime changes. The record contains no build-machine paths or
@@ -59,7 +59,8 @@ wall-clock timestamps. The build embeds it in the runtime executable.
 Clean reconstruction and historical release artifacts do not carry this
 development record. Absence is not evidence of signing or release authenticity;
 verify the artifact's hash
-and signature separately. `version` continues to report the runtime API version.
+and signature separately. `version` reports the same number with or without the
+record.
 
 Application archives carry `machteld-inventory.dict`. The launcher reads the
 pinned generation, verifies every member against its length and digest, and

@@ -1,5 +1,5 @@
 # Explicit example build only: never part of the Machteld runtime build.
-package require machteld
+package require machteld 31-
 namespace eval ::extension_example {
     variable here [file dirname [file normalize [info script]]]
 }

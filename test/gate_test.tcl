@@ -423,10 +423,9 @@ try {
 }
 
 set identity [::gate::identify [info nameofexecutable]]
-check {the gate identifies the signed build driver and its package API} \
-    [expr {[dict get $identity api] eq [package require machteld] &&
-        [dict get $identity version] eq [string trim [dict get [run -- [info nameofexecutable] --version] out]] &&
-        [dict get $identity sha256] eq [hash file sha256 [info nameofexecutable]]}]
+check {the gate names a runtime by its --version and SHA-256, and by nothing else} \
+    [expr {$identity eq [dict create version [package require machteld] \
+        sha256 [hash file sha256 [info nameofexecutable]]]}] $identity
 
 set work [file join [file normalize $::env(TEMP)] machteld-gate-test-[pid]-[binary encode hex [hash random 8]]]
 file mkdir $work
@@ -436,7 +435,7 @@ try {
     writeText [file join $work application_corpus_test.tcl] {set ::selected $argv}
     set probeInterp [interp create]
     try {
-        $probeInterp eval {package provide machteld 30}
+        $probeInterp eval {package provide machteld 31}
         $probeInterp eval [list source $legacy]
         check {the historical profile qualification entry selects the SQLite archive case} \
             [expr {[$probeInterp eval {set ::selected}] eq {sqlite-profile archive}}]
@@ -444,33 +443,6 @@ try {
 
     set tested [file join $work tested.bin]
     writeText $tested "tested bytes"
-    rename ::gate::readVersion ::gate::realReadVersion
-    proc ::gate::readVersion {runtime args} {
-        if {![llength $args]} {return $::fixtureVersion}
-        if {$args ne {--api} || $::fixtureApi eq "unavailable"} {
-            error "unexpected API query for $::fixtureVersion"
-        }
-        return $::fixtureApi
-    }
-    try {
-        foreach {fixtureVersion fixtureApi expectedApi} {
-            0.21 unavailable 0.21
-            30 unavailable 30
-            0.50-dev 30 30
-            0.50 30 30
-            0.51 30 30
-        } {
-            set reported [::gate::identify $tested]
-            check "gate identifies $fixtureVersion with API $expectedApi" \
-                [expr {[dict get $reported api] eq $expectedApi && [dict get $reported version] eq $fixtureVersion}]
-        }
-        foreach fixtureApi {unavailable 0.50-dev bogus} {
-            check "modern gate refuses a missing or invalid --api answer ($fixtureApi)" [catch {::gate::identify $tested}]
-        }
-    } finally {
-        rename ::gate::readVersion {}
-        rename ::gate::realReadVersion ::gate::readVersion
-    }
     set testedIdentity [dict create version fixture sha256 [hash file sha256 $tested]]
     set exits [file join $work exits.tcl]
     writeText $exits "package require machteld\nexit \[lindex \$argv 0\]\n"

@@ -1,7 +1,7 @@
 ---
 type: reference
 title: Command palette
-description: The public commands in Machteld 0.51 and how to use them together.
+description: The public commands in Machteld 31 and how to use them together.
 tags: [machteld, api, tcl, windows]
 ---
 
@@ -14,9 +14,8 @@ This page is a composition tour. The [complete reference](reference/machteld/ind
 has the exact command pages; `[manifest]` describes the running build and `docs`
 queries the embedded Machteld, Tcl, Tk and cffi manuals.
 
-This describes Machteld 0.51 and its Tcl package API 30. Use the selected
-executable's live `manifest`, artifact identity and embedded reference to
-check its capabilities.
+This describes Machteld 31. Use the selected executable's live `manifest`,
+artifact identity and embedded reference to check its capabilities.
 
 Use `intervals gaps lower upper endpoints` to find missing coverage in a
 closed range. The endpoints can come directly from a two-column SQLite
@@ -397,9 +396,10 @@ help contract
 
 ```
 
-`version` and `package require machteld` return `30`. Use `manifest` to inspect
-the live commands, `docs` to read the embedded manuals, and `help` for a
-short human-readable answer. To select a project entry and its assets, use
+`version` and `package require machteld` return the same number, which
+`machteld.exe --version` prints. Use `manifest` to inspect the live commands,
+`docs` to read the embedded manuals, and `help` for a short human-readable
+answer. To select a project entry and its assets, use
 `machteld.exe pack app.dict -o app.machteld`. [Packaging](packaging.md)
 
 ## Complete verb list

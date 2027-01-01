@@ -229,7 +229,7 @@ try {
     close $stagedPrelude
 }
 
-# An optional development receipt identifies content without changing the API
+# An optional development receipt identifies content without changing the
 # version. Read data, never source/eval it. Staging it inside the executable
 # avoids pairing a new binary with an old adjacent receipt. The source revision
 # is the working tree's base, not a clean-checkout claim; input_sha256 identifies

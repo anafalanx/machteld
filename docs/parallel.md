@@ -14,7 +14,7 @@ Code is installed once in a worker; requests carry data.
 ## Worker
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 
 worker on digest {path {alg sha256}} {
     hash file $alg $path

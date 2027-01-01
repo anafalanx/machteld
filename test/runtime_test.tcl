@@ -33,17 +33,26 @@ if {![regexp -line {^#define\s+MACHTELD_VERSION\s+"([1-9][0-9]*)"} $headerText -
 }
 
 set expected {app audio browser canon child cli clipboard desktop detach dirs docs graphviz hash help hls http intervals json links lock log manifest mtps pmap pool pty publish run scope store surface version wait watch worker wrap}
-check "package version matches machteld.h" [expr {[package require machteld] eq $expectedVersion}]
+check "the package, its present version and the version command give the one number in machteld.h" [expr {
+    [package require machteld] eq $expectedVersion && [package present machteld] eq $expectedVersion &&
+    [version] eq $expectedVersion}]
 # The version is one natural number, which Tcl reads as a major version: a
 # floor accepts this runtime and every later one, and an upper bound, which
 # Tcl excludes, refuses the runtime it names (the contract's entry rules).
 set nextVersion [expr {$expectedVersion + 1}]
-check "package floor and bounded range accept this runtime" [expr {
+set priorVersion [expr {$expectedVersion - 1}]
+check "this and an earlier package floor and a bounded range accept this runtime" [expr {
     [package require machteld $expectedVersion-] eq $expectedVersion &&
+    [package require machteld $priorVersion-] eq $expectedVersion &&
     [package require machteld $expectedVersion-$nextVersion] eq $expectedVersion}]
-check "package upper bound and later floor refuse this runtime" [expr {
-    [catch {package require machteld [expr {$expectedVersion - 1}]-$expectedVersion}] &&
-    [catch {package require machteld $nextVersion-}]}]
+check "package upper bound, later floor and bare earlier number refuse this runtime" [expr {
+    [catch {package require machteld $priorVersion-$expectedVersion}] &&
+    [catch {package require machteld $nextVersion-}] && [catch {package require machteld $priorVersion}]}]
+# 0.50 and 0.51 had a product number beside the package's. Nothing selects or
+# keeps a second one.
+check "the version command takes no selector and no second number is left" [expr {
+    [errcode_of {version -product}] eq {TCL WRONGARGS} && ![info exists ::machteld::productVersion] &&
+    [dict get [manifest] version args] eq {} && ![dict exists [manifest] version options]}]
 check "manifest exposes the compact runtime surface" [expr {
     [lsort [dict keys [manifest]]] eq $expected}]
 check "retired macht command is absent" [expr {
@@ -82,11 +91,6 @@ check "pool separates poison reply from raised codes" [expr {
 check "help advertises bounded embedded-reference discovery" [expr {
     [string match {*docs get*} [help]] && [string match {*docs search*} [help]] &&
     [string match {*docs schema*} [help]]}]
-check "version command agrees with machteld.h" [expr {[version] eq $expectedVersion}]
-check "Tcl can display the product label separately from the package API" [expr {
-    [regexp -line {^#define\s+MACHTELD_PRODUCT_VERSION\s+"([^"]+)"} $headerText -> expectedProduct] &&
-    [version -product] eq $expectedProduct}]
-check "version rejects unknown selectors" [expr {[catch {version -unknown}]}]
 set embedded_module_path [file normalize \
     [file join [file dirname [info library]] tcl9 9.0]]
 check "embedded Tcl modules include msgcat" [expr {

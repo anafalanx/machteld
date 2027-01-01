@@ -1,4 +1,4 @@
-package require -exact machteld 30
+package require machteld 31-
 package require machteld::sqlite 1.0
 
 # The app carries its own schema version and migration SQL. Its callers supply

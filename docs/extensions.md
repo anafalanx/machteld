@@ -26,7 +26,7 @@ dependencies. The verified example loads an exact DLL **from disk**, beside the
 application archive, independently of the current directory:
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 set bundle [file dirname [file normalize $argv0]]
 load [file join $bundle examplemath.dll] Examplemath
 puts [::examplemath::add 20 22]

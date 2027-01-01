@@ -2,7 +2,7 @@
 id: machteld/command/version
 type: command
 title: version
-summary: Query the runtime API or the product version.
+summary: Return Machteld's version number.
 commands: version
 ---
 
@@ -11,23 +11,23 @@ commands: version
 ## Synopsis
 
 ```tcl
-version ?-product?
+version
 ```
 
 ## Arguments and options
 
-Omit the option to query the Tcl package API. Use `-product` to get the
-version shown in the host's help and Windows file properties.
+Takes no arguments or options.
 
 ## Results
 
-`version` returns the same value as `package require machteld` and
-`machteld.exe --version --api`, currently `30`.
-`version -product` and `machteld.exe --version` return `0.51`.
+Returns the version, one natural number: `31` in Machteld 31.
+`package require machteld` and `package present machteld` return the same
+number, `machteld.exe --version` prints it, and Windows shows it as the file
+version and the product version. Every release raises it.
 
 ## Errors
 
-An unsupported option or extra arguments raise `TCL WRONGARGS`.
+Arguments raise `TCL WRONGARGS`.
 
 ## Lifetime and timeouts
 
@@ -36,8 +36,8 @@ Pure constant query with no retained state or timeout.
 ## Examples
 
 ```tcl
-package require machteld 30-
-puts "Machteld [version -product]"
+package require machteld 31-
+puts "Machteld [version]"
 ```
 
 ## Constraints
@@ -49,6 +49,9 @@ prove that a build passed acceptance, or authenticate a publisher. Use
 artifact hashes and verification receipts, the executable's own `manifest`, and
 its reference corpus when provenance matters. Incremental builds also carry an
 embedded development identity; clean reconstruction legitimately omits it.
+
+A program names the lowest number it was tested with. See `machteld/guide/contract`
+for the forms of that requirement.
 
 ## See also
 

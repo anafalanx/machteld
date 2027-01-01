@@ -436,29 +436,14 @@ proc ::gate::withLaneEnvironment {settings compilerBin script} {
     }
 }
 
-# Product and package API shared one value through the signed 0.21 and the
-# later integer-only development builds. Those hosts have no API selector.
-proc ::gate::readVersion {runtime args} {
-    set result [run -timeout 1m -- $runtime --version {*}$args]
+# The tested executable's identity: its --version and SHA-256.
+proc ::gate::identify {runtime} {
+    set result [run -timeout 1m -- $runtime --version]
     if {[dict get $result status] ne "ok" || [dict get $result exit] != 0} {
         fail "cannot identify the tested executable: [file nativename $runtime]"
     }
-    string trim [encoding convertfrom utf-8 [dict get $result out]]
-}
-
-proc ::gate::identify {runtime} {
-    set version [readVersion $runtime]
-    if {[regexp {^[1-9][0-9]*$} $version] ||
-            ([regexp {^0\.[0-9]+(?:\.[0-9]+)?$} $version] &&
-             [package vcompare $version 0.21] <= 0)} {
-        set api $version
-    } elseif {[regexp {^(?:0|[1-9][0-9]*)\.[0-9]{2}(?:-dev)?$} $version]} {
-        set api [readVersion $runtime --api]
-        if {![regexp {^[1-9][0-9]*$} $api]} {fail "invalid Tcl package API: $api"}
-    } else {
-        fail "invalid product version: $version"
-    }
-    dict create version $version api $api sha256 [hash file sha256 $runtime]
+    dict create version [string trim [encoding convertfrom utf-8 [dict get $result out]]] \
+        sha256 [hash file sha256 $runtime]
 }
 
 proc ::gate::seconds {started} {

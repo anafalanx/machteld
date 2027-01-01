@@ -1,4 +1,4 @@
-package require -exact machteld 30
+package require machteld 31-
 
 # Historical single-case entry point. The release gate runs the full corpus.
 set argv {sqlite-profile archive}
