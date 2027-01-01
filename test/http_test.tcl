@@ -231,6 +231,9 @@ try {
         foreach i {1 2 3} {outcome http get [at A $fine hold] {*}$options}
         check "no call uses a connection of another, options {$options}" {
             [llength [lsort -unique [lmap r [seen] {lindex $r 4}]]] == 3}
+        outcome http get [at A [say 302 [list Location [at A $fine hold]]] hold] {*}$options
+        check "nor does the request after a redirect, options {$options}" {
+            [llength [lsort -unique [lmap r [seen] {lindex $r 4}]]] == 2}
     }
     outcome http get $url,kept -signin server
     check "the steps of one sign-in share theirs" {

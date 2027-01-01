@@ -283,6 +283,10 @@ static void follow(Exchange *x, DWORD status, Tcl_Obj *location) {
         x->bodiless = 1;
         forget(&x->ask.type);
     }
+    /* A sign-in keeps the connection open for its own steps. The next request
+     * gets another: the server may close this one after its answer. */
+    BOOL done = TRUE;
+    (void)WinHttpSetOption(x->net.req, WINHTTP_OPTION_EXPIRE_CONNECTION, &done, sizeof done);
     http_url_free(&x->url);
     x->url = next;
     x->hops++;
