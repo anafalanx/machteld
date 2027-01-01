@@ -1,8 +1,8 @@
 package require machteld 0.21
 
 # test/version_resource_test.tcl -- every host carries exact VERSIONINFO derived
-# from the one canonical version, names its publisher, and carries no path of
-# the machine that built it.
+# from the one canonical version, names its publisher, has the icon that
+# tools/draw-icon.tcl draws, and carries no path of the machine that built it.
 #
 #     machteld.exe test/version_resource_test.tcl RUNTIME ?--cache DIR?
 #
@@ -69,6 +69,38 @@ proc ::vr::checkResource {label path description internalName originalFilename v
         [expr {([dict get $info flags] & [dict get $info flagsMask] & 0x2f) == 0}] "flags=[dict get $info flags]"
 }
 
+# The icon's directory as an executable holds it: the entry of each image, with
+# the number of a resource in place of the offset in the file.
+proc ::vr::checkIcon {label data icon} {
+    set group [resource $data 14]
+    set count [u16 $icon 4]
+    set same [expr {[llength [names $data 14]] == 1 && [string equal -nocase [lindex [names $data 14] 0] tk] &&
+        [string range $group 0 5] eq [string range $icon 0 5] && [llength [names $data 3]] == $count}]
+    for {set i 0} {$same && $i < $count} {incr i} {
+        set entry [expr {6 + 16 * $i}]
+        set placed [expr {6 + 14 * $i}]
+        set from [u32 $icon [expr {$entry + 12}]]
+        set same [expr {[string range $group $placed [expr {$placed + 11}]] eq [string range $icon $entry [expr {$entry + 11}]] &&
+            [resource $data 3 [u16 $group [expr {$placed + 12}]]] eq
+                [string range $icon $from [expr {$from + [u32 $icon [expr {$entry + 8}]] - 1}]]}]
+    }
+    check "$label has every size of the tracked icon, under the name that Tk uses" $same
+}
+
+proc ::vr::checkIcons {runtime cache} {
+    variable root
+    set icon [bytes [file join $root src machteld.ico]]
+    set drawn [file tempfile path]
+    close $drawn
+    try {
+        run -timeout 1m -- [file join $cache prefix bin tclsh90s.exe] [file join $root tools draw-icon.tcl] $path
+        check "the tracked icon is what tools/draw-icon.tcl draws" [expr {[bytes $path] eq $icon}]
+    } finally {file delete $path}
+    checkIcon "full executable" [bytes $runtime] $icon
+    zipfs mount $runtime iconCheck
+    try {checkIcon "template of wrapped programs" [bytes //zipfs:/iconCheck/basekit/app.exe] $icon} finally {zipfs unmount iconCheck}
+}
+
 proc ::vr::embeddedBuildPaths {path cache} {
     variable root
     set needles {}
@@ -121,6 +153,7 @@ proc ::vr::main {argv} {
     set numeric [list $version 0 0 0]
 
     checkResource "full executable" $runtime "machteld runtime" machteld machteld.exe $version $numeric
+    checkIcons $runtime [expr {$cache eq "" ? [file join $root .cache deps] : $cache}]
     set paths [embeddedBuildPaths $runtime $cache]
     check "full executable carries no repository or dependency-cache path" [expr {[llength $paths] == 0}] [join $paths {, }]
     if {$failures} {

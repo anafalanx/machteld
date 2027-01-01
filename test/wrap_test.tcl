@@ -261,11 +261,13 @@ proc checkWrap {work fixture} {
     file delete $archive
     set unbranded [::pe::bytes $fromArchive]
     set details [::pe::parse [::pe::resource $unbranded 16]]
-    verify "unspecified branding uses the filename, generic icon and blank ownership" {
+    verify "unspecified branding uses the filename, the template's icon and blank ownership" {
         [::pe::field $details ProductName] eq "from-archive" && [::pe::field $details FileDescription] eq "from-archive" &&
         [::pe::numbers $details] eq {0 0 0 0 0 0 0 0} && [::pe::field $details FileVersion] eq "0.0.0.0" &&
         [::pe::field $details CompanyName] eq "" && [::pe::field $details Author] eq "" &&
-        [::pe::field $details LegalCopyright] eq "" && [::pe::names $unbranded 14] eq {} && [::pe::names $unbranded 3] eq {}}
+        [::pe::field $details LegalCopyright] eq "" && [llength [::pe::names $template 14]] == 1 &&
+        [::pe::names $unbranded 14] eq [::pe::names $template 14] && [::pe::names $unbranded 3] eq [::pe::names $template 3] &&
+        [::pe::resource $unbranded 14] eq [::pe::resource $template 14] && [::pe::resource $unbranded 3] eq [::pe::resource $template 3]}
     set dir [file join $work {relocated app}]
     file mkdir $dir
     set moved [file join $dir "Renamed \u03a9.exe"]
