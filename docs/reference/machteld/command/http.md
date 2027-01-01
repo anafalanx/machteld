@@ -121,6 +121,14 @@ on a POST. Repeat one only when the application can tell.
 A body without a `Content-Length` and without chunks ends when the server closes
 the connection. Only then can Machteld not see that something is missing.
 
+Every call opens a connection of its own and closes it at the end, as the `http`
+package of Tcl does by default. A connection that is kept for the next call can
+be closed by the server in the meantime. That call would then fail, and nobody
+could say whether the server had seen it. The price is a new connection for each
+call, and over https a new agreement on keys, which for a small request takes
+longer than the request itself. To fetch many small things, ask for them in one
+request where the server allows it.
+
 ## Examples
 
 ```tcl

@@ -492,7 +492,7 @@ int http_open(Tcl_Interp *interp, const HttpUrl *url, const HttpOpts *o, int bod
          * servers listen to 127.0.0.1 alone; without the third option Windows
          * waits two seconds at the first address before it tries the next. */
         DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        BOOL both = TRUE;
+        BOOL both = TRUE, own = TRUE;
         h->session = WinHttpOpen(NULL, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                  WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
         if (h->session == NULL || !WinHttpSetTimeouts(h->session, 0, 0, 0, 0) ||
@@ -500,6 +500,11 @@ int http_open(Tcl_Interp *interp, const HttpUrl *url, const HttpOpts *o, int bod
                 !WinHttpSetOption(h->session, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &both, sizeof both)) {
             return http_win_error(interp, "cannot open an HTTP session", GetLastError());
         }
+        /* Windows keeps connections for the next session of this process. A server
+         * that closes one meanwhile makes the next request on it fail, and nobody
+         * can say whether the server has seen that request. So no exchange uses a
+         * connection of another. Without this option it would only share again. */
+        (void)WinHttpSetOption(h->session, WINHTTP_OPTION_DISABLE_GLOBAL_POOLING, &own, sizeof own);
     }
     h->conn = WinHttpConnect(h->session, url->host, url->port, 0);
     h->req = h->conn == NULL ? NULL : WinHttpOpenRequest(h->conn, verbs[o->method], url->path, NULL,
@@ -518,9 +523,9 @@ int http_open(Tcl_Interp *interp, const HttpUrl *url, const HttpOpts *o, int bod
      * policies alone do not do it: even the strictest one signs in to localhost
      * and to plain addresses.
      *
-     * Keep-alive off as well. Nothing but a redirect could use the connection
-     * again, and a server that closes it meanwhile would make that one fail. A
-     * sign-in needs it, for it belongs to a connection. */
+     * Keep-alive off as well. Within an exchange only a redirect could use the
+     * connection again, and the server may have closed it by then. A sign-in
+     * needs it, for it belongs to a connection. */
     DWORD off = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_KEEP_ALIVE;
     DWORD policy = o->signin == SIGNIN_SERVER ? WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW :
         WINHTTP_AUTOLOGON_SECURITY_LEVEL_PROXY_ONLY;

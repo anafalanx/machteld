@@ -10,12 +10,13 @@ package require machteld
 #   /answer/HOW/HEX     send them, then close, hold or drip a body without end
 #   /second/HEX/HEX     the first answer once, the second one ever after
 #   /steps/N            N redirects, one after the other, and then an answer
-#   /seen               the requests so far, as a list {server bytes ...}
+#   /seen               the requests so far, as a list {server connection bytes ...}
 if {[lindex $argv 0] eq "server"} {
     set seen {}
     proc accept {name channel address port} {
         chan configure $channel -blocking 0 -translation binary -buffering none
         set ::input($channel) {}
+        set ::number($channel) [incr ::connections]
         chan event $channel readable [list request $name $channel]
     }
     proc drip {channel} {
@@ -56,17 +57,17 @@ if {[lindex $argv 0] eq "server"} {
                 return
             }
             answer {
-                lappend ::seen $name [binary encode hex $whole]
+                lappend ::seen $name $::number($channel) [binary encode hex $whole]
                 reply $channel [lindex $path 1] [binary decode hex [lindex $path 2]]
             }
             second {
-                lappend ::seen $name [binary encode hex $whole]
+                lappend ::seen $name $::number($channel) [binary encode hex $whole]
                 set which 2
                 if {[incr ::count($target)] == 1} {set which 1}
                 reply $channel hold [binary decode hex [lindex $path $which]]
             }
             steps {
-                lappend ::seen $name [binary encode hex $whole]
+                lappend ::seen $name $::number($channel) [binary encode hex $whole]
                 set left [lindex $path 1]
                 if {$left > 0} {
                     reply $channel close "HTTP/1.1 302 Found\r\nLocation: /steps/[expr {$left - 1}]\r\nContent-Length: 0\r\n\r\n"
@@ -112,10 +113,10 @@ proc say {status {headers {}} {body {}}} {
 proc at {server raw {how close}} {
     return http://127.0.0.1:[dict get $::ports $server]/answer/$how/[binary encode hex $raw]
 }
-# The requests since the last time: a list of {server method headers body}.
+# The requests since the last time: a list of {server method headers body connection}.
 proc seen {} {
     set result {}
-    foreach {server hex} [dict get [http get http://127.0.0.1:[dict get $::ports A]/seen] body] {
+    foreach {server connection hex} [dict get [http get http://127.0.0.1:[dict get $::ports A]/seen] body] {
         set bytes [binary decode hex $hex]
         set cut [string first "\r\n\r\n" $bytes]
         set lines [split [string map {\r\n \n} [string range $bytes 0 $cut-1]] \n]
@@ -124,7 +125,7 @@ proc seen {} {
             regexp {^([^:]*): ?(.*)$} $line -> name value
             dict set headers [string tolower $name] $value
         }
-        lappend result [list $server [lindex $lines 0 0] $headers [string range $bytes $cut+4 end]]
+        lappend result [list $server [lindex $lines 0 0] $headers [string range $bytes $cut+4 end] $connection]
     }
     return $result
 }
@@ -222,6 +223,18 @@ try {
     check "the permission stays behind at another origin" {
         [outcome http get [at B [say 302 [list Location $url,far]]] -signin server] == 401 &&
         [lmap r [seen] {carried $r}] eq {{} {}}}
+
+    # --- connections ---
+    # A server may close a connection that it offered to keep. Who uses it again
+    # just then fails, and cannot know whether the server saw the request.
+    foreach options {{} {-signin proxy} {-signin server}} {
+        foreach i {1 2 3} {outcome http get [at A $fine hold] {*}$options}
+        check "no call uses a connection of another, options {$options}" {
+            [llength [lsort -unique [lmap r [seen] {lindex $r 4}]]] == 3}
+    }
+    outcome http get $url,kept -signin server
+    check "the steps of one sign-in share theirs" {
+        [lmap r [set steps [seen]] {carried $r}] eq {{} authorization} && [lindex $steps 0 4] == [lindex $steps 1 4]}
 
     # --- an answer that breaks off ---
     # Cut before every byte of its body, and whole. However the server says how
