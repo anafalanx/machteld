@@ -169,14 +169,15 @@ set ::machteld::manifest::native {
         kind c domain PTY
         doc machteld/command/pty
         codes {badvalue launch limit nohandle notfound oserror usage}
-        options {-arg0 -breakaway -cpu -dir -env -mem -timeout}
+        options {-arg0 -breakaway -cpu -dir -env -mem -timeout -winsize}
         subcommands {
-            spawn {options {-arg0 -breakaway -cpu -dir -env -mem} doc machteld/command/pty#spawn}
+            spawn {options {-arg0 -breakaway -cpu -dir -env -mem -winsize} doc machteld/command/pty#spawn}
             send  {options {} doc machteld/command/pty#send}
             read  {options -timeout doc machteld/command/pty#read}
+            resize {options {} doc machteld/command/pty#resize}
             close {options {} doc machteld/command/pty#close}
             list  {options {} doc machteld/command/pty#list}
-            info  {options {} returns {pending pid running token} doc machteld/command/pty#info}
+            info  {options {} returns {exit pending pid running token winsize} doc machteld/command/pty#info}
         }
     }
     run {

@@ -89,8 +89,9 @@ pty info $p
 pty close $p
 ```
 
-`pty` wraps ConPTY. Native subcommands are `spawn`, `send`, `read`, `close`,
-`list`, and `info`; Tcl adds `expect` and `strip`. `expect` glob-matches an
+`pty` wraps ConPTY. Native subcommands are `spawn`, `send`, `read`, `resize`,
+`close`, `list`, and `info`, which also tells the exit code; Tcl adds `expect` and
+`strip`. `expect` glob-matches an
 accumulating VT-stripped buffer and evaluates the selected body in the caller's
 scope. `strip` removes CSI, OSC, and common escape sequences without needing a
 live terminal. `read` returns immediately by default and waits only when given

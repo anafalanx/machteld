@@ -818,6 +818,46 @@ check "pty token is listed" [expr {$pty_token in [pty list]}]
 pty close $pty_token
 check "pty close releases the token" [expr {$pty_token ni [pty list]}]
 
+# The size of the terminal, at the start and later, and the exit code.
+proc pty_end {token {key running} {value 0}} {
+    for {set round 0} {$round < 1000 && [dict get [pty info $token] $key] ne $value} {incr round} { after 20 }
+    return [pty info $token]
+}
+set pty_token [pty spawn -- $FIXTURE terminal-size 1 1]
+check "a terminal has 80 columns and 25 rows unless told otherwise" [expr {
+    [pty expect $pty_token -timeout 20s {{*FIRST 80x25*} {expr 1} timeout {expr 0}}] &&
+    [dict get [pty info $pty_token] winsize] eq {80 25}}]
+check "the exit code is empty while the program runs" [expr {[dict get [pty info $pty_token] exit] eq {}}]
+pty close $pty_token
+set pty_token [pty spawn -winsize {100 30} -- $FIXTURE terminal-size 132 43]
+check "-winsize sets the size at the start" [expr {
+    [pty expect $pty_token -timeout 20s {{*FIRST 100x30*} {expr 1} timeout {expr 0}}] &&
+    [dict get [pty info $pty_token] winsize] eq {100 30}}]
+pty resize $pty_token {132 43}
+check "pty resize changes it while the program runs" [expr {
+    [pty expect $pty_token -timeout 20s {{*THEN 132x43*} {expr 1} timeout {expr 0}}] &&
+    [dict get [pty info $pty_token] winsize] eq {132 43}}]
+set state [pty_end $pty_token]
+check "the exit code can be read when the program has ended" [expr {[dict get $state exit] == 9}]
+foreach size {{} 80 {80 25 1} {0 25} {80 -1} {80 32768} {wide high}} {
+    check "a terminal of size {$size} is refused" [expr {
+        [errcode_of {pty resize $pty_token $size}] eq {MACHTELD PTY badvalue} &&
+        [errcode_of {pty spawn -winsize $size -- $FIXTURE ok x}] eq {MACHTELD PTY badvalue}}]
+}
+check "a refused size changes nothing" [expr {[dict get [pty info $pty_token] winsize] eq {132 43}}]
+pty close $pty_token
+set pty_token [pty spawn -- $FIXTURE exit 259]
+check "an exit code of 259 is not taken for a running program" [expr {[dict get [pty_end $pty_token] exit] == 259}]
+pty close $pty_token
+set descendant_pidfile [file join $WORK pty-descendant.pid]
+set pty_token [pty spawn -- $FIXTURE descendant-parent 60000 $descendant_pidfile]
+set state [pty_end $pty_token exit 0]
+check "a program can end before what it started" [expr {[dict get $state exit] == 0 && [dict get $state running]}]
+pty close $pty_token
+check "pty close ends what the program left behind" [wait_for_dead [string trim [slurp $descendant_pidfile]]]
+check "pty resize has its errors" [expr {
+    [errcode_of {pty resize nope {80 25}}] eq {MACHTELD PTY nohandle} && [errcode_of {pty resize}] eq {MACHTELD PTY usage}}]
+
 # A pty child's stdio must bind to the pseudoconsole even when the PARENT's own
 # stdio is not a console. CreateProcess duplicates a parent's non-console std
 # handles into a console child even with bInheritHandles=FALSE, so a pty launch

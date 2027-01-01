@@ -384,6 +384,26 @@ static int stream_numbers(DWORD lines, DWORD length, int both) {
     return 0;
 }
 
+/* The size of the terminal now, and again once it is `columns` by `rows`. */
+static int terminal_size(DWORD columns, DWORD rows) {
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    for (int line = 0; line < 2;) {
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        if (!GetConsoleScreenBufferInfo(output, &info)) return EXIT_OUTPUT;
+        DWORD wide = (DWORD)(info.srWindow.Right - info.srWindow.Left + 1);
+        DWORD high = (DWORD)(info.srWindow.Bottom - info.srWindow.Top + 1);
+        if (line == 0 || (wide == columns && high == rows)) {
+            char text[48];
+            snprintf(text, sizeof(text), "%s %lux%lu\n", line++ == 0 ? "FIRST" : "THEN",
+                     (unsigned long)wide, (unsigned long)high);
+            if (!write_text(output, text)) return EXIT_OUTPUT;
+        } else {
+            Sleep(10);
+        }
+    }
+    return 9;
+}
+
 /* Environment entries normally split at their first '='. The hidden per-drive
  * current-directory entries use =C:=C:\path, whose name is =C:. */
 static size_t environment_name_length(const wchar_t *entry) {
@@ -514,6 +534,9 @@ int wmain(int argc, wchar_t **argv) {
         DWORD delay = milliseconds(argv[2]);
         return delay == UINT32_MAX ? EXIT_USAGE
                                    : descendant_parent(delay, argv[3]);
+    }
+    if (wcscmp(argv[1], L"terminal-size") == 0 && argc == 4) {
+        return terminal_size(milliseconds(argv[2]), milliseconds(argv[3]));
     }
     if (wcscmp(argv[1], L"console-state") == 0 && argc == 2) {
         char state[96];

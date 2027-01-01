@@ -317,6 +317,7 @@ typedef struct {
     int                channels;   /* -channels: hand the pipes over as Tcl channels */
     int                inherit;    /* -inherit: the child gets OUR stdio, not pipes */
     const char        *arg0;       /* -arg0: what the child reads as argv[0], if not its own path */
+    COORD              winsize;    /* -winsize: columns and rows of a pseudoconsole */
     int                cmd_index;  /* objv index where the command begins */
 } run_opts;
 
@@ -337,7 +338,8 @@ enum {
     OPT_ONEXIT   = 1u << 13,
     OPT_BREAKAWAY = 1u << 14,
     OPT_WAIT     = 1u << 15,
-    OPT_TRUNCATE = 1u << 16
+    OPT_TRUNCATE = 1u << 16,
+    OPT_WINSIZE  = 1u << 17
 };
 
 /* The domain names the public command, not the internal helper. */
@@ -483,7 +485,7 @@ static const struct { const char *name; unsigned bit; } option_names[] = {
     { "-env", OPT_ENV },           { "-inherit", OPT_INHERIT },     { "-mem", OPT_MEM },
     { "-onerr", OPT_ONERR },       { "-onexit", OPT_ONEXIT },       { "-onout", OPT_ONOUT },
     { "-stdin", OPT_STDIN },       { "-timeout", OPT_TIMEOUT },     { "-truncate", OPT_TRUNCATE },
-    { "-wait", OPT_WAIT },         { "-window", OPT_WINDOW }
+    { "-wait", OPT_WAIT },         { "-window", OPT_WINDOW },       { "-winsize", OPT_WINSIZE }
 };
 enum { OPTION_COUNT = sizeof(option_names) / sizeof(option_names[0]) };
 
@@ -524,9 +526,23 @@ static long long wait_duration(Tcl_Interp *interp, const char *dom, const char *
     return -1;
 }
 
+/* The size of a terminal as Tcl's own consoles give it: columns and rows. */
+static int winsize_of(Tcl_Interp *interp, const char *dom, Tcl_Obj *value, COORD *size) {
+    Tcl_Size n;
+    Tcl_Obj **part;
+    int columns, rows;
+    if (Tcl_ListObjGetElements(NULL, value, &n, &part) != TCL_OK || n != 2 ||
+        Tcl_GetIntFromObj(NULL, part[0], &columns) != TCL_OK || Tcl_GetIntFromObj(NULL, part[1], &rows) != TCL_OK ||
+        columns < 1 || columns > SHRT_MAX || rows < 1 || rows > SHRT_MAX)
+        return mt_errorf(interp, dom, "badvalue", "bad window size \"%s\": expected columns and rows, "
+                         "two integers from 1 to 32767 such as {80 25}", Tcl_GetString(value));
+    *size = (COORD){ .X = (SHORT)columns, .Y = (SHORT)rows };
+    return TCL_OK;
+}
+
 static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
                       Tcl_Obj *const objv[], int i0, unsigned allowed, run_opts *o) {
-    *o = (run_opts){ .timeout_ms = -1 };
+    *o = (run_opts){ .timeout_ms = -1, .winsize = { .X = 80, .Y = 25 } };
     int i = i0;
     for (; i < objc; i++) {
         const char *name = Tcl_GetString(objv[i]);
@@ -571,7 +587,8 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
             if (word < 0) return TCL_ERROR;
             *(int *)((char *)o + choices[which].field) = word;
             break;
-        }        case OPT_WINDOW: {
+        }
+        case OPT_WINDOW: {
             static const wj_window_mode modes[] = { WJ_WINDOW_DEFAULT, WJ_WINDOW_VISIBLE, WJ_WINDOW_HIDDEN,
                                                     WJ_WINDOW_VISIBLE };
             int word = word_of(interp, dom, name, value,
@@ -601,6 +618,9 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
             o->cpu_100ns = (unsigned long long)ms * 10000ULL;
             break;
         }
+        case OPT_WINSIZE:
+            if (winsize_of(interp, dom, value, &o->winsize) != TCL_OK) return TCL_ERROR;
+            break;
         case OPT_DIR:
             if (text == NULL) return mt_error(interp, dom, "badvalue", "the folder in -dir contains NUL");
             o->dir = text;
@@ -1671,6 +1691,7 @@ typedef struct pty_output_s {
 typedef struct pty_s {
     char    token[32];
     HPCON   hpc;
+    COORD   winsize;
     wj_job *job;
     void   *proc;
     int     pid;
@@ -1714,7 +1735,6 @@ static DWORD WINAPI writer_thread(LPVOID arg) {
 }
 
 static pty_t *pty_find(proc_ctx *ctx, const char *token) {
-
     for (pty_t *p = ctx->ptys; p; p = p->next) {
         if (strcmp(p->token, token) == 0) return p;
     }
@@ -1844,8 +1864,7 @@ static int pty_free(proc_ctx *ctx, pty_t *p) {
 }
 
 /* Errors as in child_launch. */
-static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int cargc, const char **cargv,
-                        int cols, int rows) {
+static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int cargc, const char **cargv) {
     const char *reason = NULL, **err = &reason;
     char *exe = wj_find_program(cargv[0], o->dir, o->env_block);
     if (exe == NULL) { no_program(interp, "PTY", cargv[0]); return NULL; }
@@ -1866,9 +1885,7 @@ static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int carg
         *err = "CreatePipe failed"; goto done;
     }
 
-    COORD size;
-    size.X = (SHORT)cols; size.Y = (SHORT)rows;
-    if (FAILED(CreatePseudoConsole(size, inR, outW, 0, &hpc))) {
+    if (FAILED(CreatePseudoConsole(o->winsize, inR, outW, 0, &hpc))) {
         *err = "CreatePseudoConsole failed"; goto done;
     }
     /* the pseudoconsole owns its own refs to the child-side ends now */
@@ -1886,7 +1903,7 @@ static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int carg
     if (result == NULL) { *err = "out of memory"; goto done; }
     if (wj_launch(&start, &pid, &proc, err) != 0) goto done;
 
-    result->hpc = hpc; result->job = job; result->proc = proc;
+    result->hpc = hpc; result->job = job; result->proc = proc; result->winsize = o->winsize;
     result->pid = pid; result->inW = inW; result->outR = outR;
     snprintf(result->token, sizeof result->token, "pty#%lld", next_token());
     result->next = ctx->ptys; ctx->ptys = result;
@@ -1918,21 +1935,21 @@ done:
 
 static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     proc_ctx *ctx = (proc_ctx *)cd;
-    static const char *const subs[] = { "spawn", "send", "read", "close", "list", "info", NULL };
-    enum { SPAWN, SEND, READ, CLOSE, LIST, INFO };
+    static const char *const subs[] = { "spawn", "send", "read", "resize", "close", "list", "info", NULL };
+    enum { SPAWN, SEND, READ, RESIZE, CLOSE, LIST, INFO };
     int idx;
     if (objc < 2) return mt_error(interp, "PTY", "usage", "pty subcommand ?arg ...?");
     if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
-        return mt_errorf(interp, "PTY", "usage", "unknown subcommand \"%s\": expected spawn, send, read, close, list or info", Tcl_GetString(objv[1]));
+        return mt_errorf(interp, "PTY", "usage", "unknown subcommand \"%s\": expected spawn, send, read, resize, close, list or info", Tcl_GetString(objv[1]));
 
     if (idx == SPAWN) {
         run_opts o;
-        unsigned allowed = OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 | OPT_ENV | OPT_BREAKAWAY;
+        unsigned allowed = OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 | OPT_ENV | OPT_BREAKAWAY | OPT_WINSIZE;
         if (parse_opts(interp, "PTY", objc, objv, 2, allowed, &o) != TCL_OK) return TCL_ERROR;
         int cargc = 0;
         const char **cargv = launch_words(interp, "PTY", objc, objv, &o, "pty spawn ?option value ...?", &cargc);
         if (cargv == NULL) return TCL_ERROR;
-        pty_t *p = pty_spawn(interp, ctx, &o, cargc, cargv, 80, 25);
+        pty_t *p = pty_spawn(interp, ctx, &o, cargc, cargv);
         free(o.env_block);
         free(cargv);
         if (p == NULL) return TCL_ERROR;
@@ -1969,6 +1986,14 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
             return mt_error(interp, "PTY", "oserror", e);
         int running = active > 0;
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("running", -1), Tcl_NewIntObj(running));
+        /* The program itself can end before what it started. Its exit code may be
+         * any number, also the one that stands for a running process. */
+        DWORD code = 0;
+        int ended = WaitForSingleObject(p->proc, 0) == WAIT_OBJECT_0 && GetExitCodeProcess(p->proc, &code);
+        Tcl_DictObjPut(interp, d, Tcl_NewStringObj("exit", -1),
+                       ended ? Tcl_NewWideIntObj((Tcl_WideInt)code) : Tcl_NewObj());
+        Tcl_Obj *size[2] = { Tcl_NewIntObj(p->winsize.X), Tcl_NewIntObj(p->winsize.Y) };
+        Tcl_DictObjPut(interp, d, Tcl_NewStringObj("winsize", -1), Tcl_NewListObj(2, size));
         DWORD avail = 0;
         if (!PeekNamedPipe(p->outR, NULL, 0, NULL, &avail, NULL)) avail = 0;
         unsigned long long total = (unsigned long long)p->queued_bytes +
@@ -1979,6 +2004,16 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("pending", -1),
                        Tcl_NewWideIntObj(pending));
         Tcl_SetObjResult(interp, d);
+        return TCL_OK;
+    }
+    case RESIZE: {
+        COORD size;
+        if (objc != 4) return mt_error(interp, "PTY", "usage", "pty resize token {columns rows}");
+        if (winsize_of(interp, "PTY", objv[3], &size) != TCL_OK) return TCL_ERROR;
+        HRESULT hr = ResizePseudoConsole(p->hpc, size);
+        if (FAILED(hr)) return mt_errorf(interp, "PTY", "oserror", "cannot resize \"%s\": Windows error 0x%08lx",
+                                         p->token, (unsigned long)hr);
+        p->winsize = size;
         return TCL_OK;
     }
     case SEND: {

@@ -279,7 +279,7 @@ proc ::machteld::_dur2ms {dom d} {
     return [expr {$normalized * $factor}]
 }
 
-# pty: extend the C core (spawn/send/read/close/list) with a Tcl-level `expect`,
+# pty: extend the C core (spawn/send/read/resize/close/list) with a Tcl-level `expect`,
 # an interaction loop layered over `pty read`. The C command is renamed aside and
 # a namespace ensemble re-presents it as `pty` with the extra subcommand.
 if {[info commands ::machteld::pty] ne ""} {
@@ -343,6 +343,7 @@ if {[info commands ::machteld::pty] ne ""} {
         spawn  {::machteld::PtyCore spawn}
         send   {::machteld::PtyCore send}
         read   {::machteld::PtyCore read}
+        resize {::machteld::PtyCore resize}
         close  {::machteld::PtyCore close}
         list   {::machteld::PtyCore list}
         info   {::machteld::PtyCore info}
