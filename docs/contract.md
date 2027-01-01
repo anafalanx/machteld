@@ -16,8 +16,8 @@ reference and artifact identity for the commands it actually provides.
 
 ## Platform
 
-Machteld targets x64 Windows 11 25H2 (build 26200) and Windows
-Server 2025 (build 26100) or newer. Windows 10 and Server 2022/2019 are below
+Machteld targets x64 Windows 11 24H2 and Windows Server 2025, both build 26100,
+or newer. Windows 10, older Windows 11 and Server 2022/2019 are below
 the contracted floor, and ARM64 is not a target. These are the platform policy,
 not a claim of acceptance on every listed OS. The baseline was tested on the
 Windows 11 build PC and in hosted Windows Server 2025 CI. Record fresh
