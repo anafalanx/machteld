@@ -357,7 +357,9 @@ exit 37
     try {
         cd $work
         set ::env(ENTRY_TEST_EXE) [file nativename $runtime]
-        catch {exec $shell /d /c foreground.cmd} message options
+        # By path: cmd does not search the current folder when the caller's
+        # environment holds NoDefaultCurrentDirectoryInExePath.
+        catch {exec $shell /d /c .\\foreground.cmd} message options
     } finally {
         cd $previousDir
         if {$hadExe} { set ::env(ENTRY_TEST_EXE) $previousExe } else { unset ::env(ENTRY_TEST_EXE) }
