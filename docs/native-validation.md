@@ -46,6 +46,7 @@ public-network and visible-GUI acceptance remain separate opt-ins.
 | Authored native code | GCC `-fanalyzer`, warnings as errors, required use-after-free diagnostic canary | Complete path coverage or absence of defects |
 | Command-line construction | Golden vectors, allocation-failure injection, Unicode/CRT round trips, malformed argument checks | Every third-party application's private argument parser |
 | Hash contexts | Two interpreters in one process, lengths beyond what the providers take, and teardown with live contexts, under undefined-behavior traps | Every provider and every length |
+| `mtps kill -tree` | Made-up processes with reused numbers, unknown ages and refused access, under undefined-behavior traps | Processes that start others faster than a snapshot is taken |
 | JSON | Existing JSONTestSuite plus fixed-seed malformed-byte mutations, NUL/Unicode keys and strings, depth composition, retained child values and repeated error paths | Unbounded fuzzing or heap-safety instrumentation |
 | Filesystem/publication | Malformed path refusal preserves candidate/destination, exact Unicode filenames, synthetic final-path capacity boundary, checked allocation arithmetic | A transaction against hostile concurrent namespace changes |
 | Store/HTTP ownership | Injected SQLite step/finalization errors and repeated-header key destruction | Instrumented SQLite internals or general database functionality |
@@ -59,7 +60,7 @@ capabilities each time it runs and records unavailable ones as
 instrumentation: a clean canary must succeed, while signed-overflow and
 array-bounds negative canaries must trap. Every native-validation run checks
 that canary and then runs, under those traps, the command-line/Unicode tests,
-JSON plus yyjson, the included hash/directory/store/HTTP boundary code. GCC's analyzer, the
+JSON plus yyjson, the included hash/process-tree/directory/store/HTTP boundary code. GCC's analyzer, the
 sanitizer probes, and the Tk and Unicode-path checks below run in the full
 analysis, the group's last step. Tcl/Tk and SQLite dependencies are not
 instrumented. No address-sanitizer, leak-sanitizer, or thread-sanitizer

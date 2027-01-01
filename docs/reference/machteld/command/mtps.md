@@ -22,14 +22,24 @@ mtps kill pid ?-tree?
 process snapshot, finds descendants, and terminates deepest descendants before
 the selected root. Without `-tree`, only the one PID is targeted.
 
+Windows tells only the number of the process that started another one, and gives
+the number of an ended process to a new one. So `-tree` also compares ages: a
+process older than its supposed parent was started by an earlier process with
+the same number, and is left alone. So is one whose number has changed hands
+since the snapshot.
+
 ## Results
 
 `list` returns process dicts; `info` returns one. Rows contain `pid`, `ppid`,
 `name`, `threads`, `access`, `exe`, `mem`, `private`, `cpu`, and `started`.
 When access is unavailable, detailed fields are empty rather than misleading
-zeroes. CPU is milliseconds and `started` is Unix epoch seconds. `kill -tree`
+zeroes. CPU is milliseconds and `started` is Unix epoch seconds. A process that
+has ended is not in the list, although Windows keeps its entry while some program
+still holds on to it. `kill -tree`
 returns `{killed list failed list}`; each failed row has `pid` and stable code
-`denied` or `notfound`. Successful non-tree kill returns the same shape.
+`denied` or `notfound`. A descendant that this user may not look at is reported
+as `denied`, and nothing below it is ended: its age is not known. Successful
+non-tree kill returns the same shape.
 
 ## Errors
 
@@ -53,8 +63,8 @@ set report [mtps kill $pid -tree]
 
 ## Constraints
 
-Machine processes are not Machteld-owned. Processes can exit, fork, or reuse a
-PID during the operation. Tree kill is therefore best effort; use `child kill`
+Machine processes are not Machteld-owned. Processes can exit or start others
+during the operation. Tree kill is therefore best effort; use `child kill`
 for a tree launched by Machteld, where a Job Object supplies exact lifetime
 ownership. System PIDs 0 and 4 are refused.
 
@@ -160,7 +170,8 @@ No ownership survives return.
 
 #### Constraints
 
-Descendants born after the snapshot can escape and PID reuse can race the call.
+Descendants born after the snapshot can escape. A descendant whose own parent has
+already ended is not found: Windows keeps no record of that parent.
 
 #### See also
 

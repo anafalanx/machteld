@@ -136,6 +136,10 @@ proc ::na::trappedSteps {layout gcc out {runtime {}}} {
     lappend steps [dict create label "trapped hash sequence boundary: compile" argv [list $gcc {*}$flags \
         [file join $test hash_boundary_test.c] {*}$tcl -o $hashBoundary]]
     lappend steps [dict create label "trapped hash sequence boundary" argv [list $hashBoundary]]
+    set tree [file join $out process-tree-trap.exe]
+    lappend steps [dict create label "trapped process tree: compile" argv [list $gcc {*}$flags \
+        [file join $fixtures process_tree_driver.c] [file join $src wintext.c] {*}$tcl -o $tree]]
+    lappend steps [dict create label "trapped process tree" argv [list $tree]]
     set outputOwner [file join $out audio-output-trap.exe]
     lappend steps [dict create label "trapped PCM output lifetime: compile" argv [list $gcc {*}$flags \
         [file join $fixtures audio_output_startup.c] {*}$tcl -o $outputOwner]]
@@ -298,6 +302,7 @@ proc ::na::main {argv} {
             {filesystem length/capacity boundaries}
             {SQLite result cleanup and HTTP header-key ownership}
             {hash contexts, their tokens and their teardown}
+            {descendants of a process whose number was used before}
             {aligned PCM allocation, startup failures and owner teardown order}
             {Cloud Files provider outcomes and encoding detector availability}
             {UDP lifetime and Windows network adapter errors}
@@ -336,7 +341,7 @@ proc ::na::main {argv} {
         }
         foreach relative {
             tools/native-analysis.tcl tools/buildlib.tcl test/cmdline_test.c test/cmdline_alloc_test.c
-            test/wintext_test.c test/hash_boundary_test.c test/fixtures/localfiles_driver.c test/fixtures/encoding_driver.c test/fixtures/network_driver.c test/fixtures/udp_driver.c
+            test/wintext_test.c test/hash_boundary_test.c test/fixtures/process_tree_driver.c test/fixtures/localfiles_driver.c test/fixtures/encoding_driver.c test/fixtures/network_driver.c test/fixtures/udp_driver.c
             test/fixtures/nts_crypto.c test/fixtures/nts_lifetime.c test/fixtures/nts_server.c test/nts_test.tcl
             test/json_test.tcl test/native_adversarial_test.tcl
             test/fixtures/native_analysis_canary.c test/fixtures/native_analysis_driver.c test/fixtures/audio_output_startup.c
