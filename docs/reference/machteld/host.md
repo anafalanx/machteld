@@ -41,6 +41,9 @@ lappend auto_path [file join [file dirname [info script]] lib]
 ::tcl::tm::path add [file join [file dirname [info script]] modules]
 ```
 
+`package require registry` and `package require dde` load Tcl's two Windows
+packages.
+
 ## Check an application without running it
 
 `machteld.exe --check TARGET --json` accepts a UTF-8 script, a directory with

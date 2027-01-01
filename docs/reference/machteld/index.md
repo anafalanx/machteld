@@ -37,7 +37,8 @@ Plain `interp create` creates a Tcl child interpreter in the same process.
 It starts without the full palette, and `package require machteld` and
 `package require sqlite3` fail in a fresh child with its default package
 paths. Some optional packages are independently loadable there, including
-`cffi`, `machteld::files`, `machteld::network` and `machteld::encoding`
+`cffi`, `machteld::files`, `machteld::network` and `machteld::encoding`, and
+Tcl's own `registry` and `dde`,
 in an ordinary trusted child. Choose a supervised worker for code that
 expects the full application runtime, and open its database connection there.
 

@@ -191,6 +191,17 @@ foreach interpreter [list {} [interp create]] {
         [llength $lines] == 2 && [string match {1.0 2.0 1.7.*} [lindex $lines 0]] &&
         [string match {1.0 2.0 1.7.*} [lindex $lines 1]]}] $result
     check "adding folders brings back none that the environment names" [expr {[readText $marks] eq ""}] [readText $marks]
+
+    # Tcl's own two Windows packages are part of the executable.
+    foreach interpreter [list {} [interp create]] {
+        foreach {package command} {registry registry dde dde} {
+            set version [interp eval $interpreter [list package require $package]]
+            check "package require $package loads $version [expr {$interpreter eq {} ? {} : {in a child interpreter}}]" \
+                [expr {$version ne "" && [interp eval $interpreter [list info commands $command]] eq $command}]
+        }
+    }
+    check "registry reads a value" [expr {
+        [registry get {HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion} CurrentBuildNumber] >= 26100}]
 } finally {
     file delete -force -- $work
 }

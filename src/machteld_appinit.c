@@ -5,6 +5,9 @@
 #include "machteld.h"
 #include "tk.h"
 
+extern int Registry_Init(Tcl_Interp *interp);     /* Tcl's own Windows packages */
+extern int Dde_Init(Tcl_Interp *interp);
+extern int Dde_SafeInit(Tcl_Interp *interp);
 extern int Cffi_Init(Tcl_Interp *interp);
 extern int Machteldgraphviz_Init(Tcl_Interp *interp);
 extern int Machteldintervals_Init(Tcl_Interp *interp);
@@ -53,7 +56,8 @@ extern int Machteldbrowser_Init(Tcl_Interp *interp); /* src/browser.c */
  * program that needs more adds the folder itself.
  *
  * Tcl calls a tclInit command that exists instead of searching for init.tcl
- * on its own. auto_path is set before init.tcl runs, because that keeps
+ * on its own. It also announces its two Windows packages there, so this one
+ * does the same. auto_path is set before init.tcl runs, because that keeps
  * TCLLIBPATH out, and again afterwards, because init.tcl adds ../lib.
  *
  * tm.tcl is loaded when a module is first looked for, and once more after
@@ -69,6 +73,8 @@ static const char embedded_libraries[] =
     "    set auto_path {}\n"
     "    uplevel #0 {source $tcl_library/init.tcl}\n"
     "    set auto_path [list $tcl_library " MACHTELD_PAYLOAD "]\n"
+    "    package ifneeded registry 1.3.7 {load {} Registry}\n"
+    "    package ifneeded dde 1.4.6 {load {} Dde}\n"
     "    namespace eval ::tcl::tm {}\n"
     "    proc ::tcl::tm::info {question args} {\n"
     "        switch -- $question {\n"
@@ -142,6 +148,9 @@ Machteld_RegisterLibs(Tcl_Interp *interp)
     if (Machteldresource_Init(interp) != TCL_OK ||
             Tcl_CreateObjCommand(interp, "::machteld::WrapTemplate",
                 Machteld_WrapTemplate, NULL, NULL) == NULL) return TCL_ERROR;
+    /* Every interpreter's tclInit announces these two. */
+    Tcl_StaticLibrary(NULL, "Registry", Registry_Init, NULL);
+    Tcl_StaticLibrary(NULL, "Dde", Dde_Init, Dde_SafeInit);
     Tcl_StaticLibrary(NULL, "Machteldfiles", Machteldfiles_Init, NULL);
     Tcl_StaticLibrary(NULL, "Machteldnetwork", Machteldnetwork_Init, NULL);
     if (Tcl_EvalEx(interp, "package ifneeded machteld::network 1.0 {load {} Machteldnetwork}",
