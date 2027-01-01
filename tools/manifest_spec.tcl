@@ -31,7 +31,7 @@ set ::machteld::manifest::native {
         limits {compressed_buffer_bytes 262144 playlist_bytes 1048576 segment_bytes 16777216}
     }
     canon {
-        kind c domain DIRS codes {badvalue dangling notfound oserror} options {}
+        kind c domain DIRS codes {badvalue busy dangling denied notfound oserror} options {}
         doc machteld/command/canon
         returns {file kind links path volume}
     }
@@ -77,7 +77,7 @@ set ::machteld::manifest::native {
         options {-arg0 -dir -env}
     }
     dirs {
-        kind c domain DIRS codes {badvalue notfound oserror usage}
+        kind c domain DIRS codes {badvalue busy denied notfound oserror usage}
         doc machteld/command/dirs
         options {-depth -prune}
         returns {depthlimited dirs errors links maxdepth paths pruned root}
@@ -142,7 +142,7 @@ set ::machteld::manifest::native {
         }
     }
     links {
-        kind c domain DIRS codes {badvalue notfound oserror usage}
+        kind c domain DIRS codes {badvalue busy denied notfound oserror usage}
         doc machteld/command/links
         options {-depth -hardlinks -prune}
         returns {depthlimited dirs entered errors files links maxdepth multilinked pruned root}

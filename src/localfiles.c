@@ -5,8 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <wchar.h>
-#include "machteld.h"
-#include "wintext.h"
+#include "winfile.h"
 
 static int files_error(Tcl_Interp *interp, const char *code, const char *message) {
     Tcl_SetObjResult(interp, Tcl_NewStringObj(message, -1));
@@ -14,31 +13,13 @@ static int files_error(Tcl_Interp *interp, const char *code, const char *message
     return TCL_ERROR;
 }
 
-static int win_error(Tcl_Interp *interp, const char *operation, DWORD error) {
-    const char *code = "oserror";
-    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) code = "notfound";
-    else if (error == ERROR_ACCESS_DENIED || error == ERROR_CLOUD_FILE_ACCESS_DENIED) code = "denied";
-    else if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) code = "busy";
-    else if (error == ERROR_FILE_OFFLINE || error == ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING ||
-             error == ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE || error == ERROR_REMOTE_STORAGE_NOT_ACTIVE) code = "offline";
-    Tcl_SetObjResult(interp, Tcl_ObjPrintf("%s (Windows error %lu)", operation, (unsigned long)error));
-    Tcl_SetErrorCode(interp, "MACHTELD", "FILES", code, NULL);
+static int win_error(Tcl_Interp *interp, const char *action, Tcl_Obj *path, DWORD error) {
+    Machteld_FileError(interp, "FILES", action, path, error);
+    /* The contents are elsewhere, and who keeps them cannot be asked. */
+    if (error == ERROR_FILE_OFFLINE || error == ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING ||
+        error == ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE || error == ERROR_REMOTE_STORAGE_NOT_ACTIVE)
+        Tcl_SetErrorCode(interp, "MACHTELD", "FILES", "offline", NULL);
     return TCL_ERROR;
-}
-
-static const wchar_t *native_path(Tcl_Interp *interp, Tcl_Obj *path) {
-    Tcl_Size n;
-    const Tcl_UniChar *text = Tcl_GetUnicodeFromObj(path, &n);
-    for (Tcl_Size i = 0; i < n; ++i) {
-        if (text[i] == 0 || (text[i] >= 0xd800 && text[i] <= 0xdfff)) {
-            files_error(interp, "badvalue", "expected a Unicode path without NUL");
-            return NULL;
-        }
-    }
-    Tcl_Obj *normalized = n ? Tcl_FSGetNormalizedPath(interp, path) : NULL;
-    const wchar_t *result = normalized ? Tcl_FSGetNativePath(normalized) : NULL;
-    if (!result) files_error(interp, "badvalue", "expected a native Windows path");
-    return result;
 }
 
 static int requires_recall(DWORD attr) {
@@ -98,7 +79,7 @@ static int entries_cmd(void *client, Tcl_Interp *interp, int objc, Tcl_Obj *cons
         if (Tcl_ListObjGetElements(interp, objv[2], &n, &prefix) != TCL_OK) return TCL_ERROR;
         if (!n) return files_error(interp, "badvalue", "expected a nonempty row command prefix");
     }
-    const wchar_t *dir = native_path(interp, objv[1]);
+    const wchar_t *dir = Machteld_NativePath(interp, "FILES", objv[1]);
     if (!dir) return TCL_ERROR;
     size_t length = wcslen(dir);
     wchar_t *pattern = malloc((length + 3) * sizeof(*pattern));
@@ -125,7 +106,7 @@ static int entries_cmd(void *client, Tcl_Interp *interp, int objc, Tcl_Obj *cons
             }
             if (attr == INVALID_FILE_ATTRIBUTES) error = GetLastError();
         }
-        return win_error(interp, "enumerating directory", error);
+        return win_error(interp, "list", objv[1], error);
     }
     Tcl_Obj *rows = Tcl_NewListObj(0, NULL), *keys[KEY_COUNT];
     Tcl_IncrRefCount(rows);
@@ -159,7 +140,7 @@ static int entries_cmd(void *client, Tcl_Interp *interp, int objc, Tcl_Obj *cons
     } while (FindNextFileW(find, &fd));
     if (rc == TCL_OK) {
         error = GetLastError();
-        if (error != ERROR_NO_MORE_FILES) rc = win_error(interp, "continuing directory enumeration", error);
+        if (error != ERROR_NO_MORE_FILES) rc = win_error(interp, "list all of", objv[1], error);
     }
     FindClose(find);
     if (previous >= 0) mode(previous);
@@ -182,9 +163,9 @@ typedef struct { LARGE_INTEGER offset, length; } FileRange;
 typedef HRESULT (WINAPI *RangeInfoFn)(HANDLE, int, LARGE_INTEGER, LARGE_INTEGER, void *, DWORD, DWORD *);
 typedef DWORD (WINAPI *PlaceholderStateFn)(DWORD, DWORD);
 
-static int check_cloud_data(Tcl_Interp *interp, HANDLE data, const FILE_ATTRIBUTE_TAG_INFO *info) {
+static int check_cloud_data(Tcl_Interp *interp, Tcl_Obj *name, HANDLE data, const FILE_ATTRIBUTE_TAG_INFO *info) {
     HMODULE module = LoadLibraryExW(L"cldapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!module) return win_error(interp, "loading Windows Cloud Files API", GetLastError());
+    if (!module) return win_error(interp, "ask Windows about the cloud file", name, GetLastError());
     union { FARPROC address; RangeInfoFn call; } range = {GetProcAddress(module, "CfGetPlaceholderRangeInfo")};
     union { FARPROC address; PlaceholderStateFn call; } state = {GetProcAddress(module, "CfGetPlaceholderStateFromAttributeTag")};
     int rc = TCL_OK;
@@ -192,7 +173,7 @@ static int check_cloud_data(Tcl_Interp *interp, HANDLE data, const FILE_ATTRIBUT
     if (!range.address || !state.address) {
         rc = files_error(interp, "unsupported", "Windows Cloud Files residency queries are unavailable");
     } else if (!GetFileSizeEx(data, &length)) {
-        rc = win_error(interp, "reading cloud file size", GetLastError());
+        rc = win_error(interp, "read the size of", name, GetLastError());
     } else {
         DWORD flags = state.call(info->FileAttributes, info->ReparseTag);
         /* CF_PLACEHOLDER_STATE_PLACEHOLDER, PARTIAL and PARTIALLY_ON_DISK. */
@@ -207,7 +188,7 @@ static int check_cloud_data(Tcl_Interp *interp, HANDLE data, const FILE_ATTRIBUT
             if (hr == HRESULT_FROM_WIN32(ERROR_MORE_DATA)) {
                 rc = offline(interp);
             } else if (FAILED(hr)) {
-                rc = win_error(interp, "checking local cloud data ranges",
+                rc = win_error(interp, "find the local parts of", name,
                                HRESULT_FACILITY(hr) == FACILITY_WIN32 ? HRESULT_CODE(hr) : (DWORD)hr);
             } else if (returned != sizeof(resident) || resident.offset.QuadPart != 0 ||
                        resident.length.QuadPart < length.QuadPart) {
@@ -219,10 +200,10 @@ static int check_cloud_data(Tcl_Interp *interp, HANDLE data, const FILE_ATTRIBUT
     return rc;
 }
 
-static int inspect_file(Tcl_Interp *interp, HANDLE h, FILE_ATTRIBUTE_TAG_INFO *info) {
+static int inspect_file(Tcl_Interp *interp, Tcl_Obj *name, HANDLE h, FILE_ATTRIBUTE_TAG_INFO *info) {
     if (GetFileType(h) != FILE_TYPE_DISK) return files_error(interp, "unsupported", "expected a disk file");
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, info, sizeof(*info))) {
-        return win_error(interp, "checking file attributes", GetLastError());
+        return win_error(interp, "read the attributes of", name, GetLastError());
     }
     if (requires_recall(info->FileAttributes)) return offline(interp);
     if (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -235,13 +216,13 @@ static int inspect_file(Tcl_Interp *interp, HANDLE h, FILE_ATTRIBUTE_TAG_INFO *i
     return TCL_OK;
 }
 
-static int open_local_path(Tcl_Interp *interp, const wchar_t *path) {
+static int open_local_path(Tcl_Interp *interp, Tcl_Obj *name, const wchar_t *path) {
     DWORD flags = FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT;
     HANDLE meta = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
                               FILE_SHARE_DELETE, NULL, OPEN_EXISTING, flags | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (meta == INVALID_HANDLE_VALUE) return win_error(interp, "opening file metadata", GetLastError());
+    if (meta == INVALID_HANDLE_VALUE) return win_error(interp, "open", name, GetLastError());
     FILE_ATTRIBUTE_TAG_INFO info;
-    int rc = inspect_file(interp, meta, &info);
+    int rc = inspect_file(interp, name, meta, &info);
     HANDLE data = INVALID_HANDLE_VALUE;
     if (rc == TCL_OK) {
         /* CreateFile accepts OPEN_NO_RECALL on this data open. ReOpenFile
@@ -250,13 +231,13 @@ static int open_local_path(Tcl_Interp *interp, const wchar_t *path) {
          * Its share mode excludes writers, deleters and exclusive dehydration. */
         data = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                            flags | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-        if (data == INVALID_HANDLE_VALUE) rc = win_error(interp, "opening local file data", GetLastError());
+        if (data == INVALID_HANDLE_VALUE) rc = win_error(interp, "open", name, GetLastError());
     }
     CloseHandle(meta);
     if (rc != TCL_OK) return rc;
-    rc = inspect_file(interp, data, &info);
+    rc = inspect_file(interp, name, data, &info);
     if (rc == TCL_OK && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        rc = check_cloud_data(interp, data, &info);
+        rc = check_cloud_data(interp, name, data, &info);
     }
     if (rc != TCL_OK) {CloseHandle(data); return rc;}
     Tcl_Channel channel = Tcl_MakeFileChannel(data, TCL_READABLE);
@@ -273,12 +254,12 @@ static int open_local_path(Tcl_Interp *interp, const wchar_t *path) {
 static int openlocal_cmd(void *client, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)client;
     if (objc != 2) {Tcl_WrongNumArgs(interp, 1, objv, "path"); return TCL_ERROR;}
-    const wchar_t *path = native_path(interp, objv[1]);
+    const wchar_t *path = Machteld_NativePath(interp, "FILES", objv[1]);
     if (!path) return TCL_ERROR;
     SetPlaceholderMode mode = mode_api();
     CHAR previous = mode ? mode(2) : -1;
     if (previous < 0) return mode_error(interp);
-    int rc = open_local_path(interp, path);
+    int rc = open_local_path(interp, objv[1], path);
     mode(previous);
     return rc;
 }

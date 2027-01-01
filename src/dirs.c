@@ -25,6 +25,7 @@
 /* FSCTL_GET_REPARSE_POINT and MAXIMUM_REPARSE_DATA_BUFFER_SIZE live here rather
  * than in windows.h -- `links` reads a reparse payload, `dirs` never did. */
 #include <winioctl.h>
+#include "winfile.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -163,22 +164,6 @@ typedef struct {
  * NUL-terminated -- FileNameLength is the only thing that says where they
  * stop -- hence the length-taking form everywhere below. */
 
-/* FormatMessage's text, trimmed. It ends in CR LF and would otherwise carry the
- * line break into every row of the result dict and into anything comparing it.
- * The wording is the system's, in the system's language -- said here so nobody
- * writes a test that matches on it; `win32` is the field to trap on. */
-static char *dirs_reason(DWORD e) {
-    wchar_t *wmsg = NULL;
-    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM
-                             | FORMAT_MESSAGE_IGNORE_INSERTS,
-                             NULL, e, 0, (wchar_t *)&wmsg, 0, NULL);
-    if (n == 0 || wmsg == NULL) return NULL;
-    while (n > 0 && (wmsg[n - 1] == L'\r' || wmsg[n - 1] == L'\n' || wmsg[n - 1] == L' ')) n--;
-    char *s = mt_wide_to_utf8(wmsg, (int)n);
-    LocalFree(wmsg);
-    return s;
-}
-
 /* Parent + separator + name, as a fresh \\?\-prefixed path.
  *
  * THE SEPARATOR IS ADDED ONLY WHEN THE PARENT LACKS ONE, and that is not
@@ -283,7 +268,7 @@ static Tcl_Obj *dirs_err_row(const char *path, DWORD e, const char *reason) {
 
 static void dirs_fault(DirsWalk *w, const wchar_t *path, DWORD e) {
     char *p = dirs_strip(path, w->unc);
-    char *why = dirs_reason(e);
+    char *why = mt_win_reason(e);   /* for a person; `win32` is the field to trap on */
     Tcl_ListObjAppendElement(NULL, w->errors, dirs_err_row(p ? p : "", e, why ? why : ""));
     free(p);
     free(why);
@@ -1233,15 +1218,18 @@ static int dirs_core(Tcl_Interp *interp, Tcl_Obj *const objv[], DirsWalk *wp) {
     memset(&rati, 0, sizeof rati);
     DWORD access = w.depthcap == 0 ? FILE_READ_ATTRIBUTES : FILE_LIST_DIRECTORY;
     HANDLE rh = dirs_open(rootw, access, 1);
-    if (rh == INVALID_HANDLE_VALUE) {
-        free(rootw);
-        dirs_free(&w); return dirs_error(interp, "notfound", "no such directory");
-    }
-    BOOL rok = GetFileInformationByHandleEx(rh, FileAttributeTagInfo, &rati, sizeof rati);
-    CloseHandle(rh);
+    BOOL rok = rh != INVALID_HANDLE_VALUE &&
+        GetFileInformationByHandleEx(rh, FileAttributeTagInfo, &rati, sizeof rati);
+    DWORD rerr = rok ? ERROR_SUCCESS : GetLastError();
+    if (rh != INVALID_HANDLE_VALUE) CloseHandle(rh);
     if (!rok || !(rati.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         free(rootw);
-        dirs_free(&w); return dirs_error(interp, "notfound", "the root is not a directory");
+        dirs_free(&w);
+        /* NOT EVERY FAILURE IS "NOT THERE". A caller that reads `notfound` as
+         * "the tree is gone" drops what it knew about it; a tree that may not
+         * be read, or a server that does not answer, is not gone. */
+        if (!rok) return Machteld_FileError(interp, "DIRS", "read directory", objv[1], rerr);
+        return dirs_error(interp, "badvalue", "the root is a file, not a directory");
     }
 
     /* THE ROOT'S OWN TAG NEEDS ITS OWN OPEN, and the handle above cannot supply
@@ -1385,8 +1373,7 @@ static int CanonCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
                 "the path exists but its target cannot be resolved");
         }
         free(pathw);
-        return dirs_error(interp, e == ERROR_ACCESS_DENIED ? "oserror" : "notfound",
-            e == ERROR_ACCESS_DENIED ? "the path cannot be opened" : "no such path");
+        return Machteld_FileError(interp, "DIRS", "open", objv[1], e);
     }
 
     BY_HANDLE_FILE_INFORMATION bhfi;

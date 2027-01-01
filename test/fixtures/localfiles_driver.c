@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
             Tcl_Channel channel = Tcl_GetChannel(interp, Tcl_GetStringResult(interp), NULL);
             Reader reader;
             if (!channel || Tcl_GetChannelHandle(channel, TCL_READABLE, &reader.data) != TCL_OK) return 2;
-            reader.path = native_path(interp, Tcl_GetVar2Ex(interp, "path", NULL, 0));
+            reader.path = Machteld_NativePath(interp, "FILES", Tcl_GetVar2Ex(interp, "path", NULL, 0));
             HANDLE worker = CreateThread(NULL, 0, read_elsewhere, &reader, 0, NULL);
             DWORD result = 1;
             if (!worker || WaitForSingleObject(worker, 5000) != WAIT_OBJECT_0) return 2;

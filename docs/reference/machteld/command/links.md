@@ -41,9 +41,9 @@ partial-enumeration failure remains visible in `errors`.
 
 ## Errors
 
-Raised codes are `DIRS badvalue`, `DIRS notfound`, `DIRS oserror`, and
-`DIRS usage`. Per-entry inspection failures are disclosed in `errors` where the
-walk can continue.
+The codes are those of `dirs`: `DIRS notfound`, `DIRS denied`, `DIRS busy`,
+`DIRS badvalue`, `DIRS oserror` and `DIRS usage`. They are about the root. What
+cannot be read below it is a row in `errors`, and the walk goes on.
 
 ## Lifetime and timeouts
 

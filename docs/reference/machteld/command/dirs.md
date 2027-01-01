@@ -35,9 +35,19 @@ and reason.
 
 ## Errors
 
-Raised codes are `DIRS badvalue`, `DIRS notfound`, `DIRS oserror`, and
-`DIRS usage`. Errors encountered below a valid root are normally disclosed in
-the result's `errors` list instead of aborting the whole survey.
+The call fails when the root itself cannot be read:
+
+| Code | Meaning |
+| --- | --- |
+| `DIRS notfound` | Windows says that the root does not exist. Only this code means that the tree is gone. |
+| `DIRS denied` | You may not list the root. Windows gives the same answer for a folder that is being deleted. |
+| `DIRS busy` | Another program keeps the root closed. |
+| `DIRS badvalue` | The root is a file, or no path of a Windows folder, or an option has a wrong value. |
+| `DIRS oserror` | Any other answer of Windows, for instance from a server that does not answer. |
+| `DIRS usage` | An unknown option, or one without its value. |
+
+The message names the root and gives Windows' own reason. Errors below a valid
+root are rows in `errors`, and do not end the survey.
 
 ## Lifetime and timeouts
 
