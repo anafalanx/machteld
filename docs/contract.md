@@ -347,9 +347,16 @@ upstream syntax. The following rules apply to the bundled build.
 - Give a Windows system DLL's bare filename, or an absolute path to the
   application's DLL. A bare name loads from System32. For an absolute
   filename, Windows searches the DLL's directory and System32 for imports.
-- Match every declaration to its native prototype, including the calling
-  convention, integer widths, pointer types, buffer sizes and direction.
-  A wrong declaration has undefined behavior and can terminate the process.
+- Structures pass by value and by reference, alone, nested, in arrays and with
+  arrays inside. Declare them with `cffi::Struct create`. A packed structure or
+  a union passes by reference only.
+- A declaration that is wrong in itself is a Tcl error. No check can compare it
+  with the function: match each one to the native prototype, including the
+  calling convention, integer widths, structure layout, pointer types, buffer
+  sizes and direction. A call through a declaration that does not fit has
+  undefined behavior and can end the process, and so can an address made up by
+  hand. cffi ends the process itself when a function wrote past the end of a
+  buffer, since the memory behind it is damaged by then.
 - For Windows text APIs, use the wide (`W`) function and the UTF-16 type.
   Invalid UTF-16 is an error. Keep binary buffers as bytes.
 - Follow the called API's ownership rules. Keep borrowed buffers and the DLL

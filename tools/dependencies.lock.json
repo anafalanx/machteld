@@ -277,6 +277,62 @@
       ]
     },
     {
+      "id": "cffi-checks",
+      "appliesTo": "cffi@2.0.3",
+      "kind": "machteld",
+      "reason": "Correct checks that end the process. Tcl 9 leaves clientData NULL for object commands, so every declaration that named a structure failed an assertion. The alignment assertions do not hold for packed structures, nor the argument count of a variadic function with a result parameter, nor the end mark of an array that the function shortened. Refuse sizes beyond an int, arrays of types without a size and short binary values; take bytes only from text that is bytes; leave the list of tags of pointer castable as it is; stop at the end of a full character array; read nothing where a function returned no address or left its output alone.",
+      "regression": "test/cffi_test.tcl",
+      "file": "patches/cffi-2.0.3-checks.patch",
+      "sha256": "b062575bd23315de117fd86bbd1d47a475a7ef9aa55946d65c19f580c6ee6188",
+      "targets": [
+        {
+          "target": "tclh-6afd30630d13404cfe5ea49de7018f2c30dd9e30/include/tclhEncodingImpl.c",
+          "beforeSha256": "d253300d3730c66bc862246d90806581b5cdaffe48c340bf7509de51784b7deb",
+          "afterSha256": "d1eecb99fc6c3aa2d4fbd239161daf36431d3e83cb4809acb1352f032c6cde18"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffi.c",
+          "beforeSha256": "af4b63aae060844d2ba00d9b8113a222a4ac3caf6571c259e1f1fcd8c768925e",
+          "afterSha256": "d8ee6652f38c1dfba3cba817eecffcb587f0ff604c752173c48e5386f450b51c"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffiAlias.c",
+          "beforeSha256": "fe5ac0e7a0e2bb6c9798ddb2cdb8532d6f8911d370faebebaeb3189cdad6d634",
+          "afterSha256": "d4c5b1e663a5df9e0656cd47b76a14be0e856453954c110d0534cdad9a222e04"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffiFunction.c",
+          "beforeSha256": "fe523838117e99a6568524805e0c410338c4c39ca627e6f0fd3b6691581e6031",
+          "afterSha256": "446bca820cf88ba75ffc55c50d94cdba34e34a7df915fb1a133fc363985bc412"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffiInterface.c",
+          "beforeSha256": "87f41f7a506fa1c74957adc032f86442ae6c3b146b5431c276887221b9efd68c",
+          "afterSha256": "083c6e53ebb92a55a8d6e967d194277094b028595ac42cdd871e7e42d7fa1c37"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffiMemory.c",
+          "beforeSha256": "b8ac3337519ac924acd2bc43bcbb19b1641fcbeb52abd2587718b62b33f6f0bd",
+          "afterSha256": "635ab6023fc5177f8fb2ab242723c0dec9db27e726204cee7361154d6b969fbf"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffiPointer.c",
+          "beforeSha256": "d5677a998e1ead110fa8da4dd7015221480984634409cac7523fe2a40cbd3a80",
+          "afterSha256": "84bb66420cb6d472e0675de92e4fc4f2498f2f2f81db57f7b5403b645afd25b8"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffiStruct.c",
+          "beforeSha256": "0029aa410537a49709534929b95d4649a2531888068d96452d5451f3836f41bd",
+          "afterSha256": "fcea131ead54f5becec0c4df48e9826fb37d32e89a040aedd036a84676a03bc5"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffiTypes.c",
+          "beforeSha256": "bcdee0f76d94dbe79497a95a0a835169adef524da66b5956932ea50bba980f2d",
+          "afterSha256": "4249041da42bda92994c141675b946a3afa45bdcf0f9c10cee0c7a39389b4d9d"
+        }
+      ]
+    },
+    {
       "id": "sqlite-tcl-parameters-profile",
       "appliesTo": "sqlite-tcl@3.53.4",
       "kind": "machteld",
