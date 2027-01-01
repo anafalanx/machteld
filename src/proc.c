@@ -1700,6 +1700,8 @@ typedef struct pty_s {
     pty_output_t *queued_head; /* output drained while a send was blocked */
     pty_output_t *queued_tail;
     size_t queued_bytes;
+    char   part[4];   /* the start of a character whose rest has not come yet */
+    size_t part_len;
     struct pty_s *next;
 } pty_t;
 
@@ -1809,18 +1811,41 @@ static pty_output_status_t pty_output_capture(pty_t *p, DWORD *error) {
     return PTY_OUTPUT_CAPTURED;
 }
 
-static int pty_output_result(pty_t *p, Tcl_Interp *interp) {
+/* Output as text. A terminal writes UTF-8, and a chunk of it can end within a
+ * character: its first bytes are kept back until the rest comes. NULL when
+ * there is nothing else. */
+static Tcl_Obj *pty_text(pty_t *p, const char *bytes, size_t n) {
+    char text[sizeof(p->part) + PTY_IO_CHUNK];
+    size_t len = p->part_len + n, back = 0, keep = 0;
+    memcpy(text, p->part, p->part_len);
+    memcpy(text + p->part_len, bytes, n);
+    while (back < 3 && back < len && ((unsigned char)text[len - 1 - back] & 0xC0) == 0x80) back++;
+    if (back < len) {
+        unsigned char lead = (unsigned char)text[len - 1 - back];
+        size_t whole = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        if (whole > back + 1) keep = back + 1;
+    }
+    len -= keep;
+    memcpy(p->part, text + len, keep);
+    p->part_len = keep;
+    if (len == 0) return NULL;
+    Tcl_DString decoded;
+    Tcl_Encoding utf8 = Tcl_GetEncoding(NULL, "utf-8");
+    (void)Tcl_ExternalToUtfDStringEx(NULL, utf8, text, (Tcl_Size)len, TCL_ENCODING_PROFILE_REPLACE, &decoded, NULL);
+    Tcl_FreeEncoding(utf8);
+    return Tcl_DStringToObj(&decoded);
+}
+
+/* What a send has kept, one chunk at a time. */
+static Tcl_Obj *pty_queued_text(pty_t *p) {
     pty_output_t *chunk = p->queued_head;
-    if (chunk == NULL) return 0;
     p->queued_head = chunk->next;
     if (p->queued_head == NULL) p->queued_tail = NULL;
     p->queued_bytes -= (size_t)chunk->length;
-    Tcl_SetObjResult(interp,
-                     Tcl_NewStringObj(chunk->bytes, (Tcl_Size)chunk->length));
+    Tcl_Obj *text = pty_text(p, chunk->bytes, chunk->length);
     free(chunk);
-    return 1;
+    return text;
 }
-
 /* Drain a pipe to EOF, discarding -- run on a thread during ClosePseudoConsole. */
 static DWORD WINAPI pty_drain_thread(LPVOID arg) {
     HANDLE h = (HANDLE)arg;
@@ -2111,29 +2136,24 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
             if (t < 0) return TCL_ERROR;
             timeout_ms = (DWORD)t;
         }
-        if (pty_output_result(p, interp)) return TCL_OK;
-        char buf[8192];
-        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms > 0 ? timeout_ms : 0);
-        for (;;) {
-            DWORD avail = 0;
-            if (!PeekNamedPipe(p->outR, NULL, 0, NULL, &avail, NULL)) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("", 0)); /* EOF: output ended */
-                return TCL_OK;
-            }
+        Tcl_Obj *text = NULL;
+        while (text == NULL && p->queued_head != NULL) text = pty_queued_text(p);
+        ULONGLONG deadline = GetTickCount64() + timeout_ms;
+        while (text == NULL) {
+            char buf[PTY_IO_CHUNK];
+            DWORD avail = 0, got = 0;
+            if (!PeekNamedPipe(p->outR, NULL, 0, NULL, &avail, NULL)) break; /* output ended */
             if (avail > 0) {
-                DWORD want = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
-                DWORD got = 0;
-                if (!ReadFile(p->outR, buf, want, &got, NULL)) got = 0;
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(buf, (Tcl_Size)got));
-                return TCL_OK;
+                if (!ReadFile(p->outR, buf, avail < sizeof(buf) ? avail : (DWORD)sizeof(buf), &got, NULL)) break;
+                text = pty_text(p, buf, got);
+            } else {
+                if (GetTickCount64() >= deadline) break;
+                Sleep(10);
             }
-            if (GetTickCount64() >= deadline) break;
-            Sleep(10);
         }
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("", 0));
+        Tcl_SetObjResult(interp, text != NULL ? text : Tcl_NewObj());
         return TCL_OK;
-    }
-    case CLOSE:
+    }    case CLOSE:
         if (objc != 3) return mt_error(interp, "PTY", "usage", "pty close token");
         if (pty_free(ctx, p) != 0)
             return mt_error(interp, "PTY", "oserror", "pty teardown failed");

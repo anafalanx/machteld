@@ -89,9 +89,10 @@ try {
 
 ConPTY's API minimum is Windows 10 version 1809; Machteld's supported platform
 policy is narrower (see the runtime contract). This is a terminal interface,
-not a binary-safe transport or a line protocol. Screen controls and UTF-8
-characters can be split across reads, and this API has no incremental UTF-8
-decoder. `strip` is a pragmatic escape remover, not a full terminal emulator.
+not a binary-safe transport or a line protocol. What `read` returns can end
+within a line or a screen control, but never within a character. `strip` is a
+pragmatic escape remover, not a full terminal emulator. Strip what you have
+collected, not every piece by itself.
 Use `child start -channels` for binary data or a strictly decoded protocol.
 
 ## Subcommands
@@ -198,8 +199,8 @@ Without `-timeout`, performs an immediate poll. A zero duration is also a poll.
 Returns a Tcl string built from at most 8192 currently available terminal bytes;
 empty means no bytes arrived before the bound or the output pipe reached EOF.
 Bytes retained during `send` are returned before newer bytes in the output pipe.
-The limit counts incoming bytes, not Tcl characters; no decoder preserves a
-partial UTF-8 character across calls.
+The limit counts incoming bytes, not Tcl characters. The start of a character
+whose rest has not arrived yet is kept for the next call.
 
 #### Errors
 

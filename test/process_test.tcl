@@ -858,6 +858,31 @@ check "pty close ends what the program left behind" [wait_for_dead [string trim 
 check "pty resize has its errors" [expr {
     [errcode_of {pty resize nope {80 25}}] eq {MACHTELD PTY nohandle} && [errcode_of {pty resize}] eq {MACHTELD PTY usage}}]
 
+# A program that writes much at once: the pieces that read gives end anywhere in
+# the output, but never within a character.
+set pty_writer [file join $WORK pty-writer.tcl]
+set channel [open $pty_writer w]
+puts $channel {package require machteld
+    chan configure stdout -buffering full -buffersize 1000000
+    for {set line 0} {$line < 400} {incr line} { puts [string repeat \u2500 79] }
+    flush stdout
+}
+close $channel
+set pty_token [pty spawn -- $MT $pty_writer]
+set torn 0
+set whole 0
+for {set ended 0} {!$ended} {} {
+    set ended [expr {![dict get [pty info $pty_token] running]}]
+    # After the end a moment for the rest; before it, one for the pipe to fill.
+    while {[set piece [pty read $pty_token -timeout 300ms]] ne {}} {
+        incr torn [regexp {[\u0080-\u00ff\ufffd]} $piece]
+        incr whole [regexp -all \u2500 $piece]
+        after 5
+    }
+}
+pty close $pty_token
+check "no piece of terminal output ends within a character ($torn torn, $whole whole)" [expr {$torn == 0 && $whole == 31600}]
+
 # A pty child's stdio must bind to the pseudoconsole even when the PARENT's own
 # stdio is not a console. CreateProcess duplicates a parent's non-console std
 # handles into a console child even with bInheritHandles=FALSE, so a pty launch
