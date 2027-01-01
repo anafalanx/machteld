@@ -121,6 +121,8 @@ Omit `--json` for a Tcl dict on success and a plain message on failure.
 schema 1 entry ui/start.tcl files {ui/start.tcl ui/views.tcl assets/title.txt}
 ```
 
+The same files give the same archive, byte for byte, on any day and in any time zone. Every member carries the time 2000-01-01 12:00 instead of its file's own. The names, the contents and the Machteld version that packs decide the bytes.
+
 A renamed copy such as `notes.exe` runs an opted-in `notes.tcl` next to it when present. The executable selects the sibling independently of the current directory and passes its arguments to that script, also those that look like a verb. A renamed host without a companion retains the usual host command line.
 
 ## Standalone executables

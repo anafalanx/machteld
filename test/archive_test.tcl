@@ -177,6 +177,40 @@ puts [list [catalogueTitle] [binary encode hex $bytes] $refused]
     check "pack refuses an output inside its own input tree" [expr {![file exists $nested]}]
 }
 
+# The same files make the same bytes, whatever the clock, the files' own times,
+# the time zone and the folder they lie in.
+proc sameBytes {work} {
+    set made {}
+    foreach {folder time zone} {first 1000000000 UTC0 {second place} 1786000000 PST8PDT} {
+        set source [file join $work $folder]
+        writeScript [file join $source main.tcl] "package require machteld\nputs \[clock format \[file mtime \[info script\]\]]\n"
+        writeBytes [file join $source assets {data één.bin}] [binary format H* [string repeat 00ff10 500]]
+        writeScript [file join $source app.dict] {schema 1 entry main.tcl files {main.tcl {assets/data één.bin}}}
+        foreach path [list [file join $source main.tcl] [file join $source assets {data één.bin}] [file join $source app.dict]] {
+            file mtime $path $time
+            incr time 86400
+        }
+        foreach {form input} [list script [file join $source main.tcl] project [file join $source app.dict] folder $source] {
+            set output [file join $work $folder-$form.machteld]
+            set r [run -timeout 30s -env [list TZ $zone] -- [info nameofexecutable] pack $input -o $output]
+            if {[dict get $r exit] != 0} {error "pack failed: $r"}
+            dict lappend made $form [hash file sha256 $output]
+        }
+        # A DOS time has steps of two seconds.
+        after 2100
+    }
+    dict for {form digests} $made {
+        check "packing the same $form at another time, zone and place gives the same bytes" \
+            [expr {[lindex $digests 0] eq [lindex $digests 1]}]
+    }
+    set mount [zipfs mount [file join $work first-folder.machteld] times-[pid]]
+    try {
+        check "every member carries the one time of packed files" [expr {
+            [lsort -unique [lmap name {main.tcl machteld-inventory.dict assets/data\ één.bin} {
+                clock format [file mtime [file join $mount $name]] -format %Y-%m-%dT%H:%M:%S}]] eq "2000-01-01T12:00:00"}]
+    } finally {zipfs unmount $mount}
+}
+
 proc projectArchives {work} {
     set project [file join $work project]
     set moved [file join $work release]
@@ -225,7 +259,7 @@ try { puts [binary encode hex [read $f]] } finally { close $f }
 set work [file tempdir]
 try {
     switch -- $argv {
-        {} { consoleArchives $work; projectArchives $work }
+        {} { consoleArchives $work; sameBytes [file join $work same]; projectArchives $work }
         --tk { tkArchive $work }
         default { error "usage: archive_test.tcl ?--tk?" }
     }

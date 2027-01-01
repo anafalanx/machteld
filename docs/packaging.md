@@ -60,7 +60,8 @@ contains `main.tcl` and the directory's contents, with no enclosing `appdir/`.
 For a single script, `machteld.exe pack hello.tcl -o hello.machteld` stores
 that script as the root `main.tcl`. The destination is replaced after the
 completed archive has been checked. `pack` is a command-line action of the
-full executable.
+full executable. The same files give the same archive, byte for byte, whatever
+the clock, the time zone and the files' own times.
 
 To select individual files, pass a UTF-8 project dictionary to the same
 executable. Paths are relative to the dictionary's directory and the entry

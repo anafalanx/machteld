@@ -385,6 +385,32 @@ proc ::machteld::_zip_entries {root {rel ""}} {
     return $out
 }
 
+# zipfs gives each member the time of its file, in the PC's own time zone. The
+# same files must make the same archive on another day and in another place, so
+# all members get one time, noon on 2000-01-01, as the runtime's own have. The
+# archive may follow a program image; its offsets count from its own start.
+proc ::machteld::_zip_fixed_time {path} {
+    set time [binary format ss [expr {12 << 11}] [expr {20 << 9 | 1 << 5 | 1}]]
+    set f [open $path r+b]
+    try {
+        seek $f -22 end
+        set end [tell $f]
+        binary scan [read $f 22] iu@12iuiu signature size start
+        if {$signature != 0x06054b50} {Fail PACK oserror "pack: the new archive has no end record"}
+        set directory [expr {$end - $size}]
+        set base [expr {$directory - $start}]
+        seek $f $directory
+        set records [read $f $size]
+        for {set at 0} {$at < $size} {incr at [expr {46 + $name + $extra + $comment}]} {
+            binary scan $records @[expr {$at + 28}]sususu@[expr {$at + 42}]iu name extra comment member
+            foreach place [list [expr {$base + $member + 10}] [expr {$directory + $at + 12}]] {
+                seek $f $place
+                puts -nonewline $f $time
+            }
+        }
+    } finally {close $f}
+}
+
 proc ::machteld::_new_workdir {parent} {
     for {set tries 0} {$tries < 32} {incr tries} {
         set suffix [binary encode hex [hash random 16]]
@@ -834,6 +860,7 @@ proc ::machteld::PackArchive {args} {
         dict set inventory machteld-inventory.dict [dict create bytes [file size $index] sha256 [hash file sha256 $index]]
         set candidate [file join $work candidate.machteld]
         zipfs lmkzip $candidate $entries
+        _zip_fixed_time $candidate
         _pack_verify_candidate $candidate $inventory $entry
         _pack_verify_inputs $sourceRoot [_canon_key $sourceCanon] $selected $records [expr {!$single}] $manifestSnapshot
         ::machteld::Publish $candidate $out

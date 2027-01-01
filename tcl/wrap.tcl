@@ -187,15 +187,10 @@ proc ::machteld::_wrap_build {plan output gui preview} {
             dict set native icon $stagedIcon
         }
         StampIdentity $bare $native
-        set archiveTime [clock scan 2000-01-01T12:00:00 -format %Y-%m-%dT%H:%M:%S -timezone :localtime]
-        set entries [_zip_entries $stage]
-        foreach {path name} $entries {
-            if {[file attributes $path -readonly]} {file attributes $path -readonly 0}
-            file mtime $path $archiveTime
-        }
         set candidate [file join $work candidate.exe]
         set inventory [_pack_archive_inventory $stage]
-        zipfs lmkimg $candidate $entries {} $bare
+        zipfs lmkimg $candidate [_zip_entries $stage] {} $bare
+        _zip_fixed_time $candidate
         _pack_verify_candidate $candidate $inventory $appEntry app
         _wrap_verify_inputs $plan $icon
         Publish $candidate $out
