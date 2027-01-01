@@ -1,85 +1,36 @@
-# machteld
+# Machteld
 
-machteld is a compact Windows runtime for Tcl/Tk 9 programs. It is strongest
-at what tools do: supervised processes and terminals, files, HTTP, JSON,
-hashing and SQLite, in one executable that installs nothing. That executable
-is Tcl/Tk 9.0.4 plus a small command palette implemented in Tcl and native C,
-with C/C++ as the admitted native languages; it starts no service and needs no
-installed Tcl. machteld is Vincent Vercauteren's own runtime and serves tools
-first; other people's adoption is welcome, but is not the design target. There
-are no compute engines, `macht`, or Lua. This repository also holds the
-application compiler, written in Tcl. It checks typed modules and compiles them
-to Tcl for this runtime.
+Machteld is a compact Windows runtime for Tcl/Tk 9 programs: one signed
+executable that installs nothing. It adds what a desktop application needs and
+Tcl/Tk does not carry: supervised processes and terminals, files, SQLite,
+JSON, HTTP, hashes, calls into Windows, sound and drawing, and a manual that
+ships inside.
 
-## Machteld 0.51
+It is Vincent Vercauteren's own runtime. It is made first for large desktop
+applications written in Tcl/Tk, and for the tools beside them. Others are
+welcome to use it, but wider adoption is not the design target.
 
-Machteld 0.51 improves the Tcl emitted by the X compiler for calls, branches,
-arithmetic and collections. A native interval operation finds every uncovered
-range in a batch of signed 64-bit endpoints. Existing projects can keep a
-Tcl entry and migrate individual modules. [Release notes](docs/release-notes.md)
-`machteld.exe --version` prints `0.51`. To check the Tcl package API
-used by existing applications, run `machteld.exe --version --api` (currently `30`).
-The 0.30 work was an unsigned development baseline.
-The build tools use the signed executable at `dist/0.21/machteld.exe`.
-[Signed 0.21 release](https://github.com/anafalanx/machteld/releases/tag/v0.21) ·
-[Build guide](BUILDING.md)
+Programs are written in Tcl. Inside the runtime, C and C++ do what Tcl cannot;
+no program needs a compiler. An engine for calculations written in Lua is
+planned for the release after this one. [Roadmap](docs/roadmap.md)
 
-The runtime runs Tcl scripts and launches
-`.machteld` application archives. Use `machteld.exe project check project.dict`
-and `machteld.exe project pack project.dict app.machteld` for typed or mixed
-Tcl projects. The default archive includes the editable project and its
-compiler. The packer accepts `--without-source` and
-`--without-compiler` independently after `project pack` or `project rebuild`.
-To distribute a standalone Windows app,
-`machteld.exe wrap app.dict -o MyApp.exe --gui` embeds the selected app and
-runtime and can set the app's icon and Windows file properties. The full
-host keeps the offline reference. It covers the shipped
-commands and packages and the Tcl/Tk 9.0.4 manuals. Run
-`machteld.exe --help` for the entry points, `machteld.exe --docs search FTS5`
-to find a topic, or `machteld.exe --docs extract DIRECTORY` to export the
-Markdown pages and their full-text index in a single SQLite database.
-[Unsigned baseline measurements](docs/releases/0.30-qualification.md)
+## Machteld 31
 
-The development baseline includes the Beta 1 features. Tk applications can run
-cancellable jobs and SQL queries in supervised workers. Workers started
-from a running archive keep using its version after an update. The runtime
-also supports atomic file replacement, process-owned locks, attended child
-windows and clipboard ownership queries. The exact Beta 1 revision passed
-72 release and desktop steps. [Beta 1 results and checklist](docs/releases/0.22-beta.1.md)
+The next release is 31, and this branch prepares it. One number now names the
+product, the Windows file and the Tcl package: `machteld.exe --version` and
+`package present machteld` both answer `31`. The last signed release is
+[0.51](https://github.com/anafalanx/machteld/releases/tag/v0.51).
 
-| Behavior | Signed 0.21 release | Unpublished 22 baseline |
-| --- | --- | --- |
-| Reference corpus in wrapped tools | Always included | Omitted unless `--with-docs` |
-| Explicit wrap inventory and application branding | Not available | `--manifest`, `--plan`, optional application name, version and icon |
-| Application archives | Direct Tcl files and wrapped tools | Also runs and creates `.machteld` archives for the shared runtime |
-| Database access | Key/value `store` | `store` and the built-in Tcl `sqlite3` package |
-| Default pool attempts per job | Three | One; retries require explicit opt-in |
-| Transport/lifecycle hardening and native stress checks | Original release baseline | Later stabilization fixes and tests |
+Release 31 removes the X language and repairs the runtime. The X compiler is
+in no later release than 0.51; programs that 0.51 packed from X sources carry
+their generated Tcl and keep running. [Release notes](docs/release-notes.md)
 
-The offline manual stays in the full host. Standalone apps can include their own help files and use their own Windows identity. [Standalone packaging](docs/reference/machteld/command/wrap.md)
-
-Before signing 0.51, the build PC and hosted Windows CI must produce
-byte-identical clean unsigned executables from the same revision and
-locked inputs. The runtime and packaged examples must pass acceptance,
-including attended checks of user-visible behavior. The owner signs a copy,
-the gate checks those signed bytes, and the owner decides when to publish.
-
-The current guides describe this release. Different builds can share a version.
-Incremental builds embed `build-info.dict` with source/input and reference
-identities; clean reconstruction omits that development-only record. Compare
-artifact hashes and verification receipts, and query `manifest` and the
-documentation in the executable you actually use.
-
-## The plan and the commentary
-
-The roadmap gives the compiler integration sequence, the file-by-file
-Tcl/Tk migration checks and the runtime capabilities qualified for each release.
-The implementation plan records the corresponding runtime gates. [Roadmap](docs/roadmap.md) ·
-[Implementation and release gates in the release plan](plan-machteld22.md)
-
-Agents using Machteld or X are encouraged to append first-hand feedback to
-`agent-comments.md` at the root of the project they’re working on. Earlier
-feedback about the runtime is collected in [commentary.md](commentary.md).
+The executable runs Tcl scripts and launches `.machteld` application archives.
+`machteld.exe wrap app.dict -o MyApp.exe --gui` makes a standalone Windows
+program with its own icon and file properties. Run `machteld.exe --help` for
+the entry points, `machteld.exe --docs search FTS5` to find a topic, or
+`machteld.exe --docs extract DIRECTORY` to export the pages of the manual and
+their full-text index in a single SQLite database.
 
 ## Scope and trust
 
@@ -90,12 +41,9 @@ confinement. An environment overlay does not isolate credentials. Archived
 applications retain full runtime authority. Entry opt-in is a dependency
 declaration, not an authorization boundary.
 
-The support contract is x64 Windows 11 25H2 (build 26200) and Windows Server
-2025 (build 26100), or newer. Windows 10, Server 2022/2019, and ARM64 are not
-targets. Stabilization checks ran on Windows 11 Pro build 26200, and Beta 1
-passed its Windows Server 2025 acceptance run. Record fresh results for each
-integrated release candidate on the supported targets. Lower-level ConPTY availability on
-older Windows does not extend the support contract.
+Machteld supports x64 Windows 11 24H2 (build 26100) and Windows Server 2025
+(build 26100), or newer. Windows 10, older Windows 11, Server 2022/2019 and
+ARM64 are not targets.
 
 Use `store` for key/value data and `package require sqlite3` for SQL queries,
 transactions and backups. Both use the same embedded SQLite engine, including
@@ -110,7 +58,7 @@ opts into Machteld; the `.tcl` extension is conventional, not required.
 
 <!-- machteld-example: app -->
 ```tcl
-package require machteld 30-
+package require machteld 31-
 puts "Hello, [lindex $argv 0]!"
 ```
 
@@ -123,10 +71,10 @@ This prints `Hello, world!`. The entry parser accepts `package require
 machteld`, an optional literal version, or `package require -exact machteld
 <version>`. Generic Tcl scripts without that declaration are refused.
 
-Tcl treats each whole-number runtime version as a major version.
-An existing entry with the requirement `22-` accepts 30. An entry with
-`22-30` fails on 30 because Tcl excludes the upper bound. Use
-`package require -exact machteld 30` to pin an entry to this version.
+Tcl treats each whole-number runtime version as a major version, and a later
+Machteld may change or remove a command. Name the lowest version you tested
+with, such as `31-`. A program that must be looked at again before it runs on a
+later one adds an upper bound, which Tcl excludes: `31-32` accepts only 31.
 
 For a supervised child, save the following as `supervise.tcl` beside `app.tcl`
 and run it with the distribution executable. This is a direct-script example:
@@ -136,7 +84,7 @@ an archived controller can start the same application generation using
 
 <!-- machteld-example: supervise -->
 ```tcl
-package require machteld 30-
+package require machteld 31-
 set result [run -timeout 5s -- [info nameofexecutable] \
     [file join [file dirname [info script]] app.tcl] world]
 if {[dict get $result status] ne "ok" || [dict get $result exit] != 0} {
@@ -165,14 +113,21 @@ use event-driven `child -channels` composition for responsive tools.
   `detach`.
 - Interactive programs: `pty spawn/send/read/expect/strip/close` over ConPTY.
 - Machine observation: `watch`, `mtps`, `dirs`, `links`, and `canon`.
-- Data and network: `store`, `json`, `hash`, and `http`.
+- Data and network: `store`, `json`, `hash`, `http`, and `intervals`.
+- Desktop, sound and drawing: `desktop`, `clipboard`, `browser`, `audio`,
+  `hls`, `surface`, and `graphviz`.
 - Tool support: `cli`, `log`, `worker`, `pool`, and `pmap`.
-- Application support: `app launch` for workers, `publish` for atomic file replacement, and `lock` for exclusive use of a resource across processes.
+- Application support: `app launch` for workers, `publish` for file
+  replacement, and `lock` for exclusive use of a resource across processes.
 - Runtime support: `version`, `manifest`, `docs`, and `help`.
 
-Commands live in `::machteld`; the prelude adds it to the global command path.
-`manifest` describes the running executable's verbs, options, fixed result
-shapes, and errors. `docs` reads its embedded Machteld, Tcl, Tk and cffi corpus:
+Packages add the upstream `sqlite3` binding and `cffi`, and Machteld's own
+`job`, `httpd`, `files`, `encoding`, `network`, `browser` and `sqlite`.
+
+Commands live in `::machteld::palette`; the prelude adds it to the global
+command path. `manifest` describes the running executable's verbs, options,
+fixed result shapes, and errors. `docs` reads its embedded Machteld, Tcl, Tk
+and cffi corpus:
 
 <!-- machteld-example: docs -->
 ```text
@@ -190,11 +145,15 @@ use typed JSON when string/number, boolean, null, and container identity matter.
 The [palette](docs/palette.md) and [exact reference](docs/reference/machteld/index.md)
 describe composition and limits, including retries and cancellation.
 
+Agents and people who work with Machteld can write what they met in
+[commentary.md](commentary.md): a fault, a surprise, something that is missing.
+
 ## Application archives
 
-To distribute an application to someone who already has a runtime with API 30, put its
-opted-in `main.tcl` and assets in a staging directory. The full host can pack
-that tree into a plain ZIP and run it with the usual program arguments.
+To distribute an application to someone who already has a runtime of version 31
+or later, put its opted-in `main.tcl` and assets in a staging directory. The
+full host can pack that tree into a plain ZIP and run it with the usual program
+arguments.
 
 <!-- machteld-example: archive -->
 ```text
@@ -212,11 +171,11 @@ lengths and hashes before running the entry. The packaged examples demonstrate
 worker roles and the adjacent DLL layout. [Project inspector](examples/project-inspector/README.md) ·
 [External extension](examples/external-extension/README.md)
 
-## Building and testing
+The offline manual stays in the full host. Standalone applications can include
+their own help files and use their own Windows identity.
+[Standalone packaging](docs/reference/machteld/command/wrap.md)
 
-Unsigned candidates can run on the build PC and in a hosted Windows CI job.
-Unsigned executables stay inside the CI job. The owner
-signs release executables on the build PC. [Build guide](BUILDING.md)
+## Building and testing
 
 Every build and test tool is a Tcl program that runs on the build runtime,
 `dist/0.21/machteld.exe`, the signed 0.21 release, and finds MSYS2 through
@@ -233,6 +192,7 @@ With `--skip-build` or `--group`, `--runtime <path>` tests another executable
 than `out/machteld.exe`, as it is; the gate refuses `--runtime` when it would
 build, because its build would replace that file. A run that tests an
 executable names it by version and SHA-256 and fails if it changes.
+[Build guide](BUILDING.md)
 
 `reference-generator` checks two independent cold conversions byte for byte.
 `native-validation` adds bounded lifetime and worker-scaling tests, the native
@@ -243,8 +203,9 @@ coverage gaps. Off by default, each behind its own option: public TLS and
 interactive console checks (`--public-tls`, `--interactive-pty`), and the real
 Tk windows of `--interactive-gui`. The integration group always tests the
 MP3, AAC and HLS fixtures. A separate `--group audio-device` run plays silence
-through the Windows endpoint and requires a working output device. A gate run signs nothing and publishes no
-release; its build goes to `out/machteld.exe` only.
+through the Windows endpoint and requires a working output device. A gate run
+signs nothing and publishes no release; its build goes to `out/machteld.exe`
+only.
 
 Unchanged development builds reuse each reference generation by content; a
 documentation edit generates the reference again, in about a minute, and Tcl
@@ -255,28 +216,44 @@ history keeps its original numbers. It is a guardrail, not a substitute for
 reviewing prose against behavior. The fast and packaging groups execute the
 marked README examples themselves.
 
-The bundled Tcl is 9.0.4 with the pinned upstream ACL-path correction for
-[ticket d40d8db3](https://core.tcl-lang.org/tcl/tktview/d40d8db3fb). Dependency
-versions, source hashes, and the backport identity are recorded in
-[the lock](tools/dependencies.lock.json). The file and product version strings in
-Windows show `0.51`. The fixed numeric fields encode the API as `30.0.0.0`. Its author,
-publisher, and copyright holder are Vincent Vercauteren. Build paths are
+Unsigned candidates can run on the build PC and in a hosted Windows CI job,
+where they stay inside the job. The owner signs a release when its checks pass:
+two clean builds, one on the build PC and one in hosted CI, give the same
+unsigned bytes, and the whole gate passes on them and again on the signed file.
+The record of each release says what its checks do not cover.
+
+## Parts and licences
+
+The bundled Tcl and Tk are 9.0.4 with two upstream corrections, for tickets
+[d40d8db3](https://core.tcl-lang.org/tcl/tktview/d40d8db3fb) and
+[08203e40](https://core.tcl-lang.org/tcl/tktview/08203e40). Dependency
+versions, source hashes, and the identity of every patch are recorded in
+[the lock](tools/dependencies.lock.json). The author, publisher, and copyright
+holder in the Windows file properties are Vincent Vercauteren. Build paths are
 scrubbed from the packaged runtime.
 
 Start with [the documentation index](docs/index.md) or the
 [agent bootstrap](docs/reference/machteld/agent.md).
 
 Machteld's own code is licensed under the [Apache License 2.0](LICENSE).
-Bundled material retains its own terms, including the verbatim
-[Tcl](licenses/Tcl-9.0.4.txt), [Tk](licenses/Tk-9.0.4.txt),
-[zlib](licenses/zlib-1.3.2.txt), [LibTomMath](licenses/LibTomMath-1.3.0.txt),
-[yyjson](licenses/yyjson-0.12.0.txt) and [xxHash](licenses/xxHash-0.8.3.txt) notices. The foreign-function interface includes
-[cffi](licenses/cffi-2.0.3.txt), [Tclh](licenses/tclh-6afd306.txt) and
-[libffi](licenses/libffi-3.5.2.txt). The SQLite amalgamation is public domain.
-The encoding detector adapts code from [Els](licenses/Els-MIT.txt). The Windows
-application catalog and icon conversion adapt code from [Ann](licenses/Ann-MIT.txt).
-Windows network diagnostics adapt code from [Airwave](licenses/Airwave-MIT.txt).
-UDP address parsing, NTS wire codecs, AES-SIV test vectors and Direct2D
-rendering adapt code from [Lunar](licenses/Lunar-MIT.txt).
-JSONTestSuite is test-only and retains
-[its own license](test/jsontestsuite/LICENSE).
+Bundled material retains its own terms; every notice is in `licenses/`:
+
+- [Tcl](licenses/Tcl-9.0.4.txt), [Tk](licenses/Tk-9.0.4.txt),
+  [zlib](licenses/zlib-1.3.2.txt), [LibTomMath](licenses/LibTomMath-1.3.0.txt),
+  [yyjson](licenses/yyjson-0.12.0.txt) and [xxHash](licenses/xxHash-0.8.3.txt).
+  The SQLite amalgamation is public domain.
+- The foreign-function interface includes [cffi](licenses/cffi-2.0.3.txt),
+  [Tclh](licenses/tclh-6afd306.txt) and [libffi](licenses/libffi-3.5.2.txt).
+- Diagram layout is [Graphviz](licenses/graphviz-16.1.2.txt), under the
+  Eclipse Public License, with its [ellipse code](licenses/graphviz-ellipse.txt)
+  and [Expat](licenses/expat-2.8.1.txt).
+- Sound uses [minimp3](licenses/minimp3.txt) and
+  [adapted decoding and output code](licenses/rae.txt).
+- The encoding detector adapts code from [Els](licenses/Els-MIT.txt). The
+  Windows application catalog and icon conversion adapt code from
+  [Ann](licenses/Ann-MIT.txt). Windows network diagnostics adapt code from
+  [Airwave](licenses/Airwave-MIT.txt). UDP address parsing, NTS wire codecs,
+  AES-SIV test vectors and Direct2D rendering adapt code from
+  [Lunar](licenses/Lunar-MIT.txt).
+- JSONTestSuite is test-only and retains
+  [its own license](test/jsontestsuite/LICENSE).

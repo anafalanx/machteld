@@ -20,7 +20,7 @@
   "constraints": [
     "Keep repository private; owner selected candidate version 0.22 in step 12; no signing or release publication in this pass",
     "Preserve released artifacts and documentation opt-in behavior",
-    "Tcl/Tk and native C/C++ only; no engines, Lua or other runtime integration",
+    "Tcl/Tk and native C/C++ only; no engines and no Lua",
     "Steps 4 through 7 deliberately change retry defaults and add transport limits; retain the public command palette"
   ],
   "findings": [

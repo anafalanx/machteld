@@ -1,207 +1,137 @@
 ---
 type: roadmap
 title: Roadmap
-description: The 0.51 compiler and runtime, earlier integration milestones and release acceptance.
+description: What the next releases of Machteld bring, what each service promises, and the record of earlier releases.
 tags: [machteld, roadmap, windows]
 ---
 
 # Roadmap
 
-## 0.51
+The order, decided on 2027-01-01: repairs, then the calculation engine, then
+delivery of applications.
 
-This release improves generated Tcl, adds a native interval operation and
-supports independent opt-outs for source and compiler in packed projects.
-The language edition is 1 and the Tcl package API is 30. [Release notes](release-notes.md)
+## 31
 
-## Earlier compiler integration
+In preparation. This release adds little. It removes X, gives Machteld one
+number, moves to Tcl/Tk 9.0.5 and repairs what is known to be wrong.
+[Release notes](release-notes.md)
 
-On 2026-11-27 the owner chose **one release integrating the application
-compiler with the Tcl/Tk runtime**. The release displays `0.50` and
-subsequent releases continue with
-`0.51`, `0.52` and so on. Existing Tcl applications use package API `30`.
-The upgrade is from signed 0.21 to 0.50.
-The work prepared under 0.30 continues as an unsigned development baseline.
-Its `30.x` work-item numbers and recorded measurements still identify that
-work. X is the working name of the typed source language. The compiler is
-written in Tcl and emits Tcl that runs in the application's interpreter.
+### Repairs
 
-The source checkout records compiler throughput and the runtime cost of
-porting one Tcl callback in `docs/releases/0.50-development.md`.
+Each repair begins with a test that fails.
 
-### Integration and acceptance
+**Values**
 
-| Step | What to demonstrate on the candidate |
-| --- | --- |
-| 1. Ship the compiler with the full host | On a clean supported Windows installation, use one executable and an application's sources to check, test, pack and run a typed or mixed application. Move the executable and archive to a fresh directory, run it, recover its editable sources, change a module and rebuild offline. Record the language edition, minimum host API and compiler identity used in the test. |
-| 2. Migrate one file | Start with a passing Tcl/Tk application. Keep its Tcl entry, widgets, callbacks and package layout. Port one leaf module to X, preserve its public Tcl commands, and run the same behavioral tests. Demonstrate a Tcl callback invoking the typed export and an X function invoking a remaining Tcl package. Repeat after relocating the packed app, and exercise the actual Tk callback on the qualified desktop. |
-| 3. Close the language and tools for the first edition | Compare the accepted language design with the compiler, tests and offline manual. Close or explicitly resolve each remaining gap before freezing the edition. Document Tcl and X value representations, export visibility, argument checks, error locations and callback lifetimes. Use malformed inputs in both directions and ensure the author can find the failing source file and line. |
-| 4. Compare behavior and cost | Run the Tcl-only corpus, existing typed projects and the mixed port on the same candidate. For the same workload, compare startup, checking and packing time, repeated callback cost, memory and executable/archive size. Record the data size, host and build identity with the results. The generated code executes in Tcl, so changes in a particular workload need measurement. |
-| 5. Qualify the combined product | Complete the runtime capability and application checks below, including full SQL and the subsequent Graphviz/Tk work. Compare independent clean builds with the compiler and reference embedded. Verify upgrades from signed 0.21, packaged source recovery, and execution on the supported x64 Windows targets. The owner signs a copy and authorizes publication after the signed desktop and share checks. |
+- Worker messages and JSON carry text exactly as given, whatever Tcl used the
+  value for before.
+- No text is chosen through `expr`, which turns `007` into `7`; a check forbids
+  the idiom.
 
-Choose a leaf with an observable input/output contract as the first conversion.
-Existing Tcl `source` calls load Tcl. Typed modules enter via the compiler's
-module inventory. Tcl code can keep its existing procedure names with thin
-wrappers around exported functions. X declares the Tcl commands it calls
-with typed `extern` signatures. Positional arguments and ordinary values are
-the simplest starting point. Keep a Tcl adapter for commands that modify
-their caller's variables with `upvar`, evaluate a script in the caller's
-scope, or rely on Tcl return options. Move such behavior only when its
-calling and error conventions have explicit tests. The window and its event
-loop can remain in Tcl/Tk throughout the migration.
-Find the current interfaces with `machteld.exe --docs get machteld/package/application-compiler`.
+**Processes**
 
-## 30 — Unsigned runtime baseline
+- A child that leaves its input unread no longer makes the call fail.
+- `child kill` leaves the result of a child that had already ended alone.
+- Output callbacks run at the speed of the pipe.
+- A program name with a dot, a relative path, and a `PATH` with a script before
+  an executable resolve as Windows users expect.
+- `run` can start a console program without showing a console.
+- `scope` closes only what was started inside it.
+- A child leaves its owner's job only when the program asks for it by name.
 
-On 2026-11-25 the owner closed 0.22 as an unsigned development milestone.
-The reconciled Beta 1 work supplied the starting point for the API-30
-runtime. It runs Tcl scripts and verified application archives. A project
-can also produce a standalone Windows executable with its own application
-name, file and product versions, and icon.
-Existing 0.21 wrapped executables carry their original runtime.
-The runtime includes supervised Tcl jobs, the upstream SQLite binding,
-same-version archive workers, atomic file publication and process-owned
-locks. The desktop changes cover metadata-only path inspection, quiet workers,
-attended child windows and process-scoped clipboard ownership. The beta also
-corrected Tcl control flow through `scope`. [Beta 1 scope and release checklist](https://github.com/anafalanx/machteld/blob/2de876a3791bda43c439504dae8a5ffef70715f9/docs/releases/0.22-beta.1.md)
+**Files**
 
-The Tcl package reports `30`, and the fixed Windows file version
-is `30.0.0.0`. An existing entry with a requirement of `22-` accepts 30.
-An entry with `22-30` excludes it. Signed 0.21 drives builds and
-tests through acceptance of the signed 0.50 copy. Identify baseline artifacts by their
-hashes, verification receipts, `manifest`, and embedded reference.
+- `publish` replaces a file in one step, so that no reader finds it missing.
+- A log stays whole when several programs write to it.
+- SQLite, `store`, `watch` and `run` accept long paths.
+- "No access" is told apart from "not found", and a file that was deleted and
+  made again is not reported as removed.
+- Archives of the same files are the same bytes.
 
-### Additional release requirements
+**HTTP and network**
 
-The owner added four release requirements on 2026-11-26. Qualify the actual
-Tcl-only application port against the candidate, including its archive
-operations, generated child programs and host identity checks. Keep the
-application's migrations, access decisions and backup policy in the application.
-Provide same-connection SQLite statement inspection, read-only status and
-per-cell storage classes. Let an agent check a script, manifest or archive
-without launching it and query the installed host's live capabilities.
-Make exact subcommand references and executable recipes discoverable in the
-SQLite manual, and stream machine-readable progress from both test runners.
-These changes require fresh clean-build comparisons and gate receipts.
+- The caller's headers stay behind when a redirect leads to another origin.
+- Machteld answers a request for a Windows sign-in only when told to.
+- A request can have a limit on its total time and can be cancelled, and an
+  answer that breaks off is no complete answer.
+- A UDP receiver survives a "port unreachable"; the network time client goes on
+  waiting after a false packet.
 
-The owner restored optional standalone delivery during the 0.30 work. Keep the shared
-runtime and `.machteld` path as the standard distribution. Exercise standalone
-console and GUI executables after relocation, verify Windows resources, and
-inspect their embedded files. The offline manual belongs to the full host.
-The app owner handles any signing separately.
+**Start**
 
-### Unsigned development baseline
+- An unknown option is an error, and a file named like a verb does not replace
+  that verb.
+- Packages load only from the executable. The `registry` and `dde` packages,
+  which are listed and documented, load.
+- A start that fails without a console says so in a window and in a log.
+- A copy that runs from a shared folder can be replaced.
 
-The 22 baseline began as the 0.22 candidate (commit 62e87a3), the stabilization of
-2026-09-30 to 2026-10-02, which was never released. Its completed steps 1
-through 11 include:
+**Windows and services**
 
-- Explicit build/input identities, content-checked incremental caches, and
-  test groups. The candidate's separate reference conversion caches are not
-  in 22, whose Tcl build reuses a whole reference generation by content.
-- Bounded worker frames, batches, and callbacks; one pool attempt by default;
-  explicit replay-safe retries, cancellation/cleanup, and timeout contracts.
-- A responsive project-inspector example with application-owned worker roles,
-  model tests, and separately recorded earlier GUI acceptance.
-- Optional wrapped documentation, explicit application payload manifests and
-  no-write previews, and an adjacent DLL deployment example with a
-  license/hash inventory.
-- Native ownership, strict UTF-8/JSON, path-rejection, and boundary fixes;
-  repeatable analyzer, adversarial, lifecycle, and scaling checks with stated
-  instrumentation gaps. See [native validation](native-validation.md).
-- Reconciled guides and command contracts, runnable README checks, and a
-  context-aware version gate that allows explicitly marked history.
+- The executable declares display scaling, modern controls and long paths, and
+  has an icon.
+- Graphviz lays out in a supervised child with limits on time and memory.
+- Sound: large tags before and old tags after an MP3 stream; a radio stream that
+  restarts its numbering or fails once.
+- `cffi` structures, which now end the process.
+- Libraries for drawing and sound load on first use.
+- The browser is controlled through a private pipe instead of an open local
+  port.
+- SQLite with every option on, and typed rows as fast as the C interface allows.
 
-The release build, dependency bootstrap, reference generator, development
-loop and release gate are Tcl programs. Hosted Windows CI can invoke those
-tools and exercise the candidate within its verification job.
+### Checks
 
-The 22 baseline retained the explicit wrap inventory (`--manifest`), preview
-(`--plan`) and optional custom Windows metadata and icons for console and GUI
-wrappers. In that baseline, wrappers with no custom identity inherited the host's resources. In 0.30, they use the output name and Windows' generic application icon.
+- Tcl's and Tk's own test suites run on the libraries Machteld builds.
+- Real windows are opened on a private desktop and photographed at 100 and 175
+  percent.
+- A skipped check is counted and shown, and every step has a deadline.
+- The release tools live in `tools/`, and every release leaves a record in
+  `docs/releases/`.
+- The applications Machteld is made for run their own suites on every candidate,
+  outside this repository.
 
-Evidence and remaining limits of the stabilization are recorded in
-`tools/stabilization.json` in the source checkout; exact artifact receipts live
-in ignored `out/` files. Local stabilization ran on Windows 11 Pro x64 build
-26200, not every contracted Windows target. Tests do not establish a sandbox,
-full sanitizer coverage, or unbounded concurrency. The store remains narrow,
-several APIs remain synchronous, and native extensions still need manual
-deployment.
+## The calculation engine
 
-**Reconciled baseline evidence.** At `2198bc2` the build PC passed 67 steps
-and two local cold builds matched. Hosted Windows Server 2025 passed 72
-steps and its two builds matched each other. At the same commit timestamp,
-the PC and hosted binaries still differed. Substituting just the hosted
-MSYS2 `default-manifest.o` in a local replay reproduced the hosted SHA-256.
-Controlling that link input allowed later baselines to demonstrate
-whole-executable equality on both hosts. Subsequent comparisons are recorded
-in `docs/releases/0.30-qualification.md`. [Hosted verification](https://github.com/anafalanx/machteld/actions/runs/45636999191)
+For calculations that are too slow in Tcl and that change more often than a
+runtime should. Measured on sample data, plain Lua is about three to ten times
+as fast as Tcl where a calculation steps through rows, and no faster where it
+mostly sorts. With a fitting building block in C it comes close to C. So the
+building blocks matter most.
 
-The build PC and hosted CI may run unsigned builds. Executables produced in
-CI stay in the job and expire with it. Other machines use signed releases.
-The owner signs a copy on the build PC and authorizes publication after the
-gate passes on the signed bytes.
+- Plain Lua 5.5 with upstream's published corrections, on a thread in the same
+  process. Source text only: no bytecode, no files, no network, no processes, no
+  way back into Tcl.
+- Data comes from a SQLite query, which the engine reads itself over a read-only
+  connection, or from Tcl lists. It stays in typed columns: integers, numbers
+  and text, with missing values.
+- Building blocks in C from the first day: sort, group, the last value before a
+  moment, the previous row of the same key, union, gaps, overlap and count of
+  intervals, and quantiles. They can be called from Tcl as well.
+- Limits on memory and time, progress, and a Cancel that works inside a building
+  block and inside Lua's own text functions.
+- A window stays alive while a calculation runs.
+- The first proof is the slowest calculation of a real application: the same
+  result as its Tcl version, a living window and a working Cancel.
 
-## Delivery order
+## Delivery
 
-The target is one signed `machteld.exe` that runs Tcl scripts, builds typed
-and mixed Tcl/X applications, creates `.machteld` archives and runs them.
-The milestone numbers below identify runtime work items carried into the
-integrated release. Their original implementation order began with the
-foreign-function interface, numbered 30.9.
+Machteld itself brings a new version of an application from a shared folder to
+each PC: it copies what changed into the user's own folder, checks it, shows
+progress, starts the local copy and keeps the version before it. A release is
+one command, and carries a signature that Machteld verifies.
 
-### Start from signed 0.21 and the reconciled source
+## Later
 
-1. **Capture compatibility and build evidence (30.0–30.1).** Use signed
-   0.21 as the driver and public upgrade source. Use `2198bc2` as the
-   source baseline for archives, jobs, SQL and desktop behavior. Record the
-   porting application's results on 0.21 with its existing extension and
-   retain synthetic reproductions of runtime gaps. Carry open regressions
-   from the stabilization ledger into the relevant 0.30 work items.
-2. **Close the build mismatch and define the contracts.** Lock the actual
-   linked manifest input, capture its hash, and compare fresh build-PC and
-   hosted results from the same commit and epoch. Before implementing a
-   feature, specify its Tcl inputs, binary/text handling, errors, limits,
-   ownership, cancellation and fixtures. Keep reproducibility and feature
-   acceptance as separate checks throughout the release.
-3. **Qualify 0.50 directly.** Run the integrated runtime and compiler gates and packaged examples
-   on the candidate. Exercise application-owned profile migrations, restore,
-   updates and sign-in. Before
-   publication, verify the exact signed 0.50 executable on the supported
-   Windows targets and a start from the desktop. The owner decides
-   when to publish. The repository's `plan-machteld22.md` gives the
-   implementation and release gates.
+- **Tcl/Tk 9.1**, later in 2027.
+- **Annotations for Tcl.** Notes in the source that a checker reads, while the
+  source stays valid Tcl. Checking comes first; whether they can also make code
+  faster has to be tried.
 
-### What the application ports established on 0.22
+## What the services promise
 
-Two existing Tcl/Tk applications passed their own self-tests as packaged
-GUI executables on the unsigned candidate at `2198bc2`. The game exercised
-its rules and rendered a frame. The document generator rendered its form
-and produced the same PDF bytes twice. Both used a private desktop.
-Attended keyboard, window and file-viewer checks remain open.
+Each of these was accepted in November 2026 with the contract below. All of them
+stay.
 
-The timer application parsed four shipped sequences, stored them using its
-own Tcl code, and reopened the database read-only with a successful integrity
-check. A file catalog's current schema also loaded. The larger desktop
-application passed 85 selected offline model tests using a test-only Tcl
-adapter. All five archive migrations ran on a synthetic database. Its
-numbered SQL parameters needed adaptation to Tcl bindings, and a backup
-probe overwrote an existing destination. A launcher and a radio
-directory both use FTS5 trigram indexes. Creating such an index on the
-candidate failed with `no such module: fts5`.
-
-Use these cases for integrated release qualification. For full-text search (30.5),
-exercise the consumers' external-content trigram indexes through the
-upstream Tcl binding. Verify that insert, update and delete keep search
-results correct and that a populated catalog reopens in a packaged app.
-
-### Runtime capabilities carried into 0.50
-
-The completed ownership poll assigns 25 capabilities to `machteld.exe`.
-Applications supply system-wide keyboard shortcuts. A capability can be
-implemented in Tcl and still ship inside the runtime. The contracts below
-describe planned behavior and the checks for accepting it.
-
-#### Desktop, browser and process integration
+### Desktop, browser and process integration
 
 **Browser control ships with Machteld.** Include browser-session and page
 control in `machteld.exe` so any Tcl application can open an installed
@@ -250,7 +180,7 @@ needs a shortcut while another window has focus supplies its Windows
 registration, conflict reporting, delivery to the Tcl event loop and cleanup.
 The application chooses the key combination and the action it triggers.
 
-#### SQLite, files and text
+### SQLite, files and text
 
 **Numbered SQLite parameters ship with Machteld (30.5).** Include a helper
 in `machteld.exe` that binds typed Tcl values to numbered SQL parameters
@@ -311,7 +241,7 @@ existing file catalogs. Test known values and compare a file hashed in one
 pass with the same bytes supplied in uneven chunks. Verify that an unchanged
 file still matches its previously stored checksum.
 
-#### Networking
+### Networking
 
 **HTTP streaming ships with Machteld (30.7).** Let Tcl applications
 consume binary response chunks as they arrive and cancel an open
@@ -353,7 +283,7 @@ returns an error and yields no accepted time sample. Applications choose
 their servers, compare samples and decide what time and uncertainty to
 display.
 
-#### Audio and graphics
+### Audio and graphics
 
 **Windows audio output ships with Machteld.** Let Tcl applications send
 uncompressed PCM samples to the Windows audio device for short effects or
@@ -387,118 +317,6 @@ lets Tcl applications draw with shaders and read back rendered pixels.
 Use a rotating triangle as the acceptance fixture. Read a background pixel
 and a pixel inside the triangle, repeat after resizing, and record whether
 the test used a hardware device or the Windows software renderer.
-
-### Build the shared application runtime
-
-1. **Windows DLL calls (30.9).** Add the optional, statically linked `cffi`
-   package for synchronous calls. Document ownership, text encoding and DLL
-   lookup. Test an allowed call, a refused load, and handling of a failing
-   call in a worker.
-2. **Supervised processes (30.2–30.3).** Build on `machteld::job`,
-   `child start -console none` and `child present` in 0.22. Add native
-   child-completion notifications through the Tcl event loop and graceful
-   shutdown. Add the initial window visibility option at launch. Test one
-   completion notification per child while a Tk window remains responsive.
-   Retain the tests for window handoff within a job.
-3. **One executable for development and delivery (30.4a, 30.4).** Keep
-   direct Tcl entry. Embed `consoleAllocationPolicy=detached` in the Windows
-   console-subsystem manifest. Extend the existing `pack` and archive launch
-   with an explicit project inventory and verify it before executing
-   application code.
-   Retain optional Tcl and CLI `wrap` for standalone apps with native Windows
-   resources. Test its app-only entry point independently of archive startup.
-   Build an example with only the runtime, project manifest, script and asset.
-   Run it in another directory containing only the runtime and archive.
-   Reject a damaged archive and attempts to write a mounted asset. Verify
-   replacement of the runtime and archive on a live network share. Test a
-   shortcut without a console flash on the development PC and a second PC
-   running the signed build. Test terminal input, redirection, waiting and
-   exit status. The archive options and manifest syntax are
-   design work within this milestone.
-4. **SQLite (30.5).** Enable FTS5 in the same SQLite engine used by the
-   Tcl `sqlite3` package and the key/value `store` in 0.22. Deliver the
-   numbered-parameter helper, opt-in connection profile and verified
-   create-only backups. Test both default and opt-in connections, typed
-   round trips, transactions and read-only access.
-   Exercise joins and atomic imports in a packaged example with an external
-   writable database. The application owns its schema upgrades and restore
-   policy.
-5. **Graphviz for Tk, immediately after SQL (30.5a).** Embed the static
-   `dot` engine, orthogonal routing, HTML-like table labels and xdot drawing
-   instructions. Lay out a graph with named table ports, render it on a Tk
-   canvas and verify that selection still works. Use a history diagram as
-   the first editing example. Change the research instant or interval,
-   redraw the active occurrences and select one to see its source. Measure
-   the size against the matching full-SQL executable.
-6. **Desktop and files (30.6, 30.6b).** Add per-user storage and finish the
-   process controls. Deliver browser control, window switching, installed-app
-   discovery, Explorer file drops and opening a document with its associated
-   app. Use the existing file and hash commands as the starting point for
-   confirmed saves, bulk listings, local-only reads and XXH3-64. Add
-   encoding detection. Exercise competing writers and check file handling
-   with a cloud placeholder. Verify user-visible desktop behavior in an
-   attended session.
-7. **Networking and workers (30.7, 30.8).** Add cancellable HTTP streaming,
-   a loopback HTTP server, Wi-Fi connection details and adapter-specific
-   ping. Bring up UDP before qualifying the authenticated network time
-   client. Verify an authenticated HTTP request through a
-   proxy. Exercise Tk responsiveness and cancellation. Reusable
-   archive workers must preserve the `app launch` guarantee that an existing
-   session keeps its archive generation after an update. Reject a mismatched
-   generation before executing its code.
-8. **Audio and graphics.** Exercise PCM output and the MP3 and AAC decoders
-   with local fixtures, then run a complete HLS stream through HTTP, decoding
-   and playback. Test the Direct2D and Direct3D 11 Tk surfaces on a supported
-   Windows machine. The “Audio and graphics” section gives the playback and
-   rendering checks for each surface and format.
-9. **Qualify a real application (30.10).** Run its acceptance suite against
-   the shared runtime and packaged sources. Exercise the signed runtime and
-   archive from a user's desktop and share, including an application update
-   while an older session is open. Verify that the application builds and
-   runs with the shared runtime and its application files alone. Each
-   remaining application-specific native dependency needs the owner's
-   approval before the migration is complete.
-   The release gate includes clean reconstruction and checks on the signed
-   bytes before publication.
-
-### Compact offline reference for agents
-
-Ship an agent-facing reference in the shared executable. Keep a short
-bootstrap, stable page and section IDs, command aliases, signatures,
-arguments, results, errors, limits and runnable examples. Preserve the
-version-specific Tcl/Tk knowledge and applicable notices. An agent should
-be able to find a command offline and fetch one relevant section as bounded
-JSON. Use SQLite FTS5 for full-text search. Retire `search.dict`, its custom
-scorer, and the separate `catalog.dict` and `catalog.json` files. IDs,
-aliases, ordered sections and corpus identity remain ordinary database
-records. The build generates the FTS5 index once. Open the read-only database
-on the first docs query.
-
-The executable's complete self-documentation ships as one file,
-`reference/reference.db`. It stores each page's Markdown once, with section
-offsets and an external-content FTS5 index over the same text. The database
-covers the shipped Machteld commands, packages and host features, and the
-Tcl and Tk programs, commands, widgets and C APIs for the pinned versions.
-`docs extract` publishes that same file as `reference.db` in a new directory.
-Maintain Machteld's original Markdown and the reference
-generator in Git. For Tcl/Tk, keep the versioned source archives available
-in the dependency cache and their SHA-256 hashes in the lockfile. The build
-uses their original manuals and pinned converter to generate HTML and then
-Markdown. A clean build with the cached inputs must regenerate the reference
-database offline. Omit the generated HTML, its navigation pages and
-stylesheets, and the original upstream manpage files from the compact
-executable. Carry over any file-specific attribution found only in those
-sources. The catalog used to plan the conversion had 468 Markdown pages and
-three license records served as text. Agents must still be able to query
-exact IDs and retrieve the Markdown from the exported database.
-Version the removal of HTML and raw-source retrieval and the change to the
-extracted file layout. Keep the machine-readable schema and integrity checks.
-
-Measure the final executable against a matching full-SQL build, along with
-first-query time and peak memory. Test ambiguous aliases, punctuation in
-options, short terms, error codes, natural-language searches and bounded
-JSON. Verify that every retained page and section resolves and that the
-corpus matches the runtime. Graphviz stays immediately after full SQL.
 
 ## Historical record
 
@@ -783,6 +601,276 @@ is pinned by SHA-256 in the lock; its archive and its `sqlite3.c` were checked
 against sqlite.org's published SHA3-256 values before pinning. 3.53.0 changed
 SQLite's float-to-text rounding to 17 significant digits; the store never
 formats numbers, so nothing observable changes.
+
+<!-- machteld-version-history: end -->
+
+<!-- machteld-version-history: begin -->
+
+## 0.50 and 0.51 — the X language (0.50 signed 2026-11-27, 0.51 released 2026-11-28)
+
+On 2026-11-27 the owner chose one release that joined the compiler of X, a
+typed language written in Tcl and compiled to Tcl, with the runtime that had
+been prepared as 30. 0.50 was signed and never published. 0.51 is the only
+public release with X. It also brought faster JSON, `json children` and
+`intervals gaps`, which stay.
+
+On 2027-01-01 the owner ended this line: X moved to a repository of its own.
+The tag `v0.51` keeps the last state here. The two sections below describe the
+unsigned work that 0.50 was built on.
+## 30 — Unsigned runtime baseline
+
+On 2026-11-25 the owner closed 0.22 as an unsigned development milestone.
+The reconciled Beta 1 work supplied the starting point for the API-30
+runtime. It runs Tcl scripts and verified application archives. A project
+can also produce a standalone Windows executable with its own application
+name, file and product versions, and icon.
+Existing 0.21 wrapped executables carry their original runtime.
+The runtime includes supervised Tcl jobs, the upstream SQLite binding,
+same-version archive workers, atomic file publication and process-owned
+locks. The desktop changes cover metadata-only path inspection, quiet workers,
+attended child windows and process-scoped clipboard ownership. The beta also
+corrected Tcl control flow through `scope`. [Beta 1 scope and release checklist](https://github.com/anafalanx/machteld/blob/2de876a3791bda43c439504dae8a5ffef70715f9/docs/releases/0.22-beta.1.md)
+
+The Tcl package reports `30`, and the fixed Windows file version
+is `30.0.0.0`. An existing entry with a requirement of `22-` accepts 30.
+An entry with `22-30` excludes it. Signed 0.21 drives builds and
+tests through acceptance of the signed 0.50 copy. Identify baseline artifacts by their
+hashes, verification receipts, `manifest`, and embedded reference.
+
+### Additional release requirements
+
+The owner added four release requirements on 2026-11-26. Qualify the actual
+Tcl-only application port against the candidate, including its archive
+operations, generated child programs and host identity checks. Keep the
+application's migrations, access decisions and backup policy in the application.
+Provide same-connection SQLite statement inspection, read-only status and
+per-cell storage classes. Let an agent check a script, manifest or archive
+without launching it and query the installed host's live capabilities.
+Make exact subcommand references and executable recipes discoverable in the
+SQLite manual, and stream machine-readable progress from both test runners.
+These changes require fresh clean-build comparisons and gate receipts.
+
+The owner restored optional standalone delivery during the 0.30 work. Keep the shared
+runtime and `.machteld` path as the standard distribution. Exercise standalone
+console and GUI executables after relocation, verify Windows resources, and
+inspect their embedded files. The offline manual belongs to the full host.
+The app owner handles any signing separately.
+
+### Unsigned development baseline
+
+The 22 baseline began as the 0.22 candidate (commit 62e87a3), the stabilization of
+2026-09-30 to 2026-10-02, which was never released. Its completed steps 1
+through 11 include:
+
+- Explicit build/input identities, content-checked incremental caches, and
+  test groups. The candidate's separate reference conversion caches are not
+  in 22, whose Tcl build reuses a whole reference generation by content.
+- Bounded worker frames, batches, and callbacks; one pool attempt by default;
+  explicit replay-safe retries, cancellation/cleanup, and timeout contracts.
+- A responsive project-inspector example with application-owned worker roles,
+  model tests, and separately recorded earlier GUI acceptance.
+- Optional wrapped documentation, explicit application payload manifests and
+  no-write previews, and an adjacent DLL deployment example with a
+  license/hash inventory.
+- Native ownership, strict UTF-8/JSON, path-rejection, and boundary fixes;
+  repeatable analyzer, adversarial, lifecycle, and scaling checks with stated
+  instrumentation gaps. See [native validation](native-validation.md).
+- Reconciled guides and command contracts, runnable README checks, and a
+  context-aware version gate that allows explicitly marked history.
+
+The release build, dependency bootstrap, reference generator, development
+loop and release gate are Tcl programs. Hosted Windows CI can invoke those
+tools and exercise the candidate within its verification job.
+
+The 22 baseline retained the explicit wrap inventory (`--manifest`), preview
+(`--plan`) and optional custom Windows metadata and icons for console and GUI
+wrappers. In that baseline, wrappers with no custom identity inherited the host's resources. In 0.30, they use the output name and Windows' generic application icon.
+
+Evidence and remaining limits of the stabilization are recorded in
+`tools/stabilization.json` in the source checkout; exact artifact receipts live
+in ignored `out/` files. Local stabilization ran on Windows 11 Pro x64 build
+26200, not every contracted Windows target. Tests do not establish a sandbox,
+full sanitizer coverage, or unbounded concurrency. The store remains narrow,
+several APIs remain synchronous, and native extensions still need manual
+deployment.
+
+**Reconciled baseline evidence.** At `2198bc2` the build PC passed 67 steps
+and two local cold builds matched. Hosted Windows Server 2025 passed 72
+steps and its two builds matched each other. At the same commit timestamp,
+the PC and hosted binaries still differed. Substituting just the hosted
+MSYS2 `default-manifest.o` in a local replay reproduced the hosted SHA-256.
+Controlling that link input allowed later baselines to demonstrate
+whole-executable equality on both hosts. Subsequent comparisons are recorded
+in `docs/releases/0.30-qualification.md`. [Hosted verification](https://github.com/anafalanx/machteld/actions/runs/45636999191)
+
+The build PC and hosted CI may run unsigned builds. Executables produced in
+CI stay in the job and expire with it. Other machines use signed releases.
+The owner signs a copy on the build PC and authorizes publication after the
+gate passes on the signed bytes.
+
+## Delivery order
+
+The target is one signed `machteld.exe` that runs Tcl scripts, builds typed
+and mixed Tcl/X applications, creates `.machteld` archives and runs them.
+The milestone numbers below identify runtime work items carried into the
+integrated release. Their original implementation order began with the
+foreign-function interface, numbered 30.9.
+
+### Start from signed 0.21 and the reconciled source
+
+1. **Capture compatibility and build evidence (30.0–30.1).** Use signed
+   0.21 as the driver and public upgrade source. Use `2198bc2` as the
+   source baseline for archives, jobs, SQL and desktop behavior. Record the
+   porting application's results on 0.21 with its existing extension and
+   retain synthetic reproductions of runtime gaps. Carry open regressions
+   from the stabilization ledger into the relevant 0.30 work items.
+2. **Close the build mismatch and define the contracts.** Lock the actual
+   linked manifest input, capture its hash, and compare fresh build-PC and
+   hosted results from the same commit and epoch. Before implementing a
+   feature, specify its Tcl inputs, binary/text handling, errors, limits,
+   ownership, cancellation and fixtures. Keep reproducibility and feature
+   acceptance as separate checks throughout the release.
+3. **Qualify 0.50 directly.** Run the integrated runtime and compiler gates and packaged examples
+   on the candidate. Exercise application-owned profile migrations, restore,
+   updates and sign-in. Before
+   publication, verify the exact signed 0.50 executable on the supported
+   Windows targets and a start from the desktop. The owner decides
+   when to publish.
+
+### What the application ports established on 0.22
+
+Two existing Tcl/Tk applications passed their own self-tests as packaged
+GUI executables on the unsigned candidate at `2198bc2`. The game exercised
+its rules and rendered a frame. The document generator rendered its form
+and produced the same PDF bytes twice. Both used a private desktop.
+Attended keyboard, window and file-viewer checks remain open.
+
+The timer application parsed four shipped sequences, stored them using its
+own Tcl code, and reopened the database read-only with a successful integrity
+check. A file catalog's current schema also loaded. The larger desktop
+application passed 85 selected offline model tests using a test-only Tcl
+adapter. All five archive migrations ran on a synthetic database. Its
+numbered SQL parameters needed adaptation to Tcl bindings, and a backup
+probe overwrote an existing destination. A launcher and a radio
+directory both use FTS5 trigram indexes. Creating such an index on the
+candidate failed with `no such module: fts5`.
+
+Use these cases for integrated release qualification. For full-text search (30.5),
+exercise the consumers' external-content trigram indexes through the
+upstream Tcl binding. Verify that insert, update and delete keep search
+results correct and that a populated catalog reopens in a packaged app.
+
+### Build the shared application runtime
+
+1. **Windows DLL calls (30.9).** Add the optional, statically linked `cffi`
+   package for synchronous calls. Document ownership, text encoding and DLL
+   lookup. Test an allowed call, a refused load, and handling of a failing
+   call in a worker.
+2. **Supervised processes (30.2–30.3).** Build on `machteld::job`,
+   `child start -console none` and `child present` in 0.22. Add native
+   child-completion notifications through the Tcl event loop and graceful
+   shutdown. Add the initial window visibility option at launch. Test one
+   completion notification per child while a Tk window remains responsive.
+   Retain the tests for window handoff within a job.
+3. **One executable for development and delivery (30.4a, 30.4).** Keep
+   direct Tcl entry. Embed `consoleAllocationPolicy=detached` in the Windows
+   console-subsystem manifest. Extend the existing `pack` and archive launch
+   with an explicit project inventory and verify it before executing
+   application code.
+   Retain optional Tcl and CLI `wrap` for standalone apps with native Windows
+   resources. Test its app-only entry point independently of archive startup.
+   Build an example with only the runtime, project manifest, script and asset.
+   Run it in another directory containing only the runtime and archive.
+   Reject a damaged archive and attempts to write a mounted asset. Verify
+   replacement of the runtime and archive on a live network share. Test a
+   shortcut without a console flash on the development PC and a second PC
+   running the signed build. Test terminal input, redirection, waiting and
+   exit status. The archive options and manifest syntax are
+   design work within this milestone.
+4. **SQLite (30.5).** Enable FTS5 in the same SQLite engine used by the
+   Tcl `sqlite3` package and the key/value `store` in 0.22. Deliver the
+   numbered-parameter helper, opt-in connection profile and verified
+   create-only backups. Test both default and opt-in connections, typed
+   round trips, transactions and read-only access.
+   Exercise joins and atomic imports in a packaged example with an external
+   writable database. The application owns its schema upgrades and restore
+   policy.
+5. **Graphviz for Tk, immediately after SQL (30.5a).** Embed the static
+   `dot` engine, orthogonal routing, HTML-like table labels and xdot drawing
+   instructions. Lay out a graph with named table ports, render it on a Tk
+   canvas and verify that selection still works. Use a history diagram as
+   the first editing example. Change the research instant or interval,
+   redraw the active occurrences and select one to see its source. Measure
+   the size against the matching full-SQL executable.
+6. **Desktop and files (30.6, 30.6b).** Add per-user storage and finish the
+   process controls. Deliver browser control, window switching, installed-app
+   discovery, Explorer file drops and opening a document with its associated
+   app. Use the existing file and hash commands as the starting point for
+   confirmed saves, bulk listings, local-only reads and XXH3-64. Add
+   encoding detection. Exercise competing writers and check file handling
+   with a cloud placeholder. Verify user-visible desktop behavior in an
+   attended session.
+7. **Networking and workers (30.7, 30.8).** Add cancellable HTTP streaming,
+   a loopback HTTP server, Wi-Fi connection details and adapter-specific
+   ping. Bring up UDP before qualifying the authenticated network time
+   client. Verify an authenticated HTTP request through a
+   proxy. Exercise Tk responsiveness and cancellation. Reusable
+   archive workers must preserve the `app launch` guarantee that an existing
+   session keeps its archive generation after an update. Reject a mismatched
+   generation before executing its code.
+8. **Audio and graphics.** Exercise PCM output and the MP3 and AAC decoders
+   with local fixtures, then run a complete HLS stream through HTTP, decoding
+   and playback. Test the Direct2D and Direct3D 11 Tk surfaces on a supported
+   Windows machine. The “Audio and graphics” section gives the playback and
+   rendering checks for each surface and format.
+9. **Qualify a real application (30.10).** Run its acceptance suite against
+   the shared runtime and packaged sources. Exercise the signed runtime and
+   archive from a user's desktop and share, including an application update
+   while an older session is open. Verify that the application builds and
+   runs with the shared runtime and its application files alone. Each
+   remaining application-specific native dependency needs the owner's
+   approval before the migration is complete.
+   The release gate includes clean reconstruction and checks on the signed
+   bytes before publication.
+
+### Compact offline reference for agents
+
+Ship an agent-facing reference in the shared executable. Keep a short
+bootstrap, stable page and section IDs, command aliases, signatures,
+arguments, results, errors, limits and runnable examples. Preserve the
+version-specific Tcl/Tk knowledge and applicable notices. An agent should
+be able to find a command offline and fetch one relevant section as bounded
+JSON. Use SQLite FTS5 for full-text search. Retire `search.dict`, its custom
+scorer, and the separate `catalog.dict` and `catalog.json` files. IDs,
+aliases, ordered sections and corpus identity remain ordinary database
+records. The build generates the FTS5 index once. Open the read-only database
+on the first docs query.
+
+The executable's complete self-documentation ships as one file,
+`reference/reference.db`. It stores each page's Markdown once, with section
+offsets and an external-content FTS5 index over the same text. The database
+covers the shipped Machteld commands, packages and host features, and the
+Tcl and Tk programs, commands, widgets and C APIs for the pinned versions.
+`docs extract` publishes that same file as `reference.db` in a new directory.
+Maintain Machteld's original Markdown and the reference
+generator in Git. For Tcl/Tk, keep the versioned source archives available
+in the dependency cache and their SHA-256 hashes in the lockfile. The build
+uses their original manuals and pinned converter to generate HTML and then
+Markdown. A clean build with the cached inputs must regenerate the reference
+database offline. Omit the generated HTML, its navigation pages and
+stylesheets, and the original upstream manpage files from the compact
+executable. Carry over any file-specific attribution found only in those
+sources. The catalog used to plan the conversion had 468 Markdown pages and
+three license records served as text. Agents must still be able to query
+exact IDs and retrieve the Markdown from the exported database.
+Version the removal of HTML and raw-source retrieval and the change to the
+extracted file layout. Keep the machine-readable schema and integrity checks.
+
+Measure the final executable against a matching full-SQL build, along with
+first-query time and peak memory. Test ambiguous aliases, punctuation in
+options, short terms, error codes, natural-language searches and bounded
+JSON. Verify that every retained page and section resolves and that the
+corpus matches the runtime. Graphviz stays immediately after full SQL.
 
 <!-- machteld-version-history: end -->
 

@@ -1,18 +1,13 @@
 # Building machteld
 
-The owner builds and signs releases on the build PC.
-Hosted Windows CI may build and run an unsigned candidate
-and its packaged application examples. Keep those executables inside the job. CI can
-publish test results and checksums. Run the commands below from the repository
-root in PowerShell.
+The owner builds and signs releases on the build PC. Hosted Windows CI may
+build and run an unsigned candidate and its packaged application examples. Keep
+those executables inside the job. CI can publish test results and checksums.
+Run the commands below from the repository root in PowerShell, and put your own
+MSYS2 folder where they say `C:\msys64`.
 
-Machteld 0.51 combines the application compiler with the Tcl/Tk runtime.
-`machteld.exe --version` reports `0.51`. Its Tcl package
-API is `30`, also available from `machteld.exe --version --api`. The
-earlier Beta 1 run produced an unsigned test
-ZIP before the current CI policy was adopted.
-[Beta 1 results](docs/releases/0.22-beta.1.md) ·
-[Implementation and release gates in the release plan](plan-machteld22.md)
+The number in `src/machteld.h` is the number of the next release. It names the
+product, the Windows file and the Tcl package alike.
 
 ## What the build stands on
 
@@ -20,10 +15,9 @@ ZIP before the current CI policy was adopted.
    of the 0.21 release's executable that git ignores (SHA-256
    `1027eef12fdb5512fb28cebb539abfac798fa32f055ec62c82e48a56ca51f3f7`, signed
    by Open Source Developer Vincent Vercauteren). The build tools and the
-   driver tests are machteld programs whose first line requires 0.21. Use
-   this signed driver through the 0.51 build and signed-file acceptance.
-   After publication, qualify any driver switch to signed 0.50 in a
-   separate change. Three interpreters share the work:
+   driver tests are machteld programs whose first line requires 0.21. A change
+   of this driver is a change of its own, made and tested apart from a release.
+   Three interpreters share the work:
    - the build runtime runs `tools\bootstrap.tcl`, `release.tcl`, `gate.tcl`,
      `dev.tcl`, `reference.tcl` (the reference generator) and
      `native-analysis.tcl`, and the driver tests: entry, package and
@@ -46,10 +40,8 @@ ZIP before the current CI policy was adopted.
    that GCC with the lock's SHA-256 values and stops on any difference.
    The gate, the release build and the
    bootstrap find MSYS2 with `--msys DIR`, else `MSYS2_ROOT`, else
-   `C:\msys64`; the development loop reads `MSYS2_ROOT`, else `C:\msys64`. On
-   the build PC it is in another folder: pass `--msys DIR`, or
-   set `MSYS2_ROOT` for `tools\dev.tcl`. bash runs only inside MSYS2, for
-   Tcl/Tk's configure and make.
+   `C:\msys64`; the development loop reads `MSYS2_ROOT`, else `C:\msys64`.
+   bash runs only inside MSYS2, for Tcl/Tk's configure and make.
    The integration gate additionally uses the UCRT64 OpenSSL development
    package to compile its independent loopback NTS server. Its archive and
    digest are under `testTools.ntsOpenSsl` in `tools/dependencies.lock.json`.
@@ -139,26 +131,24 @@ ZIP before the current CI policy was adopted.
    requests `out\machteld.exe`. Use `--skip-bootstrap` to verify an existing
    dependency cache when rebuilding it would defeat the comparison.
 
-## Reconciliation and acceptance
+## From a branch to a release
 
-Keep commit ancestry, branches and release tags when integrating on local
-`main`. Push the reconciled source directly to GitHub `main` after its
-checks pass. Record the tested commit and executable hash with the results.
+Keep commit ancestry, branches and release tags when integrating on `main`.
+Finished, tested steps go to GitHub `main`. Record the tested commit and
+executable hash with the results.
 
-The release label in `src/machteld.h` is `0.51`. Verify that the CLI and
-Windows version strings both report this value and that the Windows
-prerelease flag is clear. Keep the Tcl package API at `30` and the fixed
-Windows version fields at `30.0.0.0`. Test exact and bounded Tcl package
-requirements before freezing the candidate.
-Rebuild that commit on the build
-PC and the hosted Windows runner, each from a clean checkout and a fresh
-dependency cache. Use the same locked inputs and the commit timestamp from
-`git show -s --format=%ct HEAD` as `SOURCE_DATE_EPOCH`. Compare the SHA-256
-of the complete unsigned executable on each machine. The hashes must match.
-Record the hashes, commit, epoch and toolchain receipts. Compare the
-incremental build separately and account for its development-only
-`build-info.dict`. The existing hosted workflow also checks a second build
-in a clean checkout on the same runner.
+`src/machteld.h` holds one number. Verify that the command line, the Tcl
+package and the Windows version strings report it and that the fixed Windows
+version fields carry it as their first part. Raise it with every release.
+
+Rebuild the release commit on the build PC and the hosted Windows runner, each
+from a clean checkout and a fresh dependency cache. Use the same locked inputs
+and the commit timestamp from `git show -s --format=%ct HEAD` as
+`SOURCE_DATE_EPOCH`. Compare the SHA-256 of the complete unsigned executable on
+each machine. The hashes must match. Record the hashes, commit, epoch and
+toolchain receipts. Compare the incremental build separately and account for
+its development-only `build-info.dict`. The hosted workflow also checks a
+second build in a clean checkout on the same runner.
 
 To diagnose a mismatch, run `dist\0.21\machteld.exe tools\repro_report.tcl out\machteld.exe`
 on the build PC and compare its output with the hosted job's unsigned
@@ -166,25 +156,17 @@ executable hash inventory. The report separates the native Windows image,
 the raw ZIP container and each uncompressed file. Matching file hashes
 with different container hashes point to entry order, compression or
 ZIP metadata. A different `reference/reference.db` hash identifies a
-documentation build difference.
+documentation build difference. The manifest object that GCC links is one of
+the locked inputs; the resource tests compare the runtime's linked RT_MANIFEST
+with the authored file.
 
-Substituting the hosted `default-manifest.o` on the build PC reproduced the
-original hosted executable hash. CI now installs the locked manifest package
-and records the SHA-256 of the object selected by GCC. The resource tests
-compare the runtime’s linked RT_MANIFEST with the authored file, and check
-the console subsystem and detached console allocation setting.
-[Implementation and release gates in the release plan](plan-machteld22.md)
-
-Run the runtime checks, compiler suites and packaged applications for 0.51.
-Verify the Tcl-only, typed-only and mixed Tcl/X paths with the built candidate.
-The packaging gate builds and relocates standalone executables, reads their Windows resources and inspects their contents. Compare the console and GUI fixture hashes in the build-PC and hosted logs, in addition to the hash of the distribution executable. Automate
-repeatable GUI checks on an isolated desktop. Before release, verify
-user-visible behavior, including foreground window presentation, in an
-attended desktop session. Record the Windows target and result for each.
-The porting project supplies its desktop tests for profile
-migration, backup and restore, updates and attended sign-in. Qualify the
-signed runtime and application archive on the target share and desktop.
-
+A release is good enough to sign when the whole gate passes on those bytes. No
+step waits for a person, so a check has to exist for what a person would have
+looked at. The packaging gate builds and relocates standalone executables,
+reads their Windows resources and inspects their contents. Pictures of real
+windows, taken on a private desktop, are still to come
+([roadmap](docs/roadmap.md)). Write down with each release what its checks do
+not cover.
 ### Tcl application corpus
 
 The packaging gate runs two Tcl applications as loose source, a relocated
@@ -213,15 +195,11 @@ just the name runs all three forms. To select a form, append `source`,
 
 Signing is the owner's step, on the build PC, with signtool from the Windows
 SDK and the Certum code-signing certificate of Open Source Developer Vincent
-Vercauteren. After acceptance, the owner signs a copy at a dedicated release
-path. The signature follows the appended payload. The signed 0.21 release
-demonstrated that the runtime could still find that payload. Verify the
-signature and signer on the 0.51 copy. Run the gate on that exact file
-with `--skip-build --runtime FILE`, using the signed 0.21 driver. Record
-the signed file's SHA-256 and obtain the owner's publication decision.
-The owner procedure covers a clean Windows installation, mixed Tcl/X source
-recovery, terminal and Tk behavior, and a live archive update on a
-share. Use the 0.51 product label when repeating the attended Windows checks.
+Vercauteren. When the checks have passed, the owner signs a copy at a dedicated
+release path. The signature follows the appended payload. Verify the signature
+and signer on that copy. Run the gate on that exact file with `--skip-build
+--runtime FILE`, using the signed 0.21 driver. Record the signed file's
+SHA-256 and obtain the owner's publication decision.
 
 ## Incremental builds and version numbers
 
@@ -231,6 +209,6 @@ share. Use the 0.51 product label when repeating the attended Windows checks.
    objects and whole reference generations by content in `.cache\dev`.
    A documentation edit regenerates the reference, which takes about a minute
    on the build PC. An unchanged reference reuses its cached generation.
-2. `src\machteld.h` declares the product label in `MACHTELD_PRODUCT_VERSION`
-   and the Tcl package API in `MACHTELD_VERSION`. The version gate checks the
-   roadmap's current heading and the package declaration in `tcl\machteld.tcl`.
+2. `src\machteld.h` declares the one number in `MACHTELD_VERSION`. The version
+   gate checks the roadmap's current heading and the package declaration in
+   `tcl\machteld.tcl` against it.

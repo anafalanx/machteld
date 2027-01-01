@@ -11,7 +11,7 @@ build, use `out/dev/machteld.exe` in its place. The shared runtime launches both
 From the repository root in PowerShell:
 
 ```powershell
-.\out\machteld.exe .\examples\project-inspector\main.tcl 'C:\src\_machteld'
+.\out\machteld.exe .\examples\project-inspector\main.tcl 'C:\work\project'
 ```
 
 The directory argument is optional. Inspect lists its entries; select a row to

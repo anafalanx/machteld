@@ -5,13 +5,12 @@ description: One-exe Windows applications in C and Tcl/Tk 9, the method els and 
 tags: [machteld, els, method, tcl, tk, c, windows]
 ---
 
-> This guide is `the-els-method.md` of the owner's workspace repository, in
-> its newest version, 2026-09-25, and the text below this note is unchanged
-> but for some names. envkit kept a copy as
-> `notes\els-method.md` (envkit 338e534, 2026-10-28); machteld embeds it as
-> `machteld/guide/els-method` from 2026-10-30. Where it describes machteld, it
-> describes the runtime as it was then: for this runtime's behavior, the
-> [command reference](reference/machteld/index.md) and `manifest` decide.
+> This guide was written between June and September 2026 and lives here,
+> embedded as `machteld/guide/els-method`. Its text is unchanged apart from the
+> names of private programs, which were replaced by descriptions on 2027-01-01.
+> Where it describes Machteld, it describes the runtime as it was then: for this
+> runtime's behavior, the [command reference](reference/machteld/index.md) and
+> `manifest` decide.
 
 # The els method — one-exe Windows applications in C and Tcl/Tk 9
 
@@ -727,7 +726,7 @@ real time. Each is a rule plus the observable failure if you break it.
     searches honour first ("unless the application has specified an exact
     directory", `tclInterp.c`) — and narrows `auto_path` and the module
     paths to the payload between `Tcl_Init` and `Tk_Init`. Keep it a gate,
-    not a belief: one application's own test run starts both builds with every one
+    not a belief: one application's test task starts both builds with every one
     of those places holding a decoy that marks the interpreter if it is
     read. The pinless host failed it, four decoys read or run; the pinned
     host passes, and so does §3's code as printed here.
@@ -770,7 +769,7 @@ real time. Each is a rule plus the observable failure if you break it.
     otherwise identical treeviews: with any `-padding` on the Treeview
     style, cell text sat flush against both column edges, so a clipped
     value ran straight into its neighbour's; without it, the default
-    padding — or a `Cell -padding` — applied. One application inherited the setting
+    padding — or a `Cell -padding` — applied. The application at hand had the setting
     from its Python original (`padding=(0, 1, 0, 1)`). Pad cells through
     the `Cell` style (`ttk::style configure App.Treeview.Cell -padding
     ...`), never the Treeview's.
@@ -782,7 +781,7 @@ real time. Each is a rule plus the observable failure if you break it.
     covers. A nine-slice image with a one-pixel centre, the obvious way to
     draw a plain fill with a hairline beside it, therefore costs one image
     draw per pixel of everything painted from it, on every repaint.
-    Measured 2026-09-25 on a fused exe at 175% scaling: the application's flat
+    Measured 2026-09-25 on a fused exe at 175% scaling: flat
     treeview headings, drawn from a 2×2 image with `-border {0 0 1 1}`,
     cover a row 65 pixels high and some 2,180 wide, about 140,000 draws
     per repaint of that row. Three `--probe` runs took 12, 18 and 24 s from
@@ -792,8 +791,8 @@ real time. Each is a rule plus the observable failure if you break it.
     a side, however uniform it is — and give the element
     `-width 0 -height 0`, or the size it needs, because an image element
     asks for its image's size unless told otherwise (`ImageElementSize`):
-    the 65-pixel tile had made the application's heading row 65 pixels high instead
-    of the 54 its text needs. Keep a gate on the tile; the application's self-test
+    the 65-pixel tile had made the heading row 65 pixels high instead
+    of the 54 its text needs. Keep a gate on the tile that
     checks its size.
 
 24. **The default theme's `field` element draws a focus ring.** It is what
@@ -804,7 +803,7 @@ real time. Each is a rule plus the observable failure if you break it.
     colour (`FieldElementDraw`, `generic/ttk/ttkElements.c`), and whenever
     `-borderwidth` is under 2 it reserves `-focuswidth` as padding, focused
     or not (`FieldElementSize`). Measured 2026-09-25 in 1:1 captures of
-    the application's list on a card with a `#d0d7de` hairline: two pixels of white
+    a list on a card with a `#d0d7de` hairline: two pixels of white
     between the hairline and the rows, which turned dark slate as soon as
     the list took the focus. Set `-focuswidth 0` on the style for neither
     ring nor margin, or a `-focuscolor` from the app's own palette if the
@@ -869,7 +868,7 @@ each one bought with a specific failure in this workspace:
   the oracle and hold the asymmetric property: zero false passes.** An
   over-report must be *refused by name*, never skipped silently — X's JSON
   Schema validator refuses 457 of 1299 cases each naming the unimplemented
-  keyword, and a Lua runtime's regression-gated pass set applies the same law to a
+  keyword, and another runtime's regression-gated pass set applies the same law to a
   language runtime. A validator that quietly skips reports validity it
   cannot vouch for.
 - **When two implementations must be proven equal, the proving run is also
@@ -1113,7 +1112,7 @@ runtime-enrolled state, never compiled-in material. Exercise first-run
 enrollment on a clean profile before any release.
 
 **The door admits language runtimes (what reken proved).** The reken spike
-(2026-08-19, `C:\src\_reken`) vendored the complete **Lua 5.5.0** source
+(2026-08-19) vendored the complete **Lua 5.5.0** source
 (MIT; 32 C files, the `lua`/`luac` frontends excluded) into a console host
 by the same recipe: **+271 KB of exe for a whole interpreter**, opened with
 only base/string/math/table — no `io`, no `os` — and metered into a cell:
@@ -1353,7 +1352,7 @@ document and deliberately deleted the same day — the method keeps what the
 project learned. §13 is extracted from `lunar` (the widget
 `src/lunarclock.c`; the lock-across-EndDraw incident `docs/known-issues.md`
 §2), a shipped application, curated in the workspace; its Direct3D subsection was proven
-2026-08-16 by the `d3d` spike (`C:\src\_d3d`), built from this document
+2026-08-16 by the `d3d` spike, built from this document
 alone and verified by pixel readback. §14–§15 are a harvest pass
 (2026-08-16) over capabilities the estate had already paid for — lunar's
 mbedTLS/Web-PKI/pinning stack and vendored datasets, els's `windrop.c` and
@@ -1363,16 +1362,16 @@ document's silences cannot be mistaken for promises. The second harvest
 WASAPI/ICY streaming stack and in-app SQLite+FTS5, and ann's hotkey-thread
 and icon pipelines; §11 gained three discipline entries from the language
 line (luax's blind-agent fitness instrument; drang's and X's decision
-registers; X's and a Lua runtime's zero-false-passes oracles). The same day's
+registers; the zero-false-passes oracles of X and of another runtime). The same day's
 machteld/drang harvest added §16 (the no-orphans law: machteld
 `src/winjob_job.c`/`winjob_launch.c` and els `cap.c` as the C proofs,
 drang `internal/winjob` corroborating, the spac incident as the live
 trap) and §17 (machteld's embedded, queryable documentation corpus), and
 sharpened §11 with machteld's hardest-won sentence: gates catch
 regressions; only applications find the defects in new work. §11's
-GUI-verification law and §10 trap 17 were bought 2026-08-18 by `berg`
-(`C:\src\_berg`), the virtual-list explorer spike. The third harvest
-(2026-08-19) came from the `reken` spike (`C:\src\_reken`), which vendored
+GUI-verification law and §10 trap 17 were bought 2026-08-18 by `berg`,
+the virtual-list explorer spike. The third harvest
+(2026-08-19) came from the `reken` spike, which vendored
 Lua 5.5 behind a metered bridge and measured a four-tier execution ladder
 with predictions registered before every number: §14's language-runtime
 extension and cell, §15's in-process parallel pool, §10 trap 18, §11's

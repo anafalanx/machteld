@@ -184,7 +184,7 @@ static char *dirs_reason(DWORD e) {
  * THE SEPARATOR IS ADDED ONLY WHEN THE PARENT LACKS ONE, and that is not
  * fussiness. Under \\?\ the object manager does no normalisation whatsoever, so
  * a doubled separator is a real empty path component: measured,
- * \\?\C:\src\_machteld\\build fails with ERROR_INVALID_NAME (123) and the UNC
+ * \\?\C:\work\project\\build fails with ERROR_INVALID_NAME (123) and the UNC
  * form fails with ERROR_BAD_PATHNAME (161). The one place it survives is
  * immediately after a drive letter, which is exactly the case that made this
  * look harmless in testing. */
@@ -1029,11 +1029,11 @@ static int dirs_prefix(Tcl_Interp *interp, const char *given, wchar_t **out, int
     }
 
     /* A TRAILING SEPARATOR MUST COME OFF BEFORE THE ROOT IS REPORTED.
-     * GetFullPathNameW preserves it -- `C:/src/` normalises to `C:\src\` -- and
-     * `dirs C:/src/` would otherwise answer `root C:/src/`, one spelling of the
+     * GetFullPathNameW preserves it -- `C:/work/` normalises to `C:\work\` -- and
+     * `dirs C:/work/` would otherwise answer `root C:/work/`, one spelling of the
      * root for the caller who wrote a separator and another for the caller who
      * did not. (The comment here used to claim the join would also build
-     * \\?\C:\src\\build and fail every child with 123. Measured: it does not.
+     * \\?\C:\work\\build and fail every child with 123. Measured: it does not.
      * `dirs_join` adds a separator only when the parent lacks one, so the two
      * are belt-and-braces and the strip's actual job is the reported root.)
      *
@@ -1274,9 +1274,9 @@ static int dirs_core(Tcl_Interp *interp, Tcl_Obj *const objv[], DirsWalk *wp) {
      * 0x9000701a from the directory scan and tag 0 through a handle, because the
      * cloud filter consumes its own reparse point on open. Applied to CHILDREN
      * that rule is complete. Applied to the ROOT it was silent: `dirs
-     * C:/Users/owner/OneDrive` came back with `links` EMPTY, so narrowing a walk
+     * C:/Users/me/OneDrive` came back with `links` EMPTY, so narrowing a walk
      * to the divergent subtree was the one invocation that LOST the disclosure,
-     * while `dirs C:/Users/owner` named the same directory as content. The
+     * while `dirs C:/Users/me` named the same directory as content. The
      * junction root was fixed once already for the same shape of silence.
      *
      * Nothing here can authorise a descent: the veto is `it.noenter &&

@@ -7,29 +7,25 @@ tags: [machteld, windows, tcl, runtime]
 
 # Overview
 
-Machteld 0.51 is a compact Windows runtime for Tcl/Tk 9
-programs. It is strongest at what tools do: supervised processes and
-terminals, files, HTTP, JSON, hashing and SQLite, in one executable that
-installs nothing. It combines Tcl/Tk 9.0.4 with native supervision, ConPTY,
-filesystem observation, WinHTTP, cryptography, JSON, and SQLite. The surface
+Machteld is a compact Windows runtime for Tcl/Tk 9 programs: one signed
+executable that installs nothing. It is made first for large desktop
+applications written in Tcl/Tk, and for the tools beside them. It combines
+Tcl/Tk 9.0.4 with native supervision, ConPTY, filesystem observation, WinHTTP,
+cryptography, JSON, SQLite, desktop services, sound and drawing. The surface
 stays Tcl-like: commands return values, options are explicit, and failures have
 trap-able codes.
 
-It is Vincent Vercauteren's own runtime, and it serves tools first. Use by
-others is welcome, but adoption, a plugin marketplace, and integration with
-another agent platform are not current product goals. Machteld 0.51
-integrates the Tcl-written application compiler with the
-shared runtime so a project can introduce typed modules one file at a time.
-The API-30 artifacts and signed 0.21 release have separate identities.
-Build identities, artifact hashes, and verification receipts distinguish
-artifacts that share a version while the release gate is in progress.
+It is Vincent Vercauteren's own runtime. Use by others is welcome, but adoption,
+a plugin marketplace, and integration with another agent platform are not
+current product goals. Builds made on the way to a release share its number;
+build identities, artifact hashes, and verification receipts tell them apart.
 
 It is not an environment-specific resolver, package manager, command catalogue,
 activity recorder, or replacement shell. It does not guess that an arbitrary Tcl file wants Machteld.
 The program declares that dependency as its first executable command:
 
 ```tcl
-package require machteld 30-
+package require machteld 31-
 
 set tree [dirs C:/work -depth 2 -prune {.git node_modules}]
 puts "[dict get $tree dirs] directories"
@@ -41,12 +37,14 @@ loads the same Machteld package in every host, then lets Tcl handle the file and
 its `argv` normally. The full host also runs a `.machteld` ZIP containing an
 opted-in entry, its assets and an integrity inventory. [Packaging guide](packaging.md)
 
-The palette has four layers:
+The palette has five layers:
 
 1. `run`, `child`, `wait`, `scope`, `detach`, and `pty` control processes.
 2. `watch`, `mtps`, `dirs`, `links`, `canon`, and `http` expose Windows facts.
 3. `store`, `json`, `hash`, `cli`, and `log` support real programs.
-4. `worker`, `pool`, `pmap`, `manifest`, `docs`, and `help` compose,
+4. `desktop`, `browser`, `audio`, `hls`, `surface`, and `graphviz` serve
+   applications with a window.
+5. `worker`, `pool`, `pmap`, `manifest`, `docs`, and `help` compose,
    explain, and ship them.
 
 The shared executable packages an opted-in entry and selected assets with

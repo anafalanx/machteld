@@ -1,25 +1,23 @@
 ---
 type: index
-title: machteld documentation
-description: Documentation for the integrated compiler and runtime in Machteld 0.51, with Tcl package API 30.
+title: Machteld documentation
+description: Where to start in the documentation of Machteld.
 tags: [machteld, windows, tcl, runtime]
 ---
 
-# Machteld 0.51
+# Machteld 31
 
-These pages describe the typed application compiler and Tcl/Tk runtime
-in Machteld 0.51. Its Tcl package API is `30`. [Release notes](release-notes.md)
-The older signed release's own embedded reference and release notes
-describe its behavior. Use the selected executable's
-`manifest`, `docs status`, and (for incremental development builds)
-`build-info.dict` to identify its capabilities; see [release history](roadmap.md).
+These pages describe Machteld 31. [Release notes](release-notes.md)
+An older release describes its own behavior in the reference it carries. Use
+the selected executable's `manifest`, `docs status`, and (for incremental
+development builds) `build-info.dict` to identify its capabilities.
 
-machteld is a compact Windows runtime for Tcl/Tk 9 programs. It is strongest
-at what tools do: supervised processes and terminals, files, HTTP, JSON,
-hashing and SQLite, in one executable that installs nothing. A program is
+Machteld is a compact Windows runtime for Tcl/Tk 9 programs: one signed
+executable that installs nothing. It is made first for large desktop
+applications written in Tcl/Tk, and for the tools beside them. A program is
 ordinary Tcl 9 whose first executable command explicitly requires `machteld`;
 the runtime adds a self-describing command palette and can package that
-program as one exe.
+program as one file.
 The Machteld distribution embeds the complete Tcl/Tk 9.0.4 reference alongside
 Machteld's own exact command reference.
 
@@ -42,7 +40,7 @@ Machteld's own exact command reference.
 - [Creed](creed.md) - the design tests.
 - [Ecosystem policy](ecosystem-policy.md) - what may enter the executable.
 - [Direction](direction.md) - current product decisions and non-goals.
-- [Roadmap](roadmap.md) - release sequence, file-by-file migration and acceptance on the integrated candidate.
+- [Roadmap](roadmap.md) - what the next releases bring, what each service promises, and the record of earlier ones.
 
 The source checkout also contains a responsive project inspector
 (`examples/project-inspector/README.md`) and an explicitly deployed external

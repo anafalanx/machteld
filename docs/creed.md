@@ -30,12 +30,15 @@ intent does not add an API.
    A later runtime number may still change the surface when a concrete need
    justifies it; a program that must be read again first names an upper bound.
    A future compatibility freeze is a decision to make, not a scheduled release.
-7. **Vanilla Tcl, extended.** Add commands and packages; do not mutate Tcl syntax.
-8. **One language boundary.** Tcl owns program control and Tk owns graphical
+7. **Vanilla Tcl, extended.** Add commands and packages; do not mutate Tcl
+   syntax, and do not change its interpreter.
+8. **One program language.** Tcl owns program control and Tk owns graphical
    interfaces. Native C/C++ facilities appear only as Tcl-shaped commands;
    external software is started, questioned, supervised, and stopped as an
    ordinary process. An application can declare a synchronous Windows DLL
-   call in Tcl through the bundled cffi package.
+   call in Tcl through the bundled cffi package. Lua, once the calculation
+   engine is there, calculates and nothing else: it gets data, returns results
+   and never steers the program.
 9. **Ownership is not isolation.** Explicit lifetimes, inventories, and limits
    make trusted programs easier to manage. They do not sandbox Tcl, loaded DLLs,
    or the user's subprocesses.
