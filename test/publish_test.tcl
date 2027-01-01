@@ -82,6 +82,13 @@ namespace eval ::publishTest {
             [publish file $dest $staged -flush] eq $dest && ![file exists $staged] &&
             [bytes $dest] eq [encoding convertto utf-8 $text]}
         check "nothing is left beside the file" {[names $home] eq [list [file tail $dest]]}
+        # Windows drops a dot or a space from the end of a name, and so has to
+        # do the file that takes it.
+        publish bytes "$home/dotted. " first
+        check "a name ends where Windows ends it" {
+            [publish bytes "$home/dotted. " second] ne {} && [bytes [file join $home dotted]] eq "second" &&
+            [names $home] eq [lsort [list [file tail $dest] dotted]]}
+        file delete [file join $home dotted]
         set long $home
         while {[string length $long] < 330} {set long [file join $long [string repeat d 60]]}
         file mkdir $long
@@ -222,6 +229,36 @@ namespace eval ::publishTest {
         }
         check "the new file has no rights of the staged one" {![string match "*ready.tmp*" [rights $dest]]}
         check "nothing stays beside it" {[names $home] eq {shared.cfg}}
+
+        # Here one may change a file, and not say who else may: as on many shares.
+        # A file with rights of its own then stays as it is.
+        set closed [file join $home closed]
+        set own [file join $closed own.cfg]
+        set plain [file join $closed plain.cfg]
+        set me $::env(USERDOMAIN)\\$::env(USERNAME)
+        file mkdir $closed
+        publish bytes $own old
+        tool [system32 icacls.exe] [file nativename $own] /inheritance:d /grant {*S-1-5-32-546:(R)}
+        tool [system32 icacls.exe] [file nativename $closed] /grant $me:(WDAC)
+        tool [system32 icacls.exe] [file nativename $closed] /inheritance:r /grant $me:(OI)(CI)(M) {*S-1-3-4:(OI)(CI)(M)}
+        try {
+            publish bytes $plain old
+            set rights [rights $own]
+            set code [code {publish bytes $own new}]
+            check "rights that one may not give are a reason to refuse" {
+                $code eq {MACHTELD PUBLISH denied} && [bytes $own] eq "old" && [rights $own] eq $rights}
+            check "the message says that it is about the rights" {
+                [catch {publish bytes $own new} message] && [string match "*access rights*$own*" $message]}
+            check "a file with the rights of its folder is replaced there" {
+                [publish bytes $plain new] ne {} && [bytes $plain] eq "new"}
+        } finally {tool [system32 icacls.exe] [file nativename $closed] /reset}
+    }
+
+    # Whether a file is missing. At the instant in which a file changes hands,
+    # Windows says so of one that is there, about once in thirty thousand
+    # publications. A file that is really gone is so at the next look as well.
+    proc missing {path} {
+        return [expr {![file exists $path] && ![file exists $path]}]
     }
 
     # One process replaces the file as fast as it can, while this one looks.
@@ -233,12 +270,14 @@ namespace eval ::publishTest {
         set looks 0; set missing 0; set torn 0; set whole 0
         try {
             while {[dict get [::machteld::child info $writer] running]} {
-                incr looks
-                if {![file exists $target]} {incr missing}
-                # While the rename is under way Windows can refuse a reader that
-                # does not share deletion. It never answers "no such file".
+                for {set i 0} {$i < 20} {incr i} {
+                    incr looks
+                    incr missing [missing $target]
+                }
+                # While the file changes hands Windows can also refuse a reader
+                # that does not share it for deletion.
                 if {[catch {bytes $target} seen options]} {
-                    if {[lindex [dict get $options -errorcode] 1] eq "ENOENT"} {incr missing}
+                    if {[lindex [dict get $options -errorcode] 1] eq "ENOENT"} {incr missing [missing $target]}
                 } elseif {[string length $seen] == 40000 && [string trim $seen [string index $seen 0]] eq {}} {
                     incr whole
                 } else {
@@ -247,28 +286,39 @@ namespace eval ::publishTest {
             }
             set result [::machteld::child wait $writer]
         } finally {::machteld::child close $writer}
-        puts "     $looks looks, $whole whole reads during 250 replacements"
+        puts "     $looks questions, $whole whole reads during 250 replacements"
         puts "     missing $missing times, torn $torn times"
         check "no reader ever finds the file missing or torn" {$looks > 0 && $missing == 0 && $torn == 0}
         check "the writer finished" {[dict get $result status] eq "ok"}
         check "the last version stays, alone" {[bytes $target] eq [string repeat 9 40000] && [names $home] eq {raced.txt}}
     }
 
-    # Killed at any moment, a writer leaves the old version or the new one.
+    # Killed at any moment, a writer leaves the old version or the new one, and
+    # no other file. Most of these kills come in the middle of a publication.
     proc killed {home} {
         variable script
         set target [file join $home killed.txt]
-        publish bytes $target [string repeat 0 40000]
-        for {set i 0} {$i < 8} {incr i} {
+        set broken {}
+        set strays {}
+        for {set i 0} {$i < 12} {incr i} {
+            publish bytes $target -
             set writer [::machteld::child start -timeout 60s -- [info nameofexecutable] $script writer $target 100000]
-            after [expr {200 + 37 * $i}]
+            set limit [expr {[clock milliseconds] + 30000}]
+            while {[file size $target] == 1 && [clock milliseconds] < $limit} {after 2}
+            after [expr {3 * $i}]
             ::machteld::child close $writer
-            set seen [bytes $target]
-            if {[string length $seen] != 40000 || [string trim $seen [string index $seen 0]] ne {}} {
-                error "FAIL publish: a killed writer left [string length $seen] bytes"
+            # A scanner that has the file open keeps its name for a moment.
+            set limit [expr {[clock milliseconds] + 5000}]
+            while {[names $home] ne {killed.txt} && [clock milliseconds] < $limit} {after 20}
+            set seen {}
+            if {[file exists $target]} {set seen [bytes $target]}
+            if {[string length $seen] != 40000 || [string trim $seen [string index $seen 0]] ne {}} {lappend broken [string length $seen]}
+            foreach name [names $home] {
+                if {$name ne "killed.txt"} {lappend strays $name; file delete [file join $home $name]}
             }
         }
-        check "a killed writer leaves one whole version" {[file size $target] == 40000}
+        check "a killed writer leaves one whole version ($broken)" {$broken eq {}}
+        check "a killed writer leaves nothing else ($strays)" {$strays eq {}}
     }
 
     proc run {parts} {

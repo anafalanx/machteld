@@ -2,7 +2,7 @@
 id: machteld/command/publish
 type: command
 title: publish
-summary: Create or replace a file in one step, so that no reader finds it missing or half written.
+summary: Create or replace a file in one step, so that a reader gets the old version or the new one, and a crash leaves one of them.
 commands: publish, publish file, publish bytes
 ---
 
@@ -27,16 +27,18 @@ power failure the name can then stand for contents that never reached the disk.
 
 ## Results
 
-Returns `path` as supplied. The new file takes the name in one rename. Before it
-every reader sees the old file, after it the new one, and at no moment is the
-name absent. A program that stops halfway, for whatever reason, leaves the old
-file or the new one, whole. Of two programs that publish to one path at the same
-time, the last one wins.
+Returns `path` as supplied. The new file takes the name, and the old one goes, in
+one step. Before it every reader gets the old file, after it the new one. A
+program that stops halfway, for whatever reason, leaves the old file or the new
+one, whole. Of two programs that publish to one path at the same time, the last
+one wins.
 
 The new file keeps what belonged to the name: the access rights, the creation
 time, and the hidden, system, not-indexed, compressed and "keep on this device"
 attributes. The owner is the user who publishes. Alternate data streams are not
-kept, and other hard links to the old file keep the old content.
+kept, and other hard links to the old file keep the old content. On a drive where
+Windows makes short names (`LONGNA~1.TXT`), the file that `publish bytes` makes
+has none.
 
 ## Errors
 
@@ -45,14 +47,19 @@ kept, and other hard links to the old file keep the old content.
 | `PUBLISH usage` | Wrong arguments or an unknown option. |
 | `PUBLISH badvalue` | `path` or `stagedFile` is no path of a Windows file, is not an ordinary file, or both are the same file. The staged file is on another volume. `path` is encrypted and the staged file is not. |
 | `PUBLISH notfound` | The folder of `path` or the staged file does not exist. |
-| `PUBLISH denied` | Windows gives no right to replace the file or to add one to its folder, or the file is marked read-only. |
+| `PUBLISH denied` | Windows gives no right to replace the file, to add one to its folder, or to give the new file the access rights of the old one. Or the file is marked read-only. |
 | `PUBLISH busy` | Another program has the file open and does not let it be replaced, or still writes the staged file. |
-| `PUBLISH unconfirmed` | Only with `-flush`: the new file is in place, and Windows could not confirm that the change of name is on the disk. |
+| `PUBLISH unconfirmed` | Only with `-flush`: the new file is in place, and Windows could not confirm that the switch is on the disk. |
 | `PUBLISH oserror` | Any other answer of Windows, for instance a full disk. |
 
 The message names the file and gives Windows' own reason. After every code but
 `unconfirmed` the old file is untouched. A staged file is still there as well,
 with possibly the access rights and attributes of `path` already on it.
+
+Many shares let a user change files and not say who else may. Such a user can
+replace a file there that has the rights its folder gives, which is the usual
+case. A file with rights of its own stays as it is, and the call fails with
+`denied`: the new file would be open to other people than the old one was.
 
 ## Lifetime and timeouts
 
@@ -60,11 +67,14 @@ The call is synchronous. A file in use is asked for again during half a second,
 because a virus scanner or a reader usually lets go within moments. Then the
 call fails with `busy`.
 
-`publish bytes` writes beside `path`, in a file named `.machteld-save-*.tmp`.
-Windows itself removes that file when the program ends before the rename,
-however it ends. Two cases can leave it behind: a PC that loses power, and a
-program that is ended in the instant between taking the delete mark off and the
-rename.
+`publish bytes` writes beside `path`, in a file named `.machteld-save-*.tmp`. On
+NTFS that name belongs to the program: Windows takes it away when the program
+ends, however it ends. Only a PC that loses power can leave it behind.
+
+Where the filesystem cannot do that, as on a share or on a FAT or exFAT volume,
+the program has to give the protection up just before the switch. One that is ended
+at that very moment leaves the file, which can be deleted. Of a program that did
+nothing but publish through a share, about one in seven kills hit that moment.
 
 ## Examples
 
@@ -83,12 +93,19 @@ old file, and everyone who opens the name afterwards gets the new one. Tcl's own
 channels do not share it, so close them first. An executable that is running
 cannot be replaced either.
 
-While the rename is under way, some milliseconds, Windows can refuse a program
-that opens `path` without sharing it for deletion. In Tcl that is `permission
-denied`. Open it again. The answer is never `no such file or directory`.
+The file is always there, but Windows can give another program a wrong answer
+while it changes hands. Ask again: the next answer is right.
 
-On NTFS the rename follows POSIX rules and is one transaction. A file server and
-a FAT or exFAT volume do not know that form. There the older replacing rename is
+- A program that opens `path` without sharing it for deletion, as Tcl's `open`
+  does, can be refused. In Tcl that is `permission denied`.
+- Very rarely `file exists` answers `0`, or `open` finds no file. While one program
+  published without a pause, `file exists` was wrong twice in a million and a half
+  times. With two such programs on one path it was wrong about once in five
+  thousand times. Other files that come and go in the same folder at that moment
+  raise the number too.
+
+On NTFS the switch follows POSIX rules and is one transaction. A file server and
+a FAT or exFAT volume do not know that form. There an older replacing rename is
 used. It is also one operation, carried out by the server's own filesystem, with
 two differences: any program that has `path` open on any PC makes it `busy`, and
 FAT keeps no journal, so a power failure during the rename can damage the name.

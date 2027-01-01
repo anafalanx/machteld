@@ -1,24 +1,28 @@
 /* publish.c -- put a finished file in the place of another in one step.
  *
- * ONE RENAME DOES IT. FileRenameInfoEx with POSIX semantics moves the new file
- * onto the name and takes the old one away in the same NTFS transaction. So no
- * reader finds the name absent, a crash leaves the old file or the new one, and
- * there is no second name to restore or to clean up. ReplaceFileW, which this
- * file used before, is two renames with nothing under the name in between.
+ * ONE STEP DOES IT. NTFS can give a file the name of another and take that other
+ * one away in the same transaction, with a rename or with a hard link. With
+ * POSIX semantics it does so also while programs have the old file open. So a
+ * crash leaves the old file or the new one, and there is no second name to
+ * restore. ReplaceFileW, which this file used before, is two renames with
+ * nothing under the name in between.
  *
- * A filesystem that does not know that operation answers "invalid parameter":
- * a share, or a FAT volume. The older replacing rename serves there. On a share
- * the server's filesystem carries it out, again in one operation, but refuses
- * while any program has the old file open.
+ * NOTHING IS LEFT BEHIND. A file made here is opened "delete on close": the name
+ * it is made under goes with its handle, however the process ends. The name to
+ * publish is a hard link, a second name, and stays. A rename would need the
+ * deletion called off first, and a process that ended just then would leave the
+ * file.
  *
- * NOTHING IS LEFT BEHIND. A file made here carries Windows' delete mark until
- * the moment before its rename. When the process ends before that, however it
- * ends, Windows removes the file.
+ * ELSEWHERE it takes the older replacing rename: on a share, or a FAT volume. On
+ * a share the server's filesystem carries it out, again in one operation, but
+ * refuses while any program has the old file open. And there the deletion has to
+ * be called off.
  */
 #undef USE_TCL_STUBS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <winternl.h>
 #include <bcrypt.h>
 #include <stdio.h>
 #include <string.h>
@@ -75,12 +79,21 @@ typedef struct {
 static int
 find_present(Tcl_Interp *interp, Tcl_Obj *path, const wchar_t *name, Present *present)
 {
+    DWORD error;
     memset(present, 0, sizeof *present);
-    present->file = CreateFileW(name, READ_CONTROL | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (present->file == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
+    /* While another program replaces the file, Windows can say "access denied"
+     * to whoever asks at that instant. Only a refusal that lasts is one. */
+    for (int tries = 0; ; ++tries) {
+        present->file = CreateFileW(name, READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        error = present->file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (error != ERROR_ACCESS_DENIED || tries == 5) {
+            break;
+        }
+        Sleep(1);
+    }
+    if (error != ERROR_SUCCESS) {
         return error == ERROR_FILE_NOT_FOUND ? TCL_OK :
             publish_win_error(interp, "publish", path, error);
     }
@@ -186,6 +199,12 @@ take_over(const Present *present, HANDLE fresh)
     const DWORD kept = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
         FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
     DWORD had = present->info.dwFileAttributes;
+    BY_HANDLE_FILE_INFORMATION has;
+    /* What was encrypted must not end up on the disk in clear. */
+    if ((had & FILE_ATTRIBUTE_ENCRYPTED) && (!GetFileInformationByHandle(fresh, &has) ||
+            !(has.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED))) {
+        return ERROR_FILE_NOT_ENCRYPTED;
+    }
     DWORD error = take_over_access(present->file, fresh);
     if (error != ERROR_SUCCESS) {
         return error;
@@ -209,6 +228,16 @@ take_over(const Present *present, HANDLE fresh)
     return ERROR_SUCCESS;
 }
 
+/* The new file. */
+typedef struct {
+    HANDLE file;
+    enum {
+        STAGED,     /* made by the caller, who keeps it when this fails */
+        GUARDED,    /* made here; its first name goes with this handle */
+        MARKED      /* made here; it has Windows' delete mark, except for the rename */
+    } kind;
+} Fresh;
+
 static void
 delete_with_handle(HANDLE file, int wanted)
 {
@@ -216,25 +245,88 @@ delete_with_handle(HANDLE file, int wanted)
     SetFileInformationByHandle(file, FileDispositionInfo, &mark, sizeof mark);
 }
 
-/* One rename. Without `replace` an existing name wins, whoever made it and
- * however late. */
+/* Trade the handle that takes the first name along for one that does not. The
+ * name keeps the mark that the closed handle leaves, so the file is not left
+ * alone in between. */
 static DWORD
-rename_onto(HANDLE file, const wchar_t *name, int replace)
+trade_guard(Fresh *fresh, DWORD access)
 {
-    size_t bytes = wcslen(name) * sizeof(wchar_t);
-    DWORD size = (DWORD)(sizeof(FILE_RENAME_INFO) + bytes);
-    FILE_RENAME_INFO *request = calloc(1, size);
+    HANDLE plain = ReOpenFile(fresh->file, access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (plain == INVALID_HANDLE_VALUE) {
+        return GetLastError();
+    }
+    CloseHandle(fresh->file);
+    *fresh = (Fresh){.file = plain, .kind = MARKED};
+    return ERROR_SUCCESS;
+}
+
+/* A request for a name. Without `replace` an existing name wins, whoever made
+ * it and however late. With it, POSIX semantics take the old file away also
+ * while it is open. The kernel reads the same layout for a link and a rename. */
+static FILE_RENAME_INFO *
+ask_for_name(const wchar_t *name, size_t length, int replace, DWORD *size)
+{
+    size_t bytes = length * sizeof *name;
+    *size = (DWORD)(sizeof(FILE_RENAME_INFO) + bytes);
+    FILE_RENAME_INFO *request = calloc(1, *size);
+    if (request != NULL) {
+        request->FileNameLength = (DWORD)bytes;
+        memcpy(request->FileName, name, bytes);
+        request->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS |
+                         (replace ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
+    }
+    return request;
+}
+
+/* Give the file `name` as a second name in its own folder. Windows has a
+ * function for a link that replaces a name only in the kernel's interface,
+ * FileLinkInformationEx of NtSetInformationFile. */
+static DWORD
+link_onto(HANDLE file, const wchar_t *name, int replace)
+{
+    HMODULE kernel = GetModuleHandleW(L"ntdll.dll");
+    union { FARPROC address; typeof(NtSetInformationFile) *call; } set = {
+        GetProcAddress(kernel, "NtSetInformationFile")};
+    union { FARPROC address; typeof(RtlNtStatusToDosError) *call; } meaning = {
+        GetProcAddress(kernel, "RtlNtStatusToDosError")};
+    const FILE_INFORMATION_CLASS link_ex = (FILE_INFORMATION_CLASS)72;
+    const wchar_t *leaf = wcsrchr(name, L'\\') + 1;
+    size_t length = wcslen(leaf);
+    /* Win32 drops dots and spaces from the end of a name, unless the path has
+     * its long form. This call is made below it. */
+    while (wcsncmp(name, L"\\\\?\\", 4) != 0 && length > 0 &&
+            (leaf[length - 1] == L'.' || leaf[length - 1] == L' ')) {
+        length--;
+    }
+    if (set.address == NULL || meaning.address == NULL) {
+        return ERROR_PROC_NOT_FOUND;
+    }
+    DWORD size;
+    FILE_RENAME_INFO *request = ask_for_name(leaf, length, replace, &size);
     if (request == NULL) {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    request->FileNameLength = (DWORD)bytes;
-    memcpy(request->FileName, name, bytes);
-    request->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS |
-                     (replace ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
+    IO_STATUS_BLOCK io;
+    NTSTATUS status = set.call(file, &io, request, size, link_ex);
+    free(request);
+    return status == 0 ? ERROR_SUCCESS : meaning.call(status);
+}
+
+static DWORD
+rename_onto(HANDLE file, Present *present, const wchar_t *name, int replace)
+{
+    DWORD size;
+    FILE_RENAME_INFO *request = ask_for_name(name, wcslen(name), replace, &size);
+    if (request == NULL) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     DWORD error = SetFileInformationByHandle(file, FileRenameInfoEx, request, size) ?
         ERROR_SUCCESS : GetLastError();
     if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
             error == ERROR_INVALID_FUNCTION) {
+        /* A server counts the handle on the old file too as a user of it. */
+        forget_present(present);
         request->Flags = 0;
         request->ReplaceIfExists = replace != 0;
         error = SetFileInformationByHandle(file, FileRenameInfo, request, size) ?
@@ -278,45 +370,70 @@ try_again(DWORD error, DWORD *pause)
 }
 
 static DWORD
-switch_name(HANDLE fresh, const wchar_t *name, int replace, int ours)
+switch_name(Fresh *fresh, Present *present, const wchar_t *name, int replace)
 {
-    DWORD error, pause = 1;
-    do {
-        if (ours) {
-            delete_with_handle(fresh, 0);
+    DWORD error;
+    if (fresh->kind == GUARDED) {
+        error = link_onto(fresh->file, name, replace);
+        if (error == ERROR_SUCCESS || error == ERROR_ALREADY_EXISTS ||
+                error == ERROR_SHARING_VIOLATION) {
+            return error;
         }
-        error = rename_onto(fresh, name, replace);
-        if (ours && error != ERROR_SUCCESS) {
-            delete_with_handle(fresh, 1);
+        /* No such links here: on a share, on a FAT volume, or because something
+         * between this program and the disk refuses them. */
+        error = trade_guard(fresh, fresh_access(present, 1));
+        if (error != ERROR_SUCCESS) {
+            return error;
         }
-        if (error == ERROR_ACCESS_DENIED) {
-            error = why_denied(name);
-        }
-    } while (try_again(error, &pause));
-    return error;
+    }
+    if (fresh->kind == MARKED) {
+        delete_with_handle(fresh->file, 0);
+    }
+    error = rename_onto(fresh->file, present, name, replace);
+    if (fresh->kind == MARKED && error != ERROR_SUCCESS) {
+        delete_with_handle(fresh->file, 1);
+    }
+    return error == ERROR_ACCESS_DENIED ? why_denied(name) : error;
 }
 
 /* Give `fresh` the name, and close it. Everything that can fail comes before
- * the rename, with the old file untouched. With `flush` that includes writing
- * the new bytes to the disk; the second flush writes the rename itself. */
+ * the switch, with the old file untouched. With `flush` that includes writing
+ * the new bytes to the disk; the second flush writes the switch itself. */
 static int
-install(Tcl_Interp *interp, HANDLE fresh, Present *present, Tcl_Obj *path,
-        const wchar_t *name, int replace, int flush, int ours)
+install(Tcl_Interp *interp, Fresh *fresh, Present *present, Tcl_Obj *path,
+        const wchar_t *name, int create_only, int flush)
 {
-    DWORD error = present->file != INVALID_HANDLE_VALUE ? take_over(present, fresh) : ERROR_SUCCESS;
-    /* A server counts this handle too as a user of the old file. */
-    forget_present(present);
-    if (error == ERROR_SUCCESS && flush && !FlushFileBuffers(fresh)) {
-        error = GetLastError();
+    const char *action = "write";
+    DWORD pause = 1, error = flush && !FlushFileBuffers(fresh->file) ? GetLastError() : ERROR_SUCCESS;
+    int again = error == ERROR_SUCCESS;
+    while (again) {
+        int replace = present->file != INVALID_HANDLE_VALUE;
+        action = "give the new file the access rights and attributes of";
+        error = replace ? take_over(present, fresh->file) : ERROR_SUCCESS;
+        if (error == ERROR_SUCCESS) {
+            action = "publish";
+            do {
+                error = switch_name(fresh, present, name, replace);
+            } while (try_again(error, &pause));
+        }
+        /* No file had the name, and now one has: another program made it, or
+         * Windows gave a wrong answer while one was replaced. Its rights count. */
+        if (error == ERROR_ALREADY_EXISTS && !create_only) {
+            error = ERROR_SHARING_VIOLATION;
+            again = try_again(error, &pause);
+        } else {
+            again = 0;
+        }
+        if (again && find_present(interp, path, name, present) != TCL_OK) {
+            CloseHandle(fresh->file);
+            return TCL_ERROR;
+        }
     }
-    if (error == ERROR_SUCCESS) {
-        error = switch_name(fresh, name, replace, ours);
-    }
-    DWORD unconfirmed = error == ERROR_SUCCESS && flush && !FlushFileBuffers(fresh) ?
+    DWORD unconfirmed = error == ERROR_SUCCESS && flush && !FlushFileBuffers(fresh->file) ?
         GetLastError() : ERROR_SUCCESS;
     /* This handle keeps out every reader that does not share deletion, as Tcl's
      * own channels do not. Close it before anything else. */
-    CloseHandle(fresh);
+    CloseHandle(fresh->file);
     if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
         return publish_error(interp, "exists", Tcl_ObjPrintf(
             "\"%s\" already exists", Tcl_GetString(path)));
@@ -326,7 +443,7 @@ install(Tcl_Interp *interp, HANDLE fresh, Present *present, Tcl_Obj *path,
             "the staged file must be on the same volume as \"%s\"", Tcl_GetString(path)));
     }
     if (error != ERROR_SUCCESS) {
-        return publish_win_error(interp, "publish", path, error);
+        return publish_win_error(interp, action, path, error);
     }
     if (unconfirmed != ERROR_SUCCESS) {
         return publish_error(interp, "unconfirmed", Tcl_ObjPrintf(
@@ -358,34 +475,34 @@ PublishCmd(void *unused, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
         return TCL_ERROR;
     }
     int result = TCL_ERROR;
-    HANDLE fresh;
+    Fresh fresh = {.kind = STAGED};
     DWORD error, pause = 1;
     /* Not sharing the file for writing makes this fail while another program
      * still writes it. It is not finished then. */
     do {
-        fresh = CreateFileW(staged, fresh_access(&present, flush),
+        fresh.file = CreateFileW(staged, fresh_access(&present, flush),
             FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        error = fresh == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        error = fresh.file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     } while (try_again(error, &pause));
     BY_HANDLE_FILE_INFORMATION info;
-    if (fresh == INVALID_HANDLE_VALUE) {
+    if (fresh.file == INVALID_HANDLE_VALUE) {
         publish_win_error(interp, "take the staged file", objv[1], error);
-    } else if (!is_ordinary(fresh, &info)) {
-        CloseHandle(fresh);
+    } else if (!is_ordinary(fresh.file, &info)) {
+        CloseHandle(fresh.file);
         publish_error(interp, "badvalue", Tcl_ObjPrintf(
             "the staged \"%s\" is not an ordinary file", Tcl_GetString(objv[1])));
-    } else if (present.file != INVALID_HANDLE_VALUE && is_same_file(fresh, present.file)) {
-        CloseHandle(fresh);
+    } else if (present.file != INVALID_HANDLE_VALUE && is_same_file(fresh.file, present.file)) {
+        CloseHandle(fresh.file);
         publish_error(interp, "badvalue", Tcl_ObjPrintf(
             "the staged file and \"%s\" are the same file", Tcl_GetString(objv[2])));
     } else if (present.file != INVALID_HANDLE_VALUE &&
                (present.info.dwFileAttributes & ~info.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED)) {
-        CloseHandle(fresh);
+        CloseHandle(fresh.file);
         publish_error(interp, "badvalue", Tcl_ObjPrintf(
             "\"%s\" is encrypted and the staged file is not", Tcl_GetString(objv[2])));
     } else {
-        result = install(interp, fresh, &present, objv[2], name, !create_only, flush, 0);
+        result = install(interp, &fresh, &present, objv[2], name, create_only, flush);
     }
     forget_present(&present);
     return result;
@@ -405,8 +522,9 @@ write_all(HANDLE file, const unsigned char *bytes, Tcl_Size length)
     return ERROR_SUCCESS;
 }
 
-/* A new file beside `name`, with the delete mark on it. An encrypted file gets
- * an encrypted successor, or its contents would end up on the disk in clear. */
+/* A new file beside `name`, whose own name goes with its handle. An encrypted
+ * file gets an encrypted successor, or its contents would end up on the disk in
+ * clear. */
 static HANDLE
 create_stage(const wchar_t *name, const Present *present, DWORD *error)
 {
@@ -425,13 +543,12 @@ create_stage(const wchar_t *name, const Present *present, DWORD *error)
     swprintf(stage + folder, room, L".machteld-save-%016llx.tmp", random);
     DWORD encrypted = present->file != INVALID_HANDLE_VALUE ?
         present->info.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED : 0;
-    HANDLE file = CreateFileW(stage, fresh_access(present, 1), FILE_SHARE_READ | FILE_SHARE_DELETE,
-        NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | encrypted, NULL);
+    /* Shared for writing as well, for the second handle of trade_guard. */
+    HANDLE file = CreateFileW(stage, fresh_access(present, 1),
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | encrypted, NULL);
     *error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(stage);
-    if (file != INVALID_HANDLE_VALUE) {
-        delete_with_handle(file, 1);
-    }
     return file;
 }
 
@@ -454,17 +571,17 @@ PublishBytesCmd(void *unused, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     Tcl_DString scratch;
     const unsigned char *bytes = Machteld_ValueBytes(objv[2], &length, &scratch);
     DWORD error;
-    HANDLE fresh = create_stage(name, &present, &error);
+    Fresh fresh = {.file = create_stage(name, &present, &error), .kind = GUARDED};
     int result;
-    if (fresh != INVALID_HANDLE_VALUE) {
-        error = write_all(fresh, bytes, length);
+    if (fresh.file != INVALID_HANDLE_VALUE) {
+        error = write_all(fresh.file, bytes, length);
     }
     Tcl_DStringFree(&scratch);
     if (error == ERROR_SUCCESS) {
-        result = install(interp, fresh, &present, objv[1], name, 1, flush, 1);
+        result = install(interp, &fresh, &present, objv[1], name, 0, flush);
     } else {
-        if (fresh != INVALID_HANDLE_VALUE) {
-            CloseHandle(fresh);
+        if (fresh.file != INVALID_HANDLE_VALUE) {
+            CloseHandle(fresh.file);
         }
         result = publish_win_error(interp, "write", objv[1], error);
     }
