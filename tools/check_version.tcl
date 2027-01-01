@@ -58,10 +58,11 @@ proc authored_pages {directory examples} {
     return $pages
 }
 
-# The header declares the number once. Count every version macro, so that a
-# second number beside it is refused too.
+# The header declares the number once. Count every macro with VERSION in its
+# name, however it is spaced, so that a second number beside it is refused too.
 set header [slurp [file join $ROOT src machteld.h]]
-set declarations [regexp -all -inline -line {^#define[ \t]+MACHTELD_(?:[A-Z]+_)*VERSION\M.*$} $header]
+set declarations [regexp -all -inline -line \
+    {^[ \t]*#[ \t]*define[ \t]+MACHTELD_\w*VERSION.*$} $header]
 if {[llength $declarations] != 1 || ![regexp \
         {^#define[ \t]+MACHTELD_VERSION[ \t]+"([1-9][0-9]*)"[ \t]*\r?$} [lindex $declarations 0] -> current]} {
     fail "src/machteld.h must have one canonical MACHTELD_VERSION and no other version"

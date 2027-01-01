@@ -67,8 +67,16 @@ try {
     case "a development suffix is no version" [dict create README.md {Machteld 22-dev is current.}] {*claims 22-dev*}
     case "single-digit natural versions are supported" {} {} 9
     case "longer natural versions are supported" {} {} 105
-    case "a second version number in the header is refused" [dict create \
-        src/machteld.h "#define MACHTELD_VERSION \"22\"\n#define MACHTELD_PRODUCT_VERSION \"0.51\"\n"] {*one canonical MACHTELD_VERSION*}
+    foreach second {
+        {#define MACHTELD_PRODUCT_VERSION "0.51"}
+        {#define MACHTELD_VERSION_PRODUCT "0.51"}
+        {#define MACHTELD_VERSION2 "0.51"}
+        "# define MACHTELD_PRODUCT_VERSION \"0.51\""
+        "  #\tdefine\tMACHTELD_PRODUCT_VERSION \"0.51\""
+    } {
+        case "a second version number in the header is refused: [string trim $second]" [dict create \
+            src/machteld.h "#define MACHTELD_VERSION \"22\"\n$second\n"] {*one canonical MACHTELD_VERSION*}
+    }
     case "suffixed header version is refused" [dict create src/machteld.h "#define MACHTELD_VERSION \"22-dev\"\n"] {*one canonical MACHTELD_VERSION*}
     case "dotted header version is refused" [dict create src/machteld.h "#define MACHTELD_VERSION \"0.22\"\n"] {*one canonical MACHTELD_VERSION*}
     case "zero-padded header version is refused" [dict create src/machteld.h "#define MACHTELD_VERSION \"022\"\n"] {*one canonical MACHTELD_VERSION*}
