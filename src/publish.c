@@ -246,34 +246,18 @@ rename_onto(HANDLE file, const wchar_t *name, int replace)
 static DWORD
 why_denied(const wchar_t *name)
 {
-    const DWORD all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    DWORD error = ERROR_SHARING_VIOLATION;
-    HANDLE probe = CreateFileW(name, DELETE, all, NULL, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD in_use = ERROR_SHARING_VIOLATION;
+    HANDLE probe = CreateFileW(name, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE |
+        FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (probe != INVALID_HANDLE_VALUE) {
         CloseHandle(probe);
     } else if (GetLastError() == ERROR_FILE_NOT_FOUND) {
-        error = ERROR_ACCESS_DENIED;
+        in_use = ERROR_ACCESS_DENIED;
     } else {
         return GetLastError();
     }
-    const wchar_t *last = wcsrchr(name, L'\\');
-    size_t length = last != NULL ? (size_t)(last - name) + 1 : 0;
-    wchar_t *folder = malloc((length + 1) * sizeof *folder);
-    if (folder == NULL) {
-        return ERROR_NOT_ENOUGH_MEMORY;
-    }
-    wmemcpy(folder, name, length);
-    folder[length] = L'\0';
-    probe = CreateFileW(folder, FILE_ADD_FILE, all, NULL, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (probe == INVALID_HANDLE_VALUE) {
-        error = GetLastError();
-    } else {
-        CloseHandle(probe);
-    }
-    free(folder);
-    return error;
+    DWORD folder = Machteld_FolderAnswer(name);
+    return folder == ERROR_SUCCESS ? in_use : folder;
 }
 
 /* A virus scanner, an indexer or a reader usually lets go within moments, so a

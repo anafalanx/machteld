@@ -187,7 +187,7 @@ set ::machteld::manifest::native {
         limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 8192}
     }
     store {
-        kind c domain STORE codes {badvalue notfound notopen sqlite} options {}
+        kind c domain STORE codes {badvalue busy denied notfound notopen oserror sqlite} options {}
         doc machteld/command/store
         subcommands {
             open {options {} doc machteld/command/store#open}

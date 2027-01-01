@@ -18,8 +18,50 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include "machteld.h"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "winfile.h"
 #include "sqlite3.h"
+
+/* --- paths over 260 characters -------------------------------------------------
+ *
+ * SQLite gives Windows a name as it is, and Windows refuses one of more than 259
+ * characters that does not have its long form, \\?\C:\... . SQLite also opens
+ * names that it derives from the given one: "-journal", "-wal", "-shm", and for
+ * a transaction over several files twelve more characters. Every one of them
+ * begins with what xFullPathname returned, so that is the one place to put the
+ * long form. It serves the store, the sqlite3 package, ATTACH and backups alike.
+ * What is under it is SQLite's own "win32-longpath", which differs from its
+ * default in nothing but the length it allows. */
+static int (*sqlite_full_pathname)(sqlite3_vfs *, const char *, int, char *);
+
+static int long_full_pathname(sqlite3_vfs *vfs, const char *name, int size, char *out) {
+    int rc = sqlite_full_pathname(vfs, name, size, out);
+    size_t length = rc == SQLITE_OK ? strlen(out) : 0;     /* never below its UTF-16 length */
+    if (length + 12 >= MAX_PATH && strncmp(out, "\\\\?\\", 4) != 0) {
+        /* \\server\share\x becomes \\?\UNC\server\share\x. */
+        int share = out[0] == '\\' && out[1] == '\\';
+        const char *prefix = share ? "\\\\?\\UNC" : "\\\\?\\";
+        size_t added = strlen(prefix);
+        if (length + added >= (size_t)size) return SQLITE_CANTOPEN;
+        memmove(out + added, out + share, length - (size_t)share + 1);
+        memcpy(out, prefix, added);
+    }
+    return rc;
+}
+
+static BOOL CALLBACK register_long_paths(PINIT_ONCE once, void *unused, void **context) {
+    static sqlite3_vfs vfs;
+    (void)once; (void)unused; (void)context;
+    const sqlite3_vfs *base = sqlite3_vfs_find("win32-longpath");
+    if (base == NULL) return FALSE;
+    vfs = *base;
+    vfs.pNext = NULL;
+    vfs.zName = "machteld";
+    sqlite_full_pathname = base->xFullPathname;
+    vfs.xFullPathname = long_full_pathname;
+    return sqlite3_vfs_register(&vfs, 1) == SQLITE_OK;
+}
 
 typedef struct {
     sqlite3 *db;
@@ -34,6 +76,30 @@ static int fail_code(Tcl_Interp *interp, const char *code, const char *msg) {
 
 static int fail(Tcl_Interp *interp, const char *msg) {
     return fail_code(interp, "sqlite", msg);
+}
+
+/* SQLite says "unable to open database file" for a missing folder, for no
+ * access, for a folder in the place of the file and for a file in use. It also
+ * tries again to read only, so Windows' last error is about that. Ask Windows
+ * once more. */
+static int open_failed(Tcl_Interp *interp, StoreCtx *ctx, Tcl_Obj *path, const wchar_t *name, int rc) {
+    DWORD error = ERROR_SUCCESS;
+    int folder = 0;
+    if ((rc & 0xff) == SQLITE_CANTOPEN && path != NULL) {
+        DWORD attributes = GetFileAttributesW(name);
+        folder = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+        HANDLE file = folder ? INVALID_HANDLE_VALUE : CreateFileW(name, GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (file == INVALID_HANDLE_VALUE) error = GetLastError();
+        else CloseHandle(file);
+        if (!folder && error == ERROR_FILE_NOT_FOUND) error = Machteld_FolderAnswer(name);
+    }
+    int result = folder ? fail_code(interp, "badvalue", "the path of the store is a folder") :
+        error != ERROR_SUCCESS ? Machteld_FileError(interp, "STORE", "open store", path, error) :
+        fail(interp, sqlite3_errmsg(ctx->db));
+    sqlite3_close(ctx->db);
+    ctx->db = NULL;
+    return result;
 }
 
 static int needDb(Tcl_Interp *interp, StoreCtx *ctx) {
@@ -71,61 +137,25 @@ static int StoreCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
             Tcl_WrongNumArgs(interp, 2, objv, "?path?");
             return TCL_ERROR;
         }
-        const char *path = ":memory:";
-        Tcl_DString pathBytes;
-        Tcl_DStringInit(&pathBytes);
-        if (objc >= 3) {
-            Tcl_Size pathLen;
-            const Tcl_UniChar *characters = Tcl_GetUnicodeFromObj(objv[2], &pathLen);
-            if (pathLen == 0) {
-                return fail_code(interp, "badvalue",
-                    "store path must be a non-empty string without NUL bytes");
-            }
-            for (Tcl_Size i = 0; i < pathLen; ++i) {
-                if (characters[i] == 0 ||
-                        (characters[i] >= 0xd800 && characters[i] <= 0xdfff)) {
-                    return fail_code(interp, "badvalue",
-                        "store path must contain valid Unicode without NUL");
-                }
-            }
-            /* SQLite consumes external UTF-8, not Tcl's modified encoding. */
-            const char *text = Tcl_GetStringFromObj(objv[2], &pathLen);
-            Tcl_Encoding utf8 = Tcl_GetEncoding(NULL, "utf-8");
-            int converted = Tcl_UtfToExternalDStringEx(interp, utf8, text, pathLen,
-                TCL_ENCODING_PROFILE_STRICT, &pathBytes, NULL);
-            Tcl_FreeEncoding(utf8);
-            if (converted != TCL_OK) {
-                Tcl_DStringFree(&pathBytes);
-                return fail_code(interp, "badvalue", "store path must contain valid Unicode");
-            }
-            path = Tcl_DStringValue(&pathBytes);
+        Tcl_Obj *path = objc == 3 && strcmp(Tcl_GetString(objv[2]), ":memory:") != 0 ? objv[2] : NULL;
+        const wchar_t *name = NULL;
+        char *text = NULL;
+        if (path != NULL) {
+            /* A refused name leaves the store that is open now alone. SQLite
+             * takes real UTF-8, which is not how Tcl keeps every character. */
+            name = Machteld_NativePath(interp, "STORE", path);
+            if (name == NULL) return TCL_ERROR;
+            text = mt_wide_to_utf8(name, -1);
+            if (text == NULL) return fail_code(interp, "badvalue", "the path of the store is not valid Unicode");
         }
         if (ctx->db) { sqlite3_close(ctx->db); ctx->db = NULL; }
-        int openResult = sqlite3_open(path, &ctx->db);
-        Tcl_DStringFree(&pathBytes);
-        if (openResult != SQLITE_OK) {
-            int r = fail(interp, sqlite3_errmsg(ctx->db));
-            sqlite3_close(ctx->db);
-            ctx->db = NULL;
-            return r;
-        }
-        if (sqlite3_busy_timeout(ctx->db, 5000) != SQLITE_OK) {
-            int r = fail(interp, sqlite3_errmsg(ctx->db));
-            sqlite3_close(ctx->db);
-            ctx->db = NULL;
-            return r;
-        }
-        char *err = NULL;
-        if (sqlite3_exec(ctx->db,
-                "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID;",
-                NULL, NULL, &err) != SQLITE_OK) {
-            int r = fail(interp, err);
-            sqlite3_free(err);
-            sqlite3_close(ctx->db);
-            ctx->db = NULL;
-            return r;
-        }
-        return TCL_OK;
+        int rc = sqlite3_open(text != NULL ? text : ":memory:", &ctx->db);
+        free(text);
+        if (rc == SQLITE_OK) rc = sqlite3_busy_timeout(ctx->db, 5000);
+        if (rc == SQLITE_OK) rc = sqlite3_exec(ctx->db,
+            "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID;",
+            NULL, NULL, NULL);
+        return rc == SQLITE_OK ? TCL_OK : open_failed(interp, ctx, path, name, rc);
     }
 
     case PUT: {
@@ -268,6 +298,10 @@ static void StoreDelete(void *cd) {
 
 /* Called by the host (behind MACHTELD_STATIC_SQLITE) to register the bridge. */
 int Machteldstore_Init(Tcl_Interp *interp) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&once, register_long_paths, NULL, NULL)) {
+        return fail_code(interp, "sqlite", "cannot register the filesystem of the store");
+    }
     StoreCtx *ctx = (StoreCtx *)malloc(sizeof(StoreCtx));
     if (ctx == NULL) {
         return fail_code(interp, "sqlite", "out of memory creating store");

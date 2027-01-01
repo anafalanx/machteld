@@ -11,6 +11,7 @@
 #define MACHTELD_WINFILE_H
 
 #include <stdlib.h>
+#include <wchar.h>
 #include <windows.h>
 #include "machteld.h"
 #include "wintext.h"
@@ -75,6 +76,31 @@ Machteld_NativePath(Tcl_Interp *interp, const char *domain, Tcl_Obj *value)
         Tcl_SetErrorCode(interp, "MACHTELD", domain, "badvalue", NULL);
     }
     return native;
+}
+
+/* What Windows answers when asked for the right to add a file to the folder of
+ * `name`: ERROR_SUCCESS when it gives it. Windows reports some refusals about
+ * the file with an error that hides this one. */
+static inline DWORD
+Machteld_FolderAnswer(const wchar_t *name)
+{
+    const wchar_t *last = wcsrchr(name, L'\\');
+    size_t length = last != NULL ? (size_t)(last - name) + 1 : 0;
+    wchar_t *folder = malloc((length + 1) * sizeof *folder);
+    if (folder == NULL) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    wmemcpy(folder, name, length);
+    folder[length] = L'\0';
+    HANDLE probe = CreateFileW(folder, FILE_ADD_FILE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    DWORD error = probe == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (probe != INVALID_HANDLE_VALUE) {
+        CloseHandle(probe);
+    }
+    free(folder);
+    return error;
 }
 
 #endif /* MACHTELD_WINFILE_H */

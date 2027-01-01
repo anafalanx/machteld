@@ -12,6 +12,8 @@ commands: sqlite3, package require sqlite3, sqlite3 eval, sqlite3 eval -paramete
 
 `package require sqlite3` loads the SQLite 3.53.4 Tcl binding. `sqlite3 db filename ?option value ...?` creates the Tcl command `db`. Use `:memory:` for an in-memory database and `db close` to release it. Choose a fresh command name. Each connection owns its transaction, busy handler and prepared statements. Workers open their own connections.
 
+A filename may be longer than 260 characters, here as in `ATTACH` and `backup`, and SQLite's journals beside it too. For such a file `PRAGMA database_list` shows the long form of Windows, which begins with `\\?\`. With `-vfs win32` the old limit holds.
+
 | Open option | Purpose |
 | --- | --- |
 | `-readonly boolean`, `-create boolean` | Control file access and creation. Use `-readonly 1 -create 0` to open an existing database for reading. |

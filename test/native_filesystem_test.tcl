@@ -59,6 +59,75 @@ proc testDeleteLinks {scratch} {
     }
 }
 
+# Windows stops at 260 characters unless a name has its long form. SQLite also
+# opens names it derives from the given one, "-journal" and "-wal", so the
+# lengths just below the limit matter as much as the ones above it.
+proc testLongPaths {scratch} {
+    package require sqlite3
+    set folder [file join $scratch long]
+    while {[string length $folder] < 180} {set folder [file join $folder [string repeat d 40]]}
+    file mkdir $folder
+    foreach length {246 250 251 252 255 258 259 260 261 300 409} {
+        set name $folder
+        while {$length - [string length $name] > 250} {
+            set name [file join $name [string repeat e 100]]
+            file mkdir $name
+        }
+        set name [file join $name [string repeat x [expr {$length - [string length $name] - 4}]].db]
+        if {[string length $name] != $length} {error "bad fixture: [string length $name], not $length"}
+        check "store works at $length characters" [expr {[catch {
+            store open $name
+            store put key value
+            store close
+            store open $name
+            set seen [encoding convertfrom utf-8 [store get key]]
+            store close
+            if {$seen ne "value" || ![file isfile $name]} {error "got $seen"}
+        } message] == 0}]
+        check "sqlite3 works at $length characters, in both journal modes" [expr {[catch {
+            sqlite3 longdb $name
+            try {
+                # A transaction over two files has one more journal of its own.
+                set other $name.other
+                longdb eval {CREATE TABLE t(a); ATTACH $other AS other; CREATE TABLE other.u(a)}
+                longdb transaction {longdb eval {INSERT INTO t VALUES(1); INSERT INTO other.u VALUES(1)}}
+                if {[longdb onecolumn {PRAGMA main.journal_mode=WAL}] ne "wal"} {error "no WAL"}
+                longdb eval {INSERT INTO t VALUES(2); INSERT INTO other.u SELECT a FROM t}
+                if {[longdb onecolumn {SELECT count(*) FROM other.u}] != 3} {error "attached file lost rows"}
+            } finally {longdb close}
+            sqlite3 longdb $name -readonly 1 -create 0
+            try {
+                if {[longdb onecolumn {SELECT sum(a) FROM t}] != 3} {error "rows lost"}
+            } finally {longdb close}
+        } message] == 0}]
+        check "the file has its own name at $length characters" [expr {
+            [file isfile $name] && [file isfile $name.other]}]
+    }
+}
+
+# A missing folder, a folder without access and a locked file are different.
+proc testStoreRefusals {scratch} {
+    set closed [file join $scratch closed]
+    file mkdir $closed
+    exec icacls.exe [file nativename $closed] /inheritance:r /grant:r {*S-1-5-18:(OI)(CI)(F)}
+    try {
+        check "store says that a folder is not there" [expr {
+            [code {store open [file join $scratch absent x.db]}] eq {MACHTELD STORE notfound}}]
+        check "store says that it has no access" [expr {
+            [code {store open [file join $closed x.db]}] eq {MACHTELD STORE denied}}]
+        check "store names the file and the reason" [expr {
+            [catch {store open [file join $closed x.db]} message] &&
+            [string match "*[file join $closed x.db]*Windows error 5*" $message]}]
+        set folder [file join $scratch folder.db]
+        file mkdir $folder
+        check "a folder is no database" [expr {[code {store open $folder}] eq {MACHTELD STORE badvalue}}]
+        set text [file join $scratch text.db]
+        writebytes $text [string repeat "no database " 100]
+        check "a file that is no database stays an SQLite error" [expr {
+            [code {store open $text}] eq {MACHTELD STORE sqlite} && [readbytes $text] eq [string repeat "no database " 100]}]
+    } finally {exec icacls.exe [file nativename $closed] /reset}
+}
+
 set scratch [file tempfile marker machteld-native-filesystem-]
 close $scratch
 file delete $marker
@@ -102,6 +171,8 @@ try {
     ::machteld::Publish $candidate $target
     check "valid Unicode publication remains supported" [expr {[readbytes $target] eq "content"}]
     testDeleteLinks $marker
+    testLongPaths $marker
+    testStoreRefusals $marker
 } finally {
     catch {store close}
     file delete -force $marker
