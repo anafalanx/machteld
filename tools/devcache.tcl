@@ -554,12 +554,12 @@ proc ::machteld::devcache::reference_spec {root cache tclsh} {
     set version [reference_version $root]
     set files [list $tclsh [file join $cache prefix bin refsqlite.dll] [file join $root LICENSE] [info nameofexecutable]]
     foreach name {reference.tcl reference_authored.tcl reference_db.tcl dependencies.lock.json} { lappend files [file join $root tools $name] }
-    foreach name {Tcl-9.0.4.txt Tk-9.0.4.txt cffi-2.0.3.txt} { lappend files [file join $root licenses $name] }
+    foreach name {Tcl-9.0.5.txt Tk-9.0.5.txt cffi-2.0.3.txt} { lappend files [file join $root licenses $name] }
     foreach name {cffi.3tcl cffi-cffi.3tcl cffi-Concepts.3tcl cffi-Cookbook.3tcl} {
         lappend files [file join $cache cffi-doc $name]
     }
     # The generator currently requires these exact pinned archive names.
-    foreach name {tcl904-src.zip tk904-src.zip} { lappend files [file join $cache downloads $name] }
+    foreach name {tcl905-src.zip tk905-src.zip} { lappend files [file join $cache downloads $name] }
     return [dict create values [list runtime_version $version] runtime_version_guard [list $root $version] \
         files $files trees [list [file join $root docs]]]
 }

@@ -14,9 +14,9 @@ supports a public capability that cannot be supplied more clearly in-house.
 
 Implemented and pinned dependencies (see `tools/dependencies.lock.json`):
 
-- Tcl/Tk 9.0.4 are part of the shared executable, including their script
+- Tcl/Tk 9.0.5 are part of the shared executable, including their script
   libraries and distribution notices.
-- Tcl's static core incorporates its bundled zlib 1.3.2 and LibTomMath 1.3.0;
+- Tcl's static core incorporates its bundled zlib 1.4 and LibTomMath 1.3.0;
   their exact upstream notices are pinned and shipped in every host.
 - The public-domain SQLite 3.53.4 amalgamation serves both the key/value
   `store` command and the matching upstream Tcl `sqlite3` package. Both are

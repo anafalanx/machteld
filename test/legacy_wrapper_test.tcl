@@ -55,7 +55,7 @@ puts [list [package provide machteld] $argv]}} finally {close $f}
         if {[glob -tails -directory //zipfs:/verifyDelivered/basekit *] ne "app.exe"} {
             error "expected a single standalone application host template"
         }
-        foreach item {reference/reference.db licenses/Apache-2.0.txt licenses/Tk-logo-9.0.4.txt tcl_library/init.tcl tk_library/tk.tcl} {
+        foreach item {reference/reference.db licenses/Apache-2.0.txt licenses/Tk-logo-9.0.5.txt tcl_library/init.tcl tk_library/tk.tcl} {
             if {![file isfile //zipfs:/verifyDelivered/$item]} {error "missing runtime member: $item"}
         }
     } finally {zipfs unmount verifyDelivered}

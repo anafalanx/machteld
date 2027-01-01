@@ -102,10 +102,10 @@ proc ::rgt::checkManualSections {id product file lines body totalsVar} {
 proc ::rgt::checkCoreManuals {cache} {
     set checked {}
     set totals [dict create names 0 headings 0 options 0]
-    foreach {product archive} {tcl tcl904-src.zip tk tk904-src.zip} {
+    foreach {product archive} {tcl tcl905-src.zip tk tk905-src.zip} {
         set mount [zipfs mount [file join $cache downloads $archive] rgt-$product-[pid]]
         try {
-            set directory $mount/${product}9.0.4/doc
+            set directory $mount/${product}9.0.5/doc
             foreach path [lsort [glob -types f -directory $directory -- *.1 *.3 *.n]] {
                 set file [file tail $path]
                 set base [string tolower [file rootname $file]]
@@ -113,8 +113,8 @@ proc ::rgt::checkCoreManuals {cache} {
                 set kind [dict get {1 application 3 c-api n command} $section]
                 set id $product/$kind/$base
                 lappend checked $id
-                set row [fixture eval {SELECT names,body FROM page WHERE id=$id AND kind=$kind AND version='9.0.4'}]
-                if {[llength $row] != 2} {fail "missing pinned $product 9.0.4 manual $file ($id)"}
+                set row [fixture eval {SELECT names,body FROM page WHERE id=$id AND kind=$kind AND version='9.0.5'}]
+                if {[llength $row] != 2} {fail "missing pinned $product 9.0.5 manual $file ($id)"}
                 lassign $row dbNames body
                 set input [open $path rb]
                 try {set bytes [read $input]} finally {close $input}
@@ -147,8 +147,8 @@ proc ::rgt::checkCoreManuals {cache} {
         } finally {zipfs unmount $mount}
     }
     set published [fixture eval {SELECT id FROM page WHERE product IN ('tcl','tk') AND kind IN ('application','c-api','command') ORDER BY id}]
-    if {[lsort $checked] ne $published || $totals ne {names 1249 headings 3204 options 795}} {
-        fail "published manuals differ from the pinned 9.0.4 sources: $totals"
+    if {[lsort $checked] ne $published || $totals ne {names 1249 headings 3202 options 795}} {
+        fail "published manuals differ from the pinned 9.0.5 sources: $totals"
     }
     puts "matched [llength $checked] upstream manuals, [dict get $totals names] names, [dict get $totals headings] headings and [dict get $totals options] Tk option declarations"
 }
@@ -217,7 +217,7 @@ proc ::rgt::main {argv} {
                     AND instr(CAST(body AS TEXT),'Donal K. Fellows') AND instr(CAST(body AS TEXT),char(92)||'"')}]} {
                 fail "the upstream roff attribution no longer has its verbatim bytes"
             }
-            foreach {id file} {machteld LICENSE tcl licenses/Tcl-9.0.4.txt tk licenses/Tk-9.0.4.txt cffi licenses/cffi-2.0.3.txt} {
+            foreach {id file} {machteld LICENSE tcl licenses/Tcl-9.0.5.txt tk licenses/Tk-9.0.5.txt cffi licenses/cffi-2.0.3.txt} {
                 set id $id/license
                 if {[hash file sha256 [file join $root $file]] ne
                         [hash sum sha256 [fixture onecolumn {SELECT CAST(body AS BLOB) FROM page WHERE id=$id}]]} {

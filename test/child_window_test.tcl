@@ -104,6 +104,9 @@ try {
     closeFixture $other
 
     package require Tk
+    check "Tk is upstream's 9.0.5, built from the sources of its release" [expr {
+        $::tk_patchLevel eq "9.0.5" &&
+        [tk::build-info commit] eq "1452a18b97c560d190b0aa37d351d1d7916455bbd392f774a7f4555dcdc9495a"}]
     set panel .machteldChildTest
     toplevel $panel
     label $panel.progress -text waiting

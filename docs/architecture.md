@@ -41,11 +41,8 @@ console allocation. A separate application archive contains the selected Tcl
 entry, assets and their integrity inventory. The executable supplies the
 runtime libraries, static packages, reference and license notices.
 
-Tcl 9.0.4 predates the upstream fix for ACL-restricted Windows path
-normalization. Dependency bootstrap applies Tcl core check-in `0ac314cb96`
-verbatim to `win/tclWinFile.c`, after verifying the archive input, patch, and
-patched-output hashes. This prevents standalone zipfs startup from losing an
-executable path component when an ancestor can be traversed but not enumerated.
+Tcl and Tk are built from upstream's 9.0.5 archives without a patch.
+`tcl::build-info` names the check-in.
 
 ## Self-description
 

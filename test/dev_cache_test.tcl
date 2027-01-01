@@ -563,7 +563,7 @@ try {
         tools/build_identity.tcl src/machteld.h src/other.h src/media/rae_ring.h
         src/vendor/minimp3.h tcl/machteld.tcl
         tcl/pool.tcl packages/machteld-job/pkgIndex.tcl packages/machteld-job/job.tcl packages/cffi/pkgIndex.tcl
-        LICENSE licenses/Tcl-9.0.4.txt licenses/Tk-9.0.4.txt licenses/cffi-2.0.3.txt
+        LICENSE licenses/Tcl-9.0.5.txt licenses/Tk-9.0.5.txt licenses/cffi-2.0.3.txt
         licenses/yyjson-0.12.0.txt docs/overview.md
         docs/reference/machteld/command/help.md staged/prelude.tcl
         staged/console.exe staged/wrapped.exe staged/reference/reference.db
@@ -573,7 +573,7 @@ try {
     write_bytes [file join $::fixtureRoot src machteld.h] {#define MACHTELD_VERSION "22"}
     write_bytes [file join $::fixtureRoot tcl machteld.tcl] {variable version 22}
     foreach relative {
-        lock.sha256 artifacts.sha256 downloads/tcl904-src.zip downloads/tk904-src.zip
+        lock.sha256 artifacts.sha256 downloads/tcl905-src.zip downloads/tk905-src.zip
         cffi-doc/cffi.3tcl cffi-doc/cffi-cffi.3tcl cffi-doc/cffi-Concepts.3tcl cffi-doc/cffi-Cookbook.3tcl
         prefix/include/tcl.h prefix/bin/tclsh90s.exe prefix/bin/wish90s.exe prefix/bin/refsqlite.dll
         prefix/lib/tcl9.0/init.tcl prefix/lib/tcl9/9.0/msgcat.tm
@@ -621,13 +621,13 @@ try {
 
     foreach relative {
         LICENSE tools/reference.tcl tools/reference_authored.tcl tools/reference_db.tcl
-        tools/dependencies.lock.json licenses/Tcl-9.0.4.txt licenses/Tk-9.0.4.txt
+        tools/dependencies.lock.json licenses/Tcl-9.0.5.txt licenses/Tk-9.0.5.txt
         licenses/cffi-2.0.3.txt docs/overview.md docs/reference/machteld/command/help.md
     } {
         spec_tracks reference [file join $::fixtureRoot {*}[split $relative /]]
     }
     foreach relative {
-        prefix/bin/tclsh90s.exe prefix/bin/refsqlite.dll downloads/tcl904-src.zip downloads/tk904-src.zip
+        prefix/bin/tclsh90s.exe prefix/bin/refsqlite.dll downloads/tcl905-src.zip downloads/tk905-src.zip
         cffi-doc/cffi.3tcl cffi-doc/cffi-cffi.3tcl cffi-doc/cffi-Concepts.3tcl cffi-doc/cffi-Cookbook.3tcl
     } {
         spec_tracks reference [file join $::fixtureCache {*}[split $relative /]]

@@ -24,8 +24,8 @@ check {status identifies schema and runtime} [expr {
     [dict get $status schema] == 2 && [dict get $status machteld] eq $expectedVersion &&
     [dict get $status root] eq "self" && [string length [dict get $status corpus_sha256]] == 64}]
 check {status inventories exact Tcl/Tk manuals} [expr {
-    [dict get $status products tcl version] eq "9.0.4" &&
-    [dict get $status products tk version] eq "9.0.4" &&
+    [dict get $status products tcl version] eq "9.0.5" &&
+    [dict get $status products tk version] eq "9.0.5" &&
     [dict get $status products tcl documents] == 250 &&
     [dict get $status products tk documents] == 178 &&
     [dict get $status products tcl manual_pages] == 249 &&

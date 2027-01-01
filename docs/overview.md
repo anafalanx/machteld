@@ -10,7 +10,7 @@ tags: [machteld, windows, tcl, runtime]
 Machteld is a compact Windows runtime for Tcl/Tk 9 programs: one signed
 executable that installs nothing. It is made first for large desktop
 applications written in Tcl/Tk, and for the tools beside them. It combines
-Tcl/Tk 9.0.4 with native supervision, ConPTY, filesystem observation, WinHTTP,
+Tcl/Tk 9.0.5 with native supervision, ConPTY, filesystem observation, WinHTTP,
 cryptography, JSON, SQLite, desktop services, sound and drawing. The surface
 stays Tcl-like: commands return values, options are explicit, and failures have
 trap-able codes.

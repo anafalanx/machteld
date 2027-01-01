@@ -55,17 +55,17 @@
     },
     {
       "id": "tcltk",
-      "version": "9.0.4",
-      "file": "tcl904-src.zip",
-      "url": "https://github.com/tcltk/tcl/releases/download/core-9-0-4/tcl904-src.zip",
-      "sha256": "f37b22a647fb32f10b51561a2546256469fa1d2761ba7570ba1d47714e7625dc"
+      "version": "9.0.5",
+      "file": "tcl905-src.zip",
+      "url": "https://downloads.sourceforge.net/project/tcl/Tcl/9.0.5/tcl905-src.zip?download",
+      "sha256": "8348470a7db427c004acfa7c7d6d7ac8b940554629627c527afbb86ce8d5ec43"
     },
     {
       "id": "tk",
-      "version": "9.0.4",
-      "file": "tk904-src.zip",
-      "url": "https://downloads.sourceforge.net/project/tcl/Tcl/9.0.4/tk904-src.zip?download",
-      "sha256": "4c30eea962d05b40479b94b68bd8c2178a0ee4c8be368944fca35e9c5dbc27ad"
+      "version": "9.0.5",
+      "file": "tk905-src.zip",
+      "url": "https://downloads.sourceforge.net/project/tcl/Tcl/9.0.5/tk905-src.zip?download",
+      "sha256": "c687422c5c9836ada72bbc63f1c99ed1d0d34843fe578ce81d28fc0865ed1285"
     },
     {
       "id": "sqlite",
@@ -142,42 +142,21 @@
     {
       "id": "tcl-zlib",
       "component": "zlib",
-      "version": "1.3.2",
-      "source": "tcl9.0.4/compat/zlib/LICENSE",
-      "distribution": "licenses/zlib-1.3.2.txt",
+      "version": "1.4",
+      "source": "tcl9.0.5/compat/zlib/LICENSE",
+      "distribution": "licenses/zlib-1.4.txt",
       "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
     },
     {
       "id": "tcl-libtommath",
       "component": "LibTomMath",
       "version": "1.3.0",
-      "source": "tcl9.0.4/libtommath/LICENSE",
+      "source": "tcl9.0.5/libtommath/LICENSE",
       "distribution": "licenses/LibTomMath-1.3.0.txt",
       "sha256": "2fa64b163659f41965c9815882a8296d3d03ff546b76153e11445f9bdecf955a"
     }
   ],
   "patches": [
-    {
-      "id": "tcl-windows-acl-normalize",
-      "appliesTo": "tcltk@9.0.4",
-      "file": "patches/tcl-9.0.4-d40d8db3.patch",
-      "upstream": "https://core.tcl-lang.org/tcl/info/0ac314cb96",
-      "upstreamSha3_256": "0ac314cb960fb92d724c46e165a5836ffedef540e5a0d7ebff7cb97f78b4d8c9",
-      "sha256": "90162baf5f74329fc7462dee3da1dcfeea00f61fe23ac95e888c0658eefb8bce",
-      "target": "tcl9.0.4/win/tclWinFile.c",
-      "beforeSha256": "7f331af6c728b0608f2fd78575ba08c1ab915416bda1da6d6fd0a3113ddb48e4",
-      "afterSha256": "e11debfcf3a5ff6cdb75b9d3fc54f9b0120c5fa8e1a0b6dc8313551c3a404094"
-    },
-    {
-      "id": "tcl-windows-delete-symlinks",
-      "appliesTo": "tcltk@9.0.4",
-      "file": "patches/tcl-9.0.4-08203e40.patch",
-      "upstream": "https://github.com/tcltk/tcl/commit/945ecf325f89212b1b29d30ce13c46cb24975dd8",
-      "sha256": "8a289fcabcee3d04fbd9e1fa4415a4542a674b37397060bebf266607c927e468",
-      "target": "tcl9.0.4/win/tclWinFCmd.c",
-      "beforeSha256": "5411e862bc78fa21c6d0e96febf569ec32071ab044c7c230477540655099f0ec",
-      "afterSha256": "2114ac3279db856178e8086077fecb4d91d4ccc35fa82745739748a25b9d6595"
-    },
     {
       "id": "cffi-no-callbacks",
       "appliesTo": "cffi@2.0.3",

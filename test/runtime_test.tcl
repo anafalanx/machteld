@@ -93,8 +93,18 @@ check "help advertises bounded embedded-reference discovery" [expr {
     [string match {*docs schema*} [help]]}]
 set embedded_module_path [file normalize \
     [file join [file dirname [info library]] tcl9 9.0]]
+# The check-in that a build names comes from the sources. A private change would
+# leave it, so the lock must hold none for Tcl or Tk either.
+check "Tcl is upstream's 9.0.5, built from the sources of its release" [expr {
+    [info patchlevel] eq "9.0.5" && $::machteld::tk_patchlevel eq "9.0.5" &&
+    [tcl::build-info commit] eq "0b945a59bb0f676f0ad7e10f36b67017b100bfcfcc1a9c3d49976399e959eec1"}]
+set lockFile [open [file join [file dirname [file dirname [file normalize [info script]]]] tools dependencies.lock.json]]
+fconfigure $lockFile -encoding utf-8
+try {set lock [json decode [read $lockFile]]} finally {close $lockFile}
+check "no change to Tcl or Tk is recorded" [expr {
+    [lmap patch [dict get $lock patches] {if {![string match t*@* [dict get $patch appliesTo]]} continue; set patch}] eq {}}]
 check "embedded Tcl modules include msgcat" [expr {
-    [package require msgcat 1.7] eq "1.7.1" &&
+    [package require msgcat 1.7] eq "1.7.2" &&
     [string match {//zipfs:/*} $embedded_module_path] &&
     $embedded_module_path in [tcl::tm::path list]}]
 check "embedded clock has catalogs and named timezone data" [expr {
@@ -123,10 +133,10 @@ check "embedded Tcl package paths identify the self-mounted runtime" $pkgconfig_
 set notice_ok 1
 foreach {notice expected} {
     Apache-2.0.txt cf76e7aedbbc961da15e0fd7707f3fb902ec5830ef27da6514c870b32e922c07
-    Tcl-9.0.4.txt c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16
-    Tk-9.0.4.txt  2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198
-    Tk-logo-9.0.4.txt 2695adff8e900c31b4d86414d22b8a49d6dd865ca3dd99678fa355cdc46093a8
-    zlib-1.3.2.txt e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2
+    Tcl-9.0.5.txt c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16
+    Tk-9.0.5.txt  2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198
+    Tk-logo-9.0.5.txt 2695adff8e900c31b4d86414d22b8a49d6dd865ca3dd99678fa355cdc46093a8
+    zlib-1.4.txt e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2
     LibTomMath-1.3.0.txt 2fa64b163659f41965c9815882a8296d3d03ff546b76153e11445f9bdecf955a
     yyjson-0.12.0.txt 45e384d3d52c73cba3a64d6e6c25d47cd738cd8a55c30629e3201046eda62947
     cffi-2.0.3.txt cdff44ed75ce0f7c9625165bdb86cc4221fab9479eeda359f9d8268db2a9591d

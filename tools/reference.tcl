@@ -18,6 +18,8 @@ namespace eval ::ref {
     namespace path ::machteld
     variable root [file dirname [file dirname [file normalize [info script]]]]
     variable generator machteld-reference-v2
+    # The one release of Tcl and Tk that the lock pins.
+    variable tclVersion ""
     # .NET's whitespace: char.IsWhiteSpace and the regex class \s.
     variable ws "\t\n\v\f\r \u0085   -     　"
     variable S "\[$ws\]"
@@ -746,7 +748,7 @@ proc ::ref::convertHtmlPage {html htmlRelative id inspection htmlToId pageAnchor
     set title [lindex [dict get $inspection names] 0]
     page::reset
     page::append "# $title\n\n"
-    page::append "_Upstream [string toupper [lindex [split $id /] 0]] 9.0.4 reference; normalized from the official manual source._\n\n"
+    page::append "_Upstream [string toupper [lindex [split $id /] 0]] $::ref::tclVersion reference; normalized from the official manual source._\n\n"
     set inPre 0
     set skipDepth 0
     set started 0
@@ -1070,13 +1072,14 @@ proc ::ref::checkRenderedManual {inspection markdown label} {
     if {$inPre || $block != [llength $blocks]} {fail "$label preformatted block count changed"}
 }
 
-# A product's version, as text: machteld's natural number, Tcl's and Tk's 9.0.4.
+# A product's version, as text: machteld's natural number, Tcl's and Tk's own.
 proc ::ref::productVersion {product version} {
+    variable tclVersion
     if {$product eq "machteld"} {
         return $version
     }
     if {$product eq "cffi"} { return 2.0.3 }
-    return 9.0.4
+    return $tclVersion
 }
 
 proc ::ref::netTrimEnd {text} {
@@ -1644,6 +1647,7 @@ proc ::ref::main {argv} {
     variable root
     variable generator
     variable S
+    variable tclVersion
     set cache [file join $root .cache deps]
     set output [file join $root out reference]
     set tclsh ""
@@ -1670,8 +1674,9 @@ proc ::ref::main {argv} {
     }
     set tclLock [dict get $locked tcltk]
     set tkLock [dict get $locked tk]
-    if {[dict get $tclLock version] ne "9.0.4" || [dict get $tkLock version] ne "9.0.4"} {
-        fail "reference generator requires pinned Tcl/Tk 9.0.4"
+    set tclVersion [dict get $tclLock version]
+    if {[dict get $tkLock version] ne $tclVersion} {
+        fail "reference generator requires Tcl and Tk of one release"
     }
     set tclArchive [file join $cache downloads [dict get $tclLock file]]
     set tkArchive [file join $cache downloads [dict get $tkLock file]]
@@ -1710,11 +1715,11 @@ proc ::ref::main {argv} {
     try {
         set source [file join $work source-stage]
         file mkdir $source
-        extractControlledSources $tclArchive tcl9.0.4 tcl $source 1
-        extractControlledSources $tkArchive tk9.0.4 tk $source 0
+        extractControlledSources $tclArchive tcl$tclVersion tcl $source 1
+        extractControlledSources $tkArchive tk$tclVersion tk $source 0
         set htmlOut [file join $work html]
-        set converter [file join $source tcl9.0.4 tools tcltk-man2html.tcl]
-        set result [run -timeout 30m -- $tclsh $converter --srcdir=$source --htmldir=$htmlOut --useversion=9.0.4]
+        set converter [file join $source tcl$tclVersion tools tcltk-man2html.tcl]
+        set result [run -timeout 30m -- $tclsh $converter --srcdir=$source --htmldir=$htmlOut --useversion=$tclVersion]
         set converterOut "[encoding convertfrom utf-8 [dict get $result out]][encoding convertfrom utf-8 [dict get $result err]]"
         writeUtf8Lf [file join $work converter.stdout] $converterOut
         if {[dict get $result status] ne "ok" || [dict get $result exit] != 0} {
@@ -1746,7 +1751,7 @@ proc ::ref::main {argv} {
         foreach item [glob -nocomplain -directory $htmlOut *] {
             file copy -force $item [file join $candidate html]
         }
-        foreach {product rootName} {tcl tcl9.0.4 tk tk9.0.4} {
+        foreach {product rootName} [list tcl tcl$tclVersion tk tk$tclVersion] {
             set doc [file join $source $rootName doc]
             set dest [file join $candidate source $product doc]
             file mkdir $dest
@@ -1819,7 +1824,7 @@ proc ::ref::main {argv} {
                 html [formatRecord $candidate html/$htmlRel $htmlSections] \
                 source [formatRecord $candidate $srcRel $srcSections]]
             set names [dict get $inspect names]
-            dict set documents $id [D id [S $id] product [S $product] version [S 9.0.4] type [S $type] \
+            dict set documents $id [D id [S $id] product [S $product] version [S $tclVersion] type [S $type] \
                 title [S [lindex $names 0]] summary [S [dict get $inspect summary]] names [Ls $names] \
                 sections [sectionsDict $mdSections 0] formats $formats path [S $mdRel] raw_path [S $srcRel] \
                 source_file [S $sourceName] content_sha256 [S [get $formats markdown sha256]] \
@@ -1917,8 +1922,8 @@ proc ::ref::main {argv} {
         foreach {product file from title} [list \
                 machteld Apache-2.0.txt [file join $root LICENSE] "Machteld Apache License 2.0" \
                 cffi cffi-2.0.3.txt [file join $root licenses cffi-2.0.3.txt] "cffi 2.0.3 license" \
-                tcl Tcl-9.0.4.txt [file join $root licenses Tcl-9.0.4.txt] "Tcl 9.0.4 license" \
-                tk Tk-9.0.4.txt [file join $root licenses Tk-9.0.4.txt] "Tk 9.0.4 license"] {
+                tcl Tcl-$tclVersion.txt [file join $root licenses Tcl-$tclVersion.txt] "Tcl $tclVersion license" \
+                tk Tk-$tclVersion.txt [file join $root licenses Tk-$tclVersion.txt] "Tk $tclVersion license"] {
             set rel licenses/$file
             copyBytes $from [file join $candidate licenses $file]
             assertNoSurrogates [readUtf8Strict [file join $candidate licenses $file]] $rel

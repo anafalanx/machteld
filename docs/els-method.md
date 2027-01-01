@@ -10,7 +10,10 @@ tags: [machteld, els, method, tcl, tk, c, windows]
 > names of private programs, which were replaced by descriptions on 2027-01-01.
 > Where it describes Machteld, it describes the runtime as it was then: for this
 > runtime's behavior, the [command reference](reference/machteld/index.md) and
-> `manifest` decide.
+> `manifest` decide. It was proven with Tcl/Tk 9.0.4. Machteld builds 9.0.5,
+> where the recipe of section 2 needs two more targets for Tcl,
+> `install-tzdata` and `install-msgs`: `install-libraries` no longer brings the
+> time zones and message catalogs along.
 
 # The els method — one-exe Windows applications in C and Tcl/Tk 9
 
