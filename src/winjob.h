@@ -73,6 +73,12 @@ char *wj_find_program(const char *name, const char *dir, const wchar_t *env);
  * because of its length. malloc'd; NULL when it cannot be made. */
 wchar_t *wj_long_path(const char *path);
 
+/* The absolute form of a path for a place in Windows that takes no more than
+ * `limit` characters and not that prefix either: if need be, with the short (8.3)
+ * names that most volumes keep beside long ones. malloc'd; NULL when it does not
+ * fit in any form, or is too long and does not exist. */
+wchar_t *wj_short_path(const char *path, size_t limit);
+
 /* ---- Job Objects (winjob_job.c) ---------------------------------------- *
  *
  * A Job Object is the kernel container machteld supervises processes through:
@@ -190,7 +196,7 @@ typedef struct {
  *
  * On success sets *pid and *proc (a process HANDLE the caller waits then closes)
  * and returns 0; on failure returns -1 and sets *err, which lasts until the next
- * failure on this thread. */
+ * failure. */
 int wj_launch(const wj_start *start, int *pid, void **proc, const char **err);
 
 /* Close a process handle returned by wj_launch. */

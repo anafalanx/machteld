@@ -204,7 +204,7 @@ set ::machteld::manifest::native {
         doc machteld/command/wait
     }
     watch {
-        kind c domain WATCH codes {badvalue nohandle notfound oserror usage}
+        kind c domain WATCH codes {badvalue denied nohandle notfound oserror usage}
         doc machteld/command/watch
         options {-raw -recursive -timeout}
         subcommands {

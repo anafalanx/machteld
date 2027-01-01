@@ -22,12 +22,9 @@ watch close token
 
 `start -recursive` includes descendants; otherwise only the named directory is
 watched. `read -timeout` waits for the first available state and defaults to an
-immediate poll. `read -raw` preserves the OS event sequence; default mode
-coalesces one read batch deterministically.
-
-Windows can deliver the old and new names of a rename in separate reads.
-In that case the later event can have no `from` field. Consumers maintaining
-a catalog can recheck the affected directory when a rename has no partner.
+immediate poll. By default `read` sums up what has happened since the last read:
+one row for each path. `read -raw` gives every change, in the order in which
+Windows told it.
 
 ## Results
 
@@ -36,11 +33,28 @@ a catalog can recheck the affected directory when a rename has no partner.
 returns `token`, `directory`, `recursive`, `armed`, `pending`, `dropped`,
 `failed`, and `win32`. `list` returns tokens. `close` returns empty.
 
+The action of a path says what became of it, whatever happened in between:
+
+| `action` | Meaning |
+| --- | --- |
+| `added` | It was not there before, and is there now. |
+| `modified` | It was there before, and is there now: changed, or deleted and made again, as many programs save. |
+| `removed` | It is not there any more. So is a file that was made and deleted in the meantime. |
+| `renamed` | It is there under a new name. `from` is the name it had before. |
+
+A rename to a name that was in use, or whose old name is in use again, gives a
+row for each of the two names instead.
+
+With `-raw` the actions are `added`, `modified`, `removed`, `renamed-old` and
+`renamed-new`.
+
 ## Errors
 
-Raised codes are `WATCH badvalue`, `WATCH nohandle`, `WATCH notfound`,
-`WATCH oserror`, and `WATCH usage`. A watch that fails asynchronously reports
-`WATCH oserror` on the next read; `info` exposes its state without consuming it.
+Raised codes are `WATCH badvalue`, `WATCH denied`, `WATCH nohandle`,
+`WATCH notfound`, `WATCH oserror`, and `WATCH usage`. A watch that fails later,
+because its directory is deleted for example, first gives what it still knew.
+Every further read raises `WATCH oserror`. `info` shows the state without
+consuming anything.
 
 ## Lifetime and timeouts
 
@@ -63,13 +77,18 @@ try {
 
 ## Constraints
 
-Each watch retains at most 8192 queued events and uses a 64 KiB OS read buffer.
-OS-buffer or queue overflow is disclosed, after which the consumer must rescan
-if it needs a complete view. The overflow `count` is a loss indication, not an
-exact count of filesystem changes: one OS-buffer overflow can hide many events.
-There is no shared aggregate budget across all watch handles. Paths are relative
-to the watched directory. Filesystem changes can be reordered or coalesced by Windows;
-the stream is notification, not a transaction log.
+A watch on a local disk can take in more than ten thousand changes at once
+(Windows collects them in a buffer of 1 MiB), one on a file server about a
+thousand (64 KiB). They wait for `read`, up to 32 MiB for each watch. Nothing is
+lost without notice: when there was no more room, or when a name is not valid
+Unicode, `read` starts with a row whose `action` is `overflow`, and the watch goes
+on. Then look at the directory itself to have a complete view. The `count` in
+that row says how often something was lost, not how many changes: one full
+buffer can hide many.
+
+Paths are relative to the watched directory. That directory may have a path of
+more than 260 characters. Windows can report changes in another order or as one;
+this is notification, not a transaction log.
 
 ## Subcommands
 
@@ -91,8 +110,9 @@ Returns a token only after successful arming.
 
 #### Errors
 
-Missing/unopenable directories report `notfound`; allocation, thread, or arming
-failures report `oserror`.
+A directory that does not exist reports `notfound`, one that you may not read
+`denied`, and a file `badvalue`. Other failures report `oserror`, also when Windows
+has no change notification for that volume.
 
 #### Lifetime and timeouts
 
@@ -126,8 +146,9 @@ rejected.
 
 #### Results
 
-Consumes and returns the current batch. Default precedence is removed, added,
-renamed, then modified; paired renames use action `renamed` and `from`.
+Consumes and returns what has happened since the last read, one row for each
+path in the order of their first changes, or every single change with `-raw`. The
+table under Results above explains the actions.
 
 #### Errors
 
@@ -147,7 +168,9 @@ Timeout returns an empty list and leaves the handle live.
 An overflow row means the batch is incomplete.
 Rescan the watched tree and reconcile current state; replaying the surviving
 notifications alone cannot reconstruct the missing changes. A timed read blocks
-the calling thread and does not pump Tcl's event loop.
+the calling thread and does not pump Tcl's event loop. Windows tells of a rename in
+two steps. When only the first has come, `read` waits up to 250 milliseconds more
+for the second.
 
 #### See also
 

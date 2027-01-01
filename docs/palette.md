@@ -111,7 +111,7 @@ canon C:/work/a-junction
 
 | Command | Contract |
 |---|---|
-| `watch` | Live directory events through `start`, `read`, `info`, `list`, and `close`. `read` returns immediately unless given `-timeout`; `-raw` keeps the OS event stream while the default coalesces it. `info` reports token, directory, recursive/armed state, pending/dropped/failed counts, and `win32` (zero unless the watch failed) without consuming events. |
+| `watch` | Live directory events through `start`, `read`, `info`, `list`, and `close`. `read` returns immediately unless given `-timeout`; `-raw` gives every change, while the default says once for each path what became of it. `info` reports token, directory, recursive/armed state, pending/dropped/failed counts, and `win32` (zero unless the watch failed) without consuming events. |
 | `dirs` | Deterministic depth-first directory walk. `-depth` bounds descent and `-prune` accepts case-insensitive glob names. Returns counts, ordered paths, link decisions, errors, and completeness facts. |
 | `links` | Walk reparse points without following name surrogates; `-hardlinks` also reports files with shared storage. It uses the same depth/prune policy as `dirs`. |
 | `canon` | Resolve a path through reparse points to its canonical target. Metadata access can suffice even when file reads or directory listings are denied. A dangling target raises a structured error. |

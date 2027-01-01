@@ -2114,11 +2114,18 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 typedef struct {
     int   action;   /* FILE_ACTION_* */
     char *path;     /* UTF-8, relative to the watched directory */
-    char *from;     /* the old name, once a rename pair has been joined */
-    int   done;     /* consumed by coalescing */
 } wevent;
 
-#define WATCH_QUEUE_MAX 8192
+/* Between two reads Windows collects changes in a buffer as large as the one it
+ * is given, and throws everything away when that is full. A local disk takes a
+ * large one, which holds some ten thousand changes. A file server takes no
+ * more than 64 KiB. What is read out is queued here until Tcl asks for it: by
+ * size, so that a busy tree cannot use up the memory. */
+enum {
+    WATCH_BUFFER_LOCAL = 1024 * 1024,
+    WATCH_BUFFER_REMOTE = 64 * 1024,
+    WATCH_QUEUE_BYTES = 32 * 1024 * 1024
+};
 
 typedef struct watch_s {
     char    token[32];
@@ -2133,20 +2140,12 @@ typedef struct watch_s {
     CRITICAL_SECTION lock;
     wevent *ev;
     size_t  n, cap;
-    int     dropped;    /* events lost to the queue cap or an OS buffer overflow */
+    size_t  bytes;      /* what the queue takes, roughly */
+    int     dropped;    /* how often changes were lost: a full queue or buffer, or a name that is no text */
     int     recursive;
     char   *dir_path;   /* for diagnostics */
     struct watch_s *next;
 } watch_t;
-
-static void watch_fail(watch_t *w, DWORD error) {
-    EnterCriticalSection(&w->lock);
-    w->failed = 1;
-    w->error = error ? error : ERROR_GEN_FAILURE;
-    LeaveCriticalSection(&w->lock);
-    SetEvent(w->readyEv);
-    SetEvent(w->dataEv);
-}
 
 static watch_t *watch_find(proc_ctx *ctx, const char *token) {
     for (watch_t *w = ctx->watches; w; w = w->next) {
@@ -2155,127 +2154,117 @@ static watch_t *watch_find(proc_ctx *ctx, const char *token) {
     return NULL;
 }
 
-/* Queue one event. Caller holds the lock. Over the cap we count rather than
- * grow without bound: a watch on a busy tree must not be able to exhaust memory,
- * and a caller that fell behind is told so rather than quietly given less. */
-static void watch_push(watch_t *w, int action, const char *path) {
-    if (w->n >= WATCH_QUEUE_MAX) { w->dropped++; return; }
-    if (w->n == w->cap) {
+/* Queue one event; takes over `path`. Caller holds the lock. Over the limit we
+ * count rather than grow: a caller that fell behind is told so rather than
+ * quietly given less. */
+static void watch_push(watch_t *w, int action, char *path) {
+    size_t cost = sizeof(wevent) + strlen(path) + 32;
+    if (w->n == w->cap && w->bytes + cost <= WATCH_QUEUE_BYTES) {
         size_t cap = w->cap ? w->cap * 2 : 64;
         wevent *ev = (wevent *)realloc(w->ev, cap * sizeof(*ev));
-        if (ev == NULL) { w->dropped++; return; }
-        w->ev = ev;
-        w->cap = cap;
+        if (ev != NULL) { w->ev = ev; w->cap = cap; }
     }
-    char *dup = _strdup(path);
-    if (dup == NULL) { w->dropped++; return; }
-    /* Every field, explicitly: the array comes from realloc, so anything left
-     * unset is whatever was in that memory -- and a garbage `done` silently
-     * swallows the event during coalescing. */
-    w->ev[w->n].action = action;
-    w->ev[w->n].path   = dup;
-    w->ev[w->n].from   = NULL;
-    w->ev[w->n].done   = 0;
-    w->n++;
+    if (w->n == w->cap || w->bytes + cost > WATCH_QUEUE_BYTES) {
+        w->dropped++;
+        free(path);
+        return;
+    }
+    w->ev[w->n++] = (wevent){ .action = action, .path = path };
+    w->bytes += cost;
+}
+
+/* Queue the changes in a buffer that Windows filled. Returns 0 when they make
+ * no sense. Caller holds the lock. */
+static int watch_records(watch_t *w, const char *buf, size_t size) {
+    const size_t header = offsetof(FILE_NOTIFY_INFORMATION, FileName);
+    for (size_t off = 0; off + header <= size;) {
+        const FILE_NOTIFY_INFORMATION *fni = (const FILE_NOTIFY_INFORMATION *)(const void *)(buf + off);
+        if ((fni->FileNameLength & 1u) != 0 || (size_t)fni->FileNameLength > size - off - header) return 0;
+        int length = (int)(fni->FileNameLength / sizeof(WCHAR));
+        /* Strict conversion (wintext.h): a name that cannot be
+         * represented is counted as dropped, never renamed to
+         * U+FFFD or silently skipped. */
+        char *path = length > 0 ? mt_wide_to_utf8(fni->FileName, length) : NULL;
+        if (path != NULL) {
+            for (char *c = path; *c; c++) { if (*c == '\\') *c = '/'; }
+            watch_push(w, (int)fni->Action, path);
+        } else if (length > 0) {
+            w->dropped++;
+        }
+        if (fni->NextEntryOffset == 0) break;
+        if ((size_t)fni->NextEntryOffset < header || (size_t)fni->NextEntryOffset > size - off) return 0;
+        off += fni->NextEntryOffset;
+    }
+    return 1;
 }
 
 static DWORD WINAPI watch_thread(LPVOID arg) {
     watch_t *w = (watch_t *)arg;
-    /* DWORD-aligned, and large enough that ordinary bursts do not overflow it. */
-    char *buf = (char *)malloc(64 * 1024);
-    if (buf == NULL) { watch_fail(w, ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    OVERLAPPED ov;
-    HANDLE ioEv = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (ioEv == NULL) { DWORD e = GetLastError(); free(buf); watch_fail(w, e); return 0; }
-
     const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
                          FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE |
                          FILE_NOTIFY_CHANGE_CREATION;
-    int first = 1;
-    for (;;) {
-        memset(&ov, 0, sizeof ov);
-        ov.hEvent = ioEv;
-        ResetEvent(ioEv);
-        BOOL ok = ReadDirectoryChangesW(w->dir, buf, 64 * 1024, w->recursive,
-                                        filter, NULL, &ov, NULL);
-        if (first) {
-            /* `watch start` blocks until this point. Returning as soon as the
-             * THREAD exists is not enough: until the first read is actually
-             * issued the OS is not recording anything, so a change made
-             * immediately after start would be missed -- silently, which is the
-             * worst way to miss it. Signal armed-or-failed either way, so a
-             * failure surfaces at start instead of as permanent silence. */
-            first = 0;
-            w->armed = ok ? 1 : 0;
-            SetEvent(w->readyEv);
-        }
-        if (!ok) { watch_fail(w, GetLastError()); break; }
-        HANDLE hs[2] = { ioEv, w->stopEv };
-        DWORD r = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
-        if (r == WAIT_OBJECT_0 + 1) {
+    FILE_REMOTE_PROTOCOL_INFO remote;
+    const DWORD size = GetFileInformationByHandleEx(w->dir, FileRemoteProtocolInfo, &remote, sizeof(remote))
+                           ? WATCH_BUFFER_REMOTE : WATCH_BUFFER_LOCAL;
+    /* Two buffers, so that the next read is under way before the last one is
+     * looked at. malloc aligns them as the records need. */
+    char *buf[2] = { (char *)malloc(size), (char *)malloc(size) };
+    OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    HANDLE waits[2] = { ov.hEvent, w->stopEv };
+    DWORD error = ERROR_SUCCESS;
+    int turn = 0;
+    if (buf[0] == NULL || buf[1] == NULL || ov.hEvent == NULL) error = ERROR_NOT_ENOUGH_MEMORY;
+    else if (!ReadDirectoryChangesW(w->dir, buf[0], size, w->recursive, filter, NULL, &ov, NULL)) error = GetLastError();
+    /* `watch start` blocks until this point. Returning as soon as the
+     * THREAD exists is not enough: until the first read is actually
+     * issued the OS is not recording anything, so a change made
+     * immediately after start would be missed -- silently, which is the
+     * worst way to miss it. Signal armed-or-failed either way, so a
+     * failure surfaces at start instead of as permanent silence. */
+    w->armed = error == ERROR_SUCCESS;
+    w->error = error;
+    SetEvent(w->readyEv);
+
+    while (error == ERROR_SUCCESS) {
+        DWORD got = 0;
+        if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0) {
             /* Stop requested: withdraw the read and reap it before leaving, so
              * the buffer is not written after this thread frees it. */
             CancelIoEx(w->dir, &ov);
-            DWORD got = 0;
             GetOverlappedResult(w->dir, &ov, &got, TRUE);
             break;
         }
-        if (r != WAIT_OBJECT_0) {
-            watch_fail(w, GetLastError());
-            break;
-        }
-        DWORD got = 0;
-        if (!GetOverlappedResult(w->dir, &ov, &got, FALSE)) {
-            watch_fail(w, GetLastError());
-            break;
-        }
+        if (!GetOverlappedResult(w->dir, &ov, &got, FALSE)) error = GetLastError();
+        /* Windows could not keep up, and says so in one of two ways. The watch
+         * itself goes on. */
+        int lost = (error == ERROR_SUCCESS && got == 0) || error == ERROR_NOTIFY_ENUM_DIR;
+        if (lost) { error = ERROR_SUCCESS; got = 0; }
+        const char *filled = buf[turn];
+        turn = !turn;
+        ResetEvent(ov.hEvent);
+        if (error == ERROR_SUCCESS &&
+            !ReadDirectoryChangesW(w->dir, buf[turn], size, w->recursive, filter, NULL, &ov, NULL)) error = GetLastError();
 
         EnterCriticalSection(&w->lock);
-        if (got == 0) {
-            /* The OS buffer overflowed: changes happened that it could not
-             * describe. Say so rather than pretending nothing did. */
-            w->dropped++;
-        } else {
-            size_t off = 0;
-            const size_t header = offsetof(FILE_NOTIFY_INFORMATION, FileName);
-            while (off + header <= (size_t)got) {
-                char *p = buf + off;
-                FILE_NOTIFY_INFORMATION *fni = (FILE_NOTIFY_INFORMATION *)p;
-                if ((fni->FileNameLength & 1u) != 0 ||
-                    (size_t)fni->FileNameLength > (size_t)got - off - header) {
-                    w->failed = 1; w->error = ERROR_INVALID_DATA;
-                    break;
-                }
-                int wlen = (int)(fni->FileNameLength / sizeof(WCHAR));
-                if (wlen > 0) {
-                    /* Strict conversion (wintext.h): a name that cannot be
-                     * represented is counted as dropped, never renamed to
-                     * U+FFFD or silently skipped. */
-                    char *u8 = mt_wide_to_utf8(fni->FileName, wlen);
-                    if (u8 == NULL) {
-                        w->dropped++;
-                    } else {
-                        for (char *c = u8; *c; c++) { if (*c == '\\') *c = '/'; }
-                        watch_push(w, (int)fni->Action, u8);
-                        free(u8);
-                    }
-                }
-                if (fni->NextEntryOffset == 0) break;
-                if ((size_t)fni->NextEntryOffset < header ||
-                    (size_t)fni->NextEntryOffset > (size_t)got - off) {
-                    w->failed = 1; w->error = ERROR_INVALID_DATA;
-                    break;
-                }
-                off += fni->NextEntryOffset;
-            }
+        if (lost) w->dropped++;
+        if (got > 0 && !watch_records(w, filled, got) && error == ERROR_SUCCESS) {
+            error = ERROR_INVALID_DATA;
+            CancelIoEx(w->dir, &ov);
+            GetOverlappedResult(w->dir, &ov, &got, TRUE);
         }
-        if (w->n > 0 || w->dropped > 0 || w->failed) SetEvent(w->dataEv);
-        int failed = w->failed;
+        if (w->n > 0 || w->dropped > 0) SetEvent(w->dataEv);
         LeaveCriticalSection(&w->lock);
-        if (failed) break;
     }
-    CloseHandle(ioEv);
-    free(buf);
+    if (error != ERROR_SUCCESS) {
+        EnterCriticalSection(&w->lock);
+        w->failed = 1;
+        w->error = error;
+        LeaveCriticalSection(&w->lock);
+        SetEvent(w->dataEv);
+    }
+    if (ov.hEvent != NULL) CloseHandle(ov.hEvent);
+    free(buf[0]);
+    free(buf[1]);
     return 0;
 }
 
@@ -2346,6 +2335,69 @@ static Tcl_Obj *watch_event_obj(const char *path, const char *action, const char
     return d;
 }
 
+/* What a batch of events says about one path. */
+typedef struct {
+    const char *name;
+    int before;     /* it was there when the batch began */
+    int present;    /* it is there at the end */
+    size_t source;  /* the path that was renamed to it last, or NO_PATH */
+    int moved;      /* another path's row says where it went */
+} wpath;
+#define NO_PATH ((size_t)-1)
+
+/* Add one row per path, in the order in which the paths first occur: what
+ * became of it, whatever happened in between. A file that is deleted and made
+ * again, as many programs save, is there: `modified`. */
+static void watch_summary(Tcl_Obj *out, const wevent *ev, size_t n) {
+    Tcl_HashTable index;
+    wpath *paths = (wpath *)Tcl_Alloc((n + 1) * sizeof(*paths));
+    size_t count = 0, renamed = NO_PATH; /* the path whose new name comes next */
+    Tcl_InitHashTable(&index, TCL_STRING_KEYS);
+    for (size_t i = 0; i < n; i++) {
+        int fresh, action = ev[i].action;
+        Tcl_HashEntry *entry = Tcl_CreateHashEntry(&index, ev[i].path, &fresh);
+        if (fresh) {
+            paths[count] = (wpath){ .name = ev[i].path, .source = NO_PATH,
+                                    .before = action != FILE_ACTION_ADDED && action != FILE_ACTION_RENAMED_NEW_NAME };
+            Tcl_SetHashValue(entry, (void *)count++);
+        }
+        size_t at = (size_t)Tcl_GetHashValue(entry);
+        wpath *p = &paths[at];
+        size_t origin = p->source != NO_PATH ? p->source : at; /* of what has this name just now */
+        p->present = action != FILE_ACTION_REMOVED && action != FILE_ACTION_RENAMED_OLD_NAME;
+        if (action != FILE_ACTION_MODIFIED) p->source = NO_PATH;
+        if (action == FILE_ACTION_RENAMED_OLD_NAME) renamed = origin;
+        if (action == FILE_ACTION_RENAMED_NEW_NAME) { p->source = renamed; renamed = NO_PATH; }
+    }
+    Tcl_DeleteHashTable(&index);
+    /* A rename is one row when the old name was known and is gone, and the new
+     * one was not there before. In every other case the two names have a row each. */
+    for (size_t i = 0; i < count; i++) {
+        wpath *p = &paths[i];
+        wpath *source = p->source != NO_PATH ? &paths[p->source] : NULL;
+        if (!p->present || p->before || source == NULL || !source->before || source->present) p->source = NO_PATH;
+        else source->moved = 1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const wpath *p = &paths[i];
+        if (p->moved) continue;
+        Tcl_ListObjAppendElement(NULL, out, watch_event_obj(p->name,
+            !p->present ? "removed" : p->before ? "modified" : p->source != NO_PATH ? "renamed" : "added",
+            p->source != NO_PATH ? paths[p->source].name : NULL));
+    }
+    Tcl_Free(paths);
+}
+
+/* Why a directory cannot be watched, as a code. Only Windows' word that it does
+ * not exist is `notfound`. */
+static int watch_open_error(Tcl_Interp *interp, const char *dir, DWORD error) {
+    const char *code = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? "notfound"
+                       : error == ERROR_ACCESS_DENIED ? "denied" : "oserror";
+    return mt_errorf(interp, "WATCH", code, "cannot watch \"%s\": %s (Windows error %lu)", dir,
+                     code[0] == 'n' ? "there is no such directory"
+                     : code[0] == 'd' ? "no access to it" : "it cannot be opened", (unsigned long)error);
+}
+
 static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     proc_ctx *ctx = (proc_ctx *)cd;
     static const char *const subs[] = { "start", "read", "close", "list", "info", NULL };
@@ -2354,29 +2406,26 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     if (objc < 2) {
         return mt_error(interp, "WATCH", "usage", "watch subcommand ?arg ...?");
     }
-    if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
+    if (Tcl_GetIndexFromObj(NULL, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
         return mt_errorf(interp, "WATCH", "usage", "unknown subcommand \"%s\": expected start, read, close, list or info", Tcl_GetString(objv[1]));
 
     if (idx == START) {
         if (objc != 3 && objc != 4)
             return mt_error(interp, "WATCH", "usage", "watch start dir ?-recursive?");
-        const char *dir = Tcl_GetString(objv[2]);
-        int recursive = 0;
-        for (int i = 3; i < objc; i++) {
-            const char *a = Tcl_GetString(objv[i]);
-            if (strcmp(a, "-recursive") == 0) { recursive = 1; }
-            else return mt_errorf(interp, "WATCH", "usage", "unknown option \"%s\": expected -recursive", a);
-        }
-        wchar_t *wdir = mt_utf8_to_wide(dir);
-        if (wdir == NULL) return mt_error(interp, "WATCH", "badvalue", "bad directory name");
+        int recursive = objc == 4;
+        if (recursive && strcmp(Tcl_GetString(objv[3]), "-recursive") != 0)
+            return mt_errorf(interp, "WATCH", "usage", "unknown option \"%s\": expected -recursive", Tcl_GetString(objv[3]));
+        const char *dir = text_of(objv[2]);
+        wchar_t *wdir = dir != NULL && dir[0] != '\0' ? wj_long_path(dir) : NULL;
+        if (wdir == NULL)
+            return mt_errorf(interp, "WATCH", "badvalue", "bad directory name \"%s\"", Tcl_GetString(objv[2]));
         HANDLE h = CreateFileW(wdir, FILE_LIST_DIRECTORY,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+        DWORD error = GetLastError();
         free(wdir);
-        if (h == INVALID_HANDLE_VALUE) {
-            return mt_error(interp, "WATCH", "notfound", "cannot open directory to watch");
-        }
+        if (h == INVALID_HANDLE_VALUE) return watch_open_error(interp, dir, error);
         watch_t *w = (watch_t *)calloc(1, sizeof(*w));
         if (w == NULL) { CloseHandle(h); return mt_error(interp, "WATCH", "oserror", "out of memory"); }
         w->dir = h;
@@ -2400,8 +2449,13 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         }
         /* Do not hand back a token until the watch is actually recording. */
         if (WaitForSingleObject(w->readyEv, 5000) != WAIT_OBJECT_0 || !w->armed) {
+            error = w->error;
             watch_free(ctx, w);
-            return mt_error(interp, "WATCH", "oserror", "cannot arm directory watch");
+            /* A file can be opened like a directory, but not watched. */
+            return error == ERROR_INVALID_PARAMETER
+                       ? mt_errorf(interp, "WATCH", "badvalue", "cannot watch \"%s\": it is a file, not a directory", dir)
+                       : mt_errorf(interp, "WATCH", "oserror", "cannot watch \"%s\": Windows reports no changes for it (Windows error %lu)",
+                                   dir, (unsigned long)error);
         }
         Tcl_SetObjResult(interp, Tcl_NewStringObj(w->token, -1));
         return TCL_OK;
@@ -2464,7 +2518,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         }
         if (strcmp(a, "-timeout") == 0) {
             if (saw_timeout) return mt_error(interp, "WATCH", "usage", "duplicate -timeout option");
-            if (i + 1 >= objc) return mt_error(interp, "WATCH", "usage", "option needs a value");
+            if (i + 1 >= objc) return mt_error(interp, "WATCH", "usage", "option -timeout needs a value");
             tmo = wait_duration(interp, "WATCH", "-timeout", objv[++i]);
             if (tmo < 0) return TCL_ERROR;
             saw_timeout = 1;
@@ -2472,30 +2526,32 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         }
         return mt_errorf(interp, "WATCH", "usage", "unknown option \"%s\": expected -raw or -timeout", a);
     }
-    if (tmo > 0) {
-        EnterCriticalSection(&w->lock);
-        int have = (w->n > 0 || w->dropped > 0);
-        LeaveCriticalSection(&w->lock);
-        if (!have) {
-            DWORD wr = WaitForSingleObject(w->dataEv, (DWORD)tmo);
-            if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
-                return mt_error(interp, "WATCH", "oserror", "waiting for watch events failed");
-        }
-    }
+    DWORD wr = WaitForSingleObject(w->dataEv, (DWORD)tmo);
+    if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
+        return mt_error(interp, "WATCH", "oserror", "waiting for watch events failed");
 
     EnterCriticalSection(&w->lock);
-    if (w->failed) {
+    if (!raw && !w->failed && w->n > 0 && w->ev[w->n - 1].action == FILE_ACTION_RENAMED_OLD_NAME) {
+        /* Windows reports a rename as two changes. The second is on its way. */
+        ResetEvent(w->dataEv);
+        LeaveCriticalSection(&w->lock);
+        (void)WaitForSingleObject(w->dataEv, 250);
+        EnterCriticalSection(&w->lock);
+    }
+    /* What arrived before a failure is still told; the failure comes with the
+     * next read. */
+    if (w->failed && w->n == 0 && w->dropped == 0) {
         DWORD watch_error = w->error;
         LeaveCriticalSection(&w->lock);
-        char msg[96];
-        snprintf(msg, sizeof msg, "directory watch failed (error %lu)", (unsigned long)watch_error);
-        return mt_error(interp, "WATCH", "oserror", msg);
+        return mt_errorf(interp, "WATCH", "oserror", "the watch of \"%s\" ended: Windows error %lu%s", w->dir_path,
+                         (unsigned long)watch_error,
+                         watch_error == ERROR_ACCESS_DENIED ? ", the directory was deleted or access to it withdrawn" : "");
     }
     size_t n = w->n;
     wevent *ev = w->ev;
     int dropped = w->dropped;
-    w->ev = NULL; w->n = 0; w->cap = 0; w->dropped = 0;
-    ResetEvent(w->dataEv);
+    w->ev = NULL; w->n = 0; w->cap = 0; w->bytes = 0; w->dropped = 0;
+    if (!w->failed) ResetEvent(w->dataEv);
     LeaveCriticalSection(&w->lock);
 
     Tcl_Obj *out = Tcl_NewListObj(0, NULL);
@@ -2510,41 +2566,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
                 watch_event_obj(ev[i].path, watch_action_name(ev[i].action), NULL));
         }
     } else {
-        /* Coalesce deterministically per read batch. Action precedence is
-         * removed, added, renamed, then modified. */
-        for (size_t i = 0; i < n; i++) {
-            if (ev[i].action != FILE_ACTION_RENAMED_OLD_NAME || ev[i].done) continue;
-            for (size_t j = i + 1; j < n; j++) {
-                if (!ev[j].done && ev[j].action == FILE_ACTION_RENAMED_NEW_NAME) {
-                    ev[j].from = ev[i].path;   /* borrowed; freed with ev[i] */
-                    ev[i].done = 1;
-                    break;
-                }
-            }
-        }
-        for (size_t i = 0; i < n; i++) {
-            if (ev[i].done || ev[i].path == NULL) continue;
-            const char *path = ev[i].path;
-            int removed = 0, added = 0, renamed = 0;
-            const char *from = NULL;
-            for (size_t j = i; j < n; j++) {
-                if (ev[j].done || ev[j].path == NULL || strcmp(ev[j].path, path) != 0) continue;
-                switch (ev[j].action) {
-                    /* These are monotonic observations. Clearing the opposite
-                     * flag made the last of removed/added win, so an identical
-                     * batch could violate the documented precedence solely
-                     * because Windows reported its lower-priority event later. */
-                    case FILE_ACTION_REMOVED:          removed = 1; break;
-                    case FILE_ACTION_ADDED:            added = 1; break;
-                    case FILE_ACTION_RENAMED_NEW_NAME: renamed = 1; if (ev[j].from) from = ev[j].from; break;
-                    default: break;
-                }
-                if (j != i) ev[j].done = 1;
-            }
-            const char *act = removed ? "removed" : added ? "added"
-                            : renamed ? "renamed" : watch_action_name(ev[i].action);
-            Tcl_ListObjAppendElement(interp, out, watch_event_obj(path, act, from));
-        }
+        watch_summary(out, ev, n);
     }
     for (size_t i = 0; i < n; i++) free(ev[i].path);
     free(ev);

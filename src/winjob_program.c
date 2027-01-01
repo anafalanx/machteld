@@ -107,11 +107,37 @@ static wchar_t *lengthened(wchar_t *full) {
     return out;
 }
 
-wchar_t *wj_long_path(const char *path) {
+static wchar_t *full_of(const char *path) {
     wchar_t *wide = mt_utf8_to_wide(path);
     wchar_t *full = wide != NULL ? full_path(wide) : NULL;
     free(wide);
-    return lengthened(full);
+    return full;
+}
+
+wchar_t *wj_long_path(const char *path) {
+    return lengthened(full_of(path));
+}
+
+wchar_t *wj_short_path(const char *path, size_t limit) {
+    wchar_t *full = full_of(path);
+    if (full == NULL || wcslen(full) <= limit) return full;
+    full = lengthened(full);
+    DWORD room = full != NULL ? GetShortPathNameW(full, NULL, 0) : 0;
+    wchar_t *brief = room > 0 ? (wchar_t *)malloc((size_t)room * sizeof(wchar_t)) : NULL;
+    DWORD used = brief != NULL ? GetShortPathNameW(full, brief, room) : 0;
+    free(full);
+    if (used > 0 && used < room) {
+        /* Back from \\?\C:\ to C:\, and from \\?\UNC\server to \\server. */
+        int share = wcsncmp(brief, L"\\\\?\\UNC\\", 8) == 0;
+        size_t skip = share ? 6 : wcsncmp(brief, L"\\\\?\\", 4) == 0 ? 4 : 0;
+        if (share) brief[6] = L'\\';
+        if (used - skip <= limit) {
+            wmemmove(brief, brief + skip, used - skip + 1);
+            return brief;
+        }
+    }
+    free(brief);
+    return NULL;
 }
 
 /* `path` as it looks from the folder `base`, an absolute path. */

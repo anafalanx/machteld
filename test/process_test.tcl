@@ -254,6 +254,36 @@ check "the message names the program and where it was looked for" [expr {
     $message eq {no program "no-such-program" in the folders of PATH} &&
     $pathMessage eq {no program "./no-such-program"}}]
 
+# Paths beyond 260 characters: a folder to run in, and a program and a script in
+# such a folder. Windows starts a process there, and cmd opens a script, only by
+# a short name. A volume may keep none; then the error has to say what is wrong.
+set long [file join $WORK [string repeat a 120] [string repeat b 120] [string repeat c 60]]
+file mkdir $long
+file copy $FIXTURE [file join $long tool.exe]
+foreach {path text} [list [file join $long script.cmd] "@echo script %1" [file join $WORK touch.tcl] "package require machteld\nclose \[open here.txt w\]"] {
+    set channel [open $path w]
+    puts $channel $text
+    close $channel
+}
+set has_short_names [expr {[string length [file attributes $long -shortname]] < 240}]
+foreach {label script answer} {
+    "a program runs in a folder with a long path"
+    {run -dir $long -- $MT [file join $WORK touch.tcl]; file exists [file join $long here.txt]} 1
+    "a script with a long path runs"
+    {string trim [dict get [run -- [file join $long script.cmd] {a & b}] out]} {script "a & b"}
+} {
+    set failed [catch $script result options]
+    check $label [expr {$has_short_names ? $result eq $answer : $failed &&
+        [dict get $options -errorcode] eq {MACHTELD RUN launch} && [string match "*Windows error 206*" $result]}]
+}
+check "a program with a long path runs" [expr {[dict get [run -- [file join $long tool.exe] exit 7] exit] == 7}]
+foreach folder [list [file join $WORK missing] [file join $long missing]] {
+    set failed [catch {run -dir $folder -- $FIXTURE ok x} message options]
+    check "a missing folder of [string length $folder] characters is named in the error" [expr {
+        $failed && [dict get $options -errorcode] eq {MACHTELD RUN launch} &&
+        [string first "in \"$folder\": Windows error 267" $message] > 0}]
+}
+
 # A caller-supplied Unicode environment block must preserve unrelated inherited
 # entries, replace names case-insensitively, and sort the complete merged block
 # in Windows' case-insensitive ordinal order. The fixture validates every entry

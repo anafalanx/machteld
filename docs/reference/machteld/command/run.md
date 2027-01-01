@@ -35,7 +35,11 @@ Use `--` when `command` or one of its arguments could be read as an option.
 - `-cpu duration` sets the per-process cumulative user-mode CPU-time limit.
   Omitted or `0ms` means no limit; a bare `0` is not a duration. This is not
   elapsed time, a CPU percentage, or an aggregate tree limit.
-- `-dir path` selects the working directory; the default is inherited.
+- `-dir path` selects the working directory; the default is inherited. Windows
+  starts no process in a directory whose path has more than 258 characters.
+  Such a one is given to the child by its short name (`C:\LONGNA~1\...`), which
+  most volumes keep. Where there is none, the call fails with
+  `{MACHTELD RUN launch}`.
 - `-env dict` overlays environment names and values on the inherited
   environment. Names compare case-insensitively on Windows, so `Path` and
   `PATH` in one dictionary are an error. A value, and the environment as a whole,
@@ -100,7 +104,8 @@ does.
 
 A `.bat` or `.cmd` file is run by `cmd.exe`, with every argument quoted so that
 its characters stay text. An argument with a line break cannot be passed to one
-and is refused.
+and is refused. A program may have a path of any length. A batch file with one
+of 260 characters or more is given to `cmd.exe` by its short name.
 
 ## Results
 
