@@ -220,6 +220,44 @@ RaiseException 0xC0000005 1 0 NULL}
         ([dict get $seen exit] & 0xffffffff) == 0xC0000005 &&
         [regexp -nocase {^fault 0xC0000005 in native code at [A-Z]:\\.*\\KERNELBASE\.dll\+0x[0-9a-f]+\n$} [dict get $seen err]] &&
         [string first "\n[dict get $seen err]\n" [dict get $seen log]] > 0}] $seen
+    # Windows ends a process with a damaged heap past the handler for all other
+    # faults. A heap of its own, so that no other block takes the freed place.
+    writeText [file join $work heap.tcl] {package require machteld
+package require cffi
+cffi::Wrapper create kernel kernel32.dll
+kernel function HeapCreate {pointer unsafe} {options uint initial ulonglong maximum ulonglong}
+kernel function HeapAlloc {pointer unsafe} {heap {pointer unsafe} flags uint size ulonglong}
+kernel function HeapFree int {heap {pointer unsafe} flags uint block {pointer unsafe}}
+set heap [HeapCreate 0 0 0]
+set block [HeapAlloc $heap 0 100]
+foreach time {once twice} {HeapFree $heap 0 $block}
+exit 3}
+    set seen [ran {} $exe heap.tcl]
+    check "a block that is freed twice is told and logged like any other fault" [expr {
+        ([dict get $seen exit] & 0xffffffff) == 0xC0000374 &&
+        [regexp -nocase {^fault 0xC0000374 in native code at [A-Z]:\\.*\\ntdll\.dll\+0x[0-9a-f]+\n$} [dict get $seen err]] &&
+        [string first "\n[dict get $seen err]\n" [dict get $seen log]] > 0}] $seen
+    # Code that writes past a block can leave the host without its heap, and
+    # without the environment, which Windows keeps there. This takes them away.
+    writeText [file join $work bereft.tcl] {package require machteld
+package require cffi
+cffi::Wrapper create kernel kernel32.dll
+cffi::Wrapper create nt ntdll.dll
+kernel stdcall RaiseException void {code uint flags uint count uint arguments {pointer unsafe nullok}}
+nt function RtlGetCurrentPeb ulonglong {}
+nt function RtlFillMemory void {to ulonglong size ulonglong byte uchar}
+set heapPointer [expr {[RtlGetCurrentPeb] + 0x30}]
+switch [lindex $argv 0] {
+    environment {unset -nocomplain env(LOCALAPPDATA) env(TEMP)}
+    heap {RtlFillMemory $heapPointer 8 0}
+}
+RaiseException 0xC0000005 1 0 NULL}
+    foreach lost {environment heap} {
+        set seen [ran {} $exe bereft.tcl $lost]
+        check "a fault is logged when the $lost of the process is lost" [expr {
+            ([dict get $seen exit] & 0xffffffff) == 0xC0000005 && [string match "fault 0xC0000005 *\n" [dict get $seen err]] &&
+            [string first "\n[dict get $seen err]\n" [dict get $seen log]] > 0}] $seen
+    }
     set seen [ran {} $fixture error-mode]
     check "a child inherits that Windows shows no error windows" [expr {([string trim [dict get $seen out]] & 3) == 3}] $seen
 
@@ -235,12 +273,13 @@ RaiseException 0xC0000005 1 0 NULL}
     check "an older Windows gets that line in a box" [expr {[oneBox $seen $name $older] && [dict get $seen exit] == 1}] $seen
     set environment [lrange $environment 0 1]
 
-    # A full log moves aside. It never grows without end.
+    # A full log moves aside, so that it never grows without end. It takes the
+    # message along, and the box names that file.
     writeText $log [string repeat "an old entry\n" 90000]
-    set result [run -timeout 90s -dir $work -env $environment -- $fixture start null $exe missing.tcl]
+    set result [run -timeout 90s -dir $work -env $environment -- $fixture start shortcut $exe missing.tcl]
     check "a log of more than one MiB makes room for a new one" [expr {
-        [file size $log] < 1000 && [string match "*\n$missing\n*" [readText $log]] &&
-        [file size $log.old] > 1048576}]
+        ![file exists $log] && [string match "an old entry\n*\n$missing\n*" [readText $log.old]] &&
+        (!$screen || [string match "*[string map {\\ \\\\} [file nativename $log]].old\n*" [text [dict get $result out]]])}] $result
 
     # A wrapped program fails in the same way, under its own name.
     set wrapped [file join $work Planner.exe]

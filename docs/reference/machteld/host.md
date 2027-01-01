@@ -54,8 +54,9 @@ the process with the number that Windows gives it, such as `0xC0000005`.
 Messages go to the error stream. They name the program and the reason.
 
 When nobody can read that stream, the message goes to
-`%LOCALAPPDATA%\Machteld\errors.log` instead. That is so for a program started
-from Explorer or a shortcut, whose error stream does not exist, and for one that
+`%LOCALAPPDATA%\Machteld\errors.log` instead, or to the same place in `%TEMP%`
+when that folder cannot be written. That is so for a program started from
+Explorer or a shortcut, whose error stream does not exist, and for one that
 writes to the null device. A log of more than 1 MiB is kept as `errors.log.old`
 and a new one begins.
 
@@ -77,11 +78,20 @@ they hand their own on.
 When Tcl itself cannot go on it calls this a panic. So does Machteld when a C
 library gives up with a failed assertion or `abort()`. The host then writes the
 message and, where it can still be read, the Tcl stack to the error stream and
-to the log and ends at once. It runs no exit handler. For a fault in native code
-it writes the number and the place, without a Tcl stack. Windows' own error
-windows are off for the host and for everything it starts, unless a child turns
-them on again. Windows then keeps no record of such a crash, and the log is the
-only one.
+to the log and ends at once. It runs no exit handler.
+
+For a fault in native code it writes the number and the place, without a Tcl
+stack. `0xC0000005` means that the code reached for memory that is not there.
+`0xC0000374` means that it damaged the heap, for example by freeing a block
+twice or by writing past its end. Windows notices that only later, so the place
+does not tell who did it.
+
+Windows' own error windows are off for the host and for everything it starts,
+unless a child turns them on again. Windows then keeps no record of a crash, and
+the log is the only one. A fail-fast leaves nothing but its exit code,
+`0xC0000409` or `0xC0000602`. Windows then ends the process past every handler:
+when a library asks for it, when the stack is damaged, and now and then for a
+damaged heap.
 
 Machteld needs Windows 11 24H2 or Windows Server 2025, both build 26100, or
 newer. On an older Windows it says so and ends with code 1.

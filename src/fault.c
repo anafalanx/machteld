@@ -5,13 +5,14 @@
  * happened: on the error stream, and in a log file when nobody can read that.
  *
  * Running out of memory is the usual cause, and then the thread's stack cannot
- * grow. So all text is composed in static storage, and a message is out before
- * anything here allocates. */
+ * grow. A damaged heap is another. So all text is composed in static storage,
+ * and the message is out and in the log before anything here takes memory. */
 #undef USE_TCL_STUBS
 #include "machteld.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winternl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -25,7 +26,9 @@
 
 static char text[TEXT_MAX];      /* UTF-8, as it is written to a file or pipe */
 static WCHAR wide[TEXT_MAX];     /* the same for a console or a message box */
+static WCHAR log_folders[2][PATH_UNITS];
 static WCHAR log_path[PATH_UNITS];
+static typeof(NtCreateFile) *create_file;   /* what CreateFileW calls */
 static DWORD error_type;         /* what the error stream was at the start */
 static BY_HANDLE_FILE_INFORMATION error_file;
 static void *reserve;            /* given back when memory has run out */
@@ -89,38 +92,66 @@ error_stream_is_read(void)
     return error_type == FILE_TYPE_DISK || error_type == FILE_TYPE_PIPE;
 }
 
-/* The log in the folder that a variable names. A full one moves aside and
- * replaces the one before it. */
-static HANDLE
-open_log(const WCHAR *variable)
+/* The log goes into the first of two folders that can be written. They are
+ * looked up at the start: Windows keeps the environment on the heap, and after
+ * a fault that is often damaged. */
+static void
+find_log_folders(void)
 {
-    static WCHAR older[PATH_UNITS + 8];
-    WIN32_FILE_ATTRIBUTE_DATA facts;
-    DWORD length = GetEnvironmentVariableW(variable, log_path, PATH_UNITS);
-    if (length == 0 || length >= PATH_UNITS - 32) return INVALID_HANDLE_VALUE;
-    wcscpy(log_path + length, L"\\Machteld");
-    (void)CreateDirectoryW(log_path, NULL);
-    wcscat(log_path, L"\\errors.log");
-    if (GetFileAttributesExW(log_path, GetFileExInfoStandard, &facts) &&
-            (facts.nFileSizeHigh != 0 || facts.nFileSizeLow > LOG_BYTES_MAX)) {
-        wcscpy(older, log_path);
-        wcscat(older, L".old");
-        (void)MoveFileExW(log_path, older, MOVEFILE_REPLACE_EXISTING);
+    static const WCHAR *const variables[] = {L"LOCALAPPDATA", L"TEMP"};
+    WCHAR path[PATH_UNITS];
+    for (int i = 0; i < 2; i++) {
+        DWORD length = GetEnvironmentVariableW(variables[i], path, PATH_UNITS);
+        if (length == 0 || length >= PATH_UNITS - 32) continue;
+        wcscat(path, L"\\Machteld");
+        length = GetFullPathNameW(path, PATH_UNITS, log_folders[i], NULL);
+        if (length >= PATH_UNITS - 32) log_folders[i][0] = L'\0';
     }
-    return CreateFileW(log_path, FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
-/* Returns the log's path, or NULL when nothing could be written. One write per
- * entry, because several processes may fail at the same moment. */
+/* Opens a file or a folder and makes it when it is not there. CreateFileW would
+ * first copy the path to the heap. The call below it takes the path from where
+ * it is, in the spelling of the kernel. */
+static HANDLE
+open_path(const WCHAR *path, ACCESS_MASK access, ULONG kind)
+{
+    static WCHAR name[PATH_UNITS + 8];
+    int share = path[0] == L'\\';
+    wcscpy(name, share ? L"\\??\\UNC" : L"\\??\\");
+    wcscat(name, path + share);
+    USHORT bytes = (USHORT)(wcslen(name) * sizeof *name);
+    UNICODE_STRING counted = {bytes, bytes, name};
+    OBJECT_ATTRIBUTES object = {.Length = sizeof object, .ObjectName = &counted,
+        .Attributes = OBJ_CASE_INSENSITIVE};
+    IO_STATUS_BLOCK status;
+    HANDLE file;
+    return create_file(&file, access | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &object, &status,
+        NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN_IF, kind | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0) >= 0 ? file : INVALID_HANDLE_VALUE;
+}
+
+static HANDLE
+open_log(const WCHAR *folder)
+{
+    if (folder[0] == L'\0') return INVALID_HANDLE_VALUE;
+    HANDLE parent = open_path(folder, 0, FILE_DIRECTORY_FILE);
+    if (parent == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    CloseHandle(parent);
+    wcscpy(log_path, folder);
+    wcscat(log_path, L"\\errors.log");
+    return open_path(log_path, FILE_APPEND_DATA, FILE_NON_DIRECTORY_FILE);
+}
+
+/* Returns where the message is now, or NULL when it could not be written. One
+ * write per entry, because several processes may fail at the same moment. */
 static const WCHAR *
 write_log(const char *message)
 {
+    static WCHAR older[PATH_UNITS];
     static char entry[TEXT_MAX + 4096];
     static char image[PATH_UNITS * 3];
-    HANDLE log = open_log(L"LOCALAPPDATA");
-    if (log == INVALID_HANDLE_VALUE) log = open_log(L"TEMP");
+    HANDLE log = open_log(log_folders[0]);
+    if (log == INVALID_HANDLE_VALUE) log = open_log(log_folders[1]);
     if (log == INVALID_HANDLE_VALUE) return NULL;
 
     if (GetModuleFileNameW(NULL, wide, PATH_UNITS) == 0 ||
@@ -137,8 +168,17 @@ write_log(const char *message)
     if (bytes >= (int)sizeof entry) bytes = (int)sizeof entry - 1;
     DWORD count = 0;
     BOOL written = bytes > 0 && WriteFile(log, entry, (DWORD)bytes, &count, NULL);
+    LARGE_INTEGER size;
+    BOOL full = GetFileSizeEx(log, &size) && size.QuadPart > LOG_BYTES_MAX;
     CloseHandle(log);
-    return written ? log_path : NULL;
+    if (!written) return NULL;
+    if (!full) return log_path;
+
+    /* A full log replaces the one before it, and the next message begins a new
+     * one. This comes last, because it needs the heap. */
+    wcscpy(older, log_path);
+    wcscat(older, L".old");
+    return MoveFileExW(log_path, older, MOVEFILE_REPLACE_EXISTING) ? older : log_path;
 }
 
 /* A box waits for a person, so it is shown only where one started the program
@@ -344,23 +384,36 @@ native_fault(EXCEPTION_POINTERS *fault)
     end_process(code);
 }
 
+/* When Windows finds the heap damaged, it ends the process without calling the
+ * handler for unhandled faults. Only a vectored handler hears of it, and that
+ * one is called for every exception, also for those that somebody handles. */
+static LONG WINAPI
+damaged_heap(EXCEPTION_POINTERS *fault)
+{
+    return fault->ExceptionRecord->ExceptionCode == STATUS_HEAP_CORRUPTION ?
+        native_fault(fault) : EXCEPTION_CONTINUE_SEARCH;
+}
+
 void
 Machteld_ContainFaults(void)
 {
     SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     error_type = GetFileType(GetStdHandle(STD_ERROR_HANDLE));
     (void)GetFileInformationByHandle(GetStdHandle(STD_ERROR_HANDLE), &error_file);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    create_file = (typeof(create_file))(void (*)(void))GetProcAddress(ntdll, "NtCreateFile");
+    find_log_folders();
     reserve = VirtualAlloc(NULL, 256 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     /* Room for native_fault when the stack itself has overflowed. */
     ULONG stack = 32 * 1024;
     (void)SetThreadStackGuarantee(&stack);
     (void)SetUnhandledExceptionFilter(native_fault);
+    (void)AddVectoredExceptionHandler(1, damaged_heap);
     (void)signal(SIGABRT, aborted);
 
     typedef LONG (WINAPI *version_proc)(OSVERSIONINFOW *);
     OSVERSIONINFOW version = {.dwOSVersionInfoSize = sizeof version};
-    version_proc get_version = (version_proc)(void (*)(void))GetProcAddress(
-        GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    version_proc get_version = (version_proc)(void (*)(void))GetProcAddress(ntdll, "RtlGetVersion");
     if (get_version != NULL && get_version(&version) == 0 &&
             version.dwBuildNumber < WINDOWS_FLOOR) {
         Machteld_Refuse(1, L"Machteld %hs needs Windows 11 24H2 or Windows Server 2025 (build %d)"
