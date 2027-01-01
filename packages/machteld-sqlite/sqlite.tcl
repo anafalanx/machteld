@@ -1,4 +1,4 @@
-package require machteld 30-
+package require machteld
 package require sqlite3
 
 namespace eval ::machteld::sqlite {}
