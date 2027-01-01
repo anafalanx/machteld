@@ -1,19 +1,14 @@
-/* http.c -- `http get|post`: an HTTPS-capable client, over Windows' own stack.
+/* http.c -- `http get|post|stream`: an HTTPS-capable client, over Windows' own stack.
  *
  * WHY THIS IS NOT A TLS IMPLEMENTATION. The obvious way to reach https from Tcl
  * is `package require tls` over a stacked channel -- a TLS record layer, a
  * handshake state machine, buffer management and renegotiation, roughly a
- * thousand lines of subtle C. This project has just finished paying for a
- * hand-written reparse-payload parser whose bounds check was twelve bytes short
- * and which segfaulted under a proof-of-concept; writing a crypto transport by
- * hand, in the same language, in the same month, would be learning nothing.
- *
- * WinHTTP is Windows' own HTTP client and it already contains all of it:
- * certificate chain validation against the machine's trust store, TLS version
- * negotiation, redirects, proxy discovery, chunked transfer decoding,
- * keep-alive and authentication. It is serviced by Windows Update rather than
- * by a rebuild here, which means a TLS advisory is Microsoft's problem and not
- * this exe's. The OS ships the hard part, so use it.
+ * thousand lines of subtle C. WinHTTP is Windows' own HTTP client and already
+ * contains all of it: certificate chain validation against the machine's trust
+ * store, TLS version negotiation, proxy discovery, chunked transfer decoding
+ * and keep-alive. It is serviced by Windows Update rather than by a rebuild
+ * here, which means a TLS advisory is Microsoft's problem and not this exe's.
+ * The OS ships the hard part, so use it.
  *
  * WHAT THIS COSTS, said plainly rather than discovered later: `package require
  * tls` still fails, so Tcl code written against the `http`+`tls` idiom does not
@@ -23,6 +18,15 @@
  * NO `-insecure`. There is no option to skip certificate validation. Every such
  * flag is eventually left on in something that matters, and a caller who really
  * needs an unverified endpoint has `run -- curl` and has to say so out loud.
+ *
+ * WHAT WinHTTP IS NOT LEFT TO DECIDE. By itself it follows a redirect with every
+ * header the caller gave, to whatever host the server names, and it answers a
+ * request for a Windows sign-in from servers it takes for local ones. Both hand
+ * a secret to someone the caller did not choose. So redirects are followed here,
+ * and a sign-in is given only when the caller asks for it.
+ *
+ * This file builds a request and reads an answer's headers. http_stream.c runs
+ * the exchange.
  */
 
 #include "machteld.h"
@@ -33,6 +37,7 @@
 #endif
 
 #include <windows.h>
+#include <shlwapi.h>
 #include "http_internal.h"
 #include <string.h>
 #include <stdlib.h>
@@ -46,78 +51,204 @@
  * body that looks complete is the failure this whole codebase is built to
  * refuse. */
 #define HTTP_MAXBODY_DEFAULT (64u * 1024u * 1024u)
-#define HTTP_READ_CHUNK      65536u
 
-int http_error(Tcl_Interp *interp, const char *code, const char *msg) {
-    Tcl_SetObjResult(interp, Tcl_NewStringObj(msg, -1));
+/* Declarations that MinGW's winhttp.h still lacks. Every supported Windows has
+ * both functions; its import library knows only the first. They take and give
+ * header bytes as they are, where the older functions convert them with the
+ * code page of the PC. */
+typedef struct {
+    union { const wchar_t *wide; const char *bytes; } name;
+    union { const wchar_t *wide; const char *bytes; } value;
+} HttpHeader;
+WINHTTPAPI DWORD WINAPI WinHttpAddRequestHeadersEx(HINTERNET request, DWORD modifiers,
+    ULONGLONG flags, ULONGLONG extra, DWORD count, HttpHeader *headers);
+typedef DWORD (WINAPI *QueryHeadersEx)(HINTERNET request, DWORD level, ULONGLONG flags,
+    UINT codepage, DWORD *index, void *name, void *buffer, DWORD *size,
+    HttpHeader **headers, DWORD *count);
+#ifndef WINHTTP_QUERY_FLAG_WIRE_ENCODING
+#define WINHTTP_QUERY_FLAG_WIRE_ENCODING 0x01000000
+#endif
+#ifndef WINHTTP_AUTOLOGON_SECURITY_LEVEL_PROXY_ONLY
+#define WINHTTP_AUTOLOGON_SECURITY_LEVEL_PROXY_ONLY 3
+#endif
+#ifndef WINHTTP_OPTION_IPV6_FAST_FALLBACK
+#define WINHTTP_OPTION_IPV6_FAST_FALLBACK 140
+#endif
+
+int http_error(Tcl_Interp *interp, const char *code, const char *message) {
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(message, -1));
     Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", code, (char *)NULL);
     return TCL_ERROR;
 }
 
-/* The Win32 code travels with the message for the same reason it does in
- * dirs.c: the message cannot be trapped on, and at this layer it does not
- * discriminate -- a refused connection and a DNS failure both arrive as prose. */
-int http_win_error(Tcl_Interp *interp, const char *code, const char *what, DWORD e) {
-    char buf[256];
-    snprintf(buf, sizeof buf, "%s: win32 %lu", what, (unsigned long)e);
-    Tcl_SetObjResult(interp, Tcl_NewStringObj(buf, -1));
+int http_win_error(Tcl_Interp *interp, const char *what, DWORD error) {
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("%s (Windows error %lu)", what, (unsigned long)error));
+    Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", "oserror", (char *)NULL);
+    return TCL_ERROR;
+}
+
+/* --- why an exchange failed -------------------------------------------------- */
+
+static const struct {
+    DWORD flag;
+    const char *text;
+} certificate_faults[] = {
+    {WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID, "has expired or is not valid yet"},
+    {WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID, "is for another name"},
+    {WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA, "comes from an issuer that this PC does not trust"},
+    {WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED, "has been revoked"},
+    {WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED, "could not be checked for revocation"},
+    {WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE, "is not meant for a server"},
+    {WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT, "is not valid"},
+};
+
+/* A code of its own for every cause that a program can act on. WinHTTP has one
+ * error for "cannot connect"; the socket error behind it tells a server that
+ * refuses from one that cannot be reached. The message names the server only
+ * when the caller did: a redirect's target is text from the network. */
+int http_transport_error(Tcl_Interp *interp, const HttpUrl *url, int redirected,
+                         const HttpFailure *failure) {
+    const char *code = "oserror", *what = "the exchange failed";
+    switch (failure->error) {
+    case ERROR_WINHTTP_TIMEOUT:
+        code = "timeout"; what = "no answer within the -timeout";
+        break;
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+        code = "unknownhost"; what = "the name of the host is not known";
+        break;
+    case ERROR_WINHTTP_CANNOT_CONNECT:
+        if (failure->socket == WSAECONNREFUSED) {
+            code = "refused"; what = "the connection was refused";
+        } else if (failure->socket == WSAETIMEDOUT) {
+            code = "timeout"; what = "the host does not answer";
+        } else {
+            code = "unreachable"; what = "the host cannot be reached";
+        }
+        break;
+    case ERROR_WINHTTP_CONNECTION_ERROR:
+        code = "closed"; what = "the server closed the connection early";
+        break;
+    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE:
+        /* WinHTTP says the same of an answer that breaks off and of one that
+         * is no HTTP at all. */
+        code = "closed"; what = "the server closed the connection early, or its answer is not HTTP";
+        break;
+    case ERROR_WINHTTP_HEADER_COUNT_EXCEEDED:
+    case ERROR_WINHTTP_HEADER_SIZE_OVERFLOW:
+        code = "toobig"; what = "the headers of the answer are too large";
+        break;
+    case ERROR_WINHTTP_SECURE_FAILURE:
+    case ERROR_WINHTTP_SECURE_FAILURE_PROXY:
+    case ERROR_WINHTTP_SECURE_CHANNEL_ERROR:
+    case ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED:
+        code = "tls"; what = "no secure connection could be agreed on";
+        break;
+    }
+    char *host = redirected ? NULL : mt_wide_to_utf8(url->host, -1);
+    Tcl_Obj *message = host != NULL ? Tcl_ObjPrintf("%s:%u: ", host, url->port) :
+        Tcl_NewStringObj("after a redirect: ", -1);
+    free(host);
+    if (strcmp(code, "tls") == 0) {
+        for (size_t i = 0; i < sizeof certificate_faults / sizeof *certificate_faults; i++) {
+            if (failure->certificate & certificate_faults[i].flag) {
+                Tcl_AppendStringsToObj(message, strcmp(code, "tls") == 0 ? "the certificate " : " and ",
+                    certificate_faults[i].text, (char *)NULL);
+                code = "certificate";
+            }
+        }
+    }
+    if (strcmp(code, "certificate") != 0) Tcl_AppendToObj(message, what, -1);
+    Tcl_AppendPrintfToObj(message, " (Windows error %lu)",
+        (unsigned long)(failure->socket != 0 ? failure->socket : failure->error));
+    Tcl_SetObjResult(interp, message);
     Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", code, (char *)NULL);
     return TCL_ERROR;
 }
 
-/* --- the response headers ---------------------------------------------------
+/* --- URLs ---------------------------------------------------------------------
  *
- * RAW AND COOKED, BOTH. `headers` is a dict with lower-cased names, which is
- * what a caller wants nine times in ten -- and a dict cannot hold `Set-Cookie`
- * twice, so a repeat is joined with ", " as RFC 9110 permits for list-valued
- * fields. That is lossy for `Set-Cookie` specifically, so `rawheaders` carries
- * the original block verbatim and nothing is actually lost. Convenience that
- * silently discards data would be the wrong half of the trade; convenience
- * beside the original is not. */
-static int http_put_header(Tcl_Obj *d, const char *line, size_t len) {
-    const char *colon = memchr(line, ':', len);
-    if (colon == NULL || colon == line) return 1;
-    size_t nlen = (size_t)(colon - line);
-    const char *v = colon + 1;
-    size_t vlen = len - nlen - 1;
-    while (vlen > 0 && (*v == ' ' || *v == '\t')) { v++; vlen--; }
+ * CRACKED WITH WINDOWS' OWN PARSER, not a hand-rolled one: a URL splitter is a
+ * security boundary. Whether two URLs have the same origin is decided on the
+ * same parts that are used to connect. */
 
-    char *name = (char *)malloc(nlen + 1);
-    if (name == NULL) return 0;
-    for (size_t i = 0; i < nlen; i++) {
-        name[i] = (line[i] >= 'A' && line[i] <= 'Z') ? (char)(line[i] - 'A' + 'a') : line[i];
+static wchar_t *wide_copy(const wchar_t *text, size_t length) {
+    wchar_t *copy = malloc((length + 2) * sizeof *copy);   /* room for a "/" in front */
+    if (copy != NULL) {
+        wmemcpy(copy, text, length);
+        copy[length] = L'\0';
     }
-    name[nlen] = '\0';
-
-    Tcl_Obj *key = Tcl_NewStringObj(name, (Tcl_Size)nlen);
-    free(name);
-    Tcl_Obj *prev = NULL;
-    Tcl_DictObjGet(NULL, d, key, &prev);
-    if (prev == NULL) {
-        Tcl_DictObjPut(NULL, d, key, Tcl_NewStringObj(v, (Tcl_Size)vlen));
-    } else {
-        Tcl_Obj *joined = Tcl_DuplicateObj(prev);
-        Tcl_AppendToObj(joined, ", ", 2);
-        Tcl_AppendToObj(joined, v, (Tcl_Size)vlen);
-        Tcl_DictObjPut(NULL, d, key, joined);
-    }
-    /* Replacing a duplicate header retains the dictionary's original key,
-     * not this newly allocated equivalent object. Release either way. */
-    Tcl_BounceRefCount(key);
-    return 1;
+    return copy;
 }
 
-static int http_text_safe(Tcl_Obj *obj, int header_name) {
-    Tcl_Size n;
-    const char *s = Tcl_GetStringFromObj(obj, &n);
-    if (n == 0 && header_name) return 0;
-    for (Tcl_Size i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '\0' || c == '\r' || c == '\n') return 0;
-        if (header_name && (c == ':' || c <= 0x20 || c == 0x7f)) return 0;
-    }
-    return 1;
+void http_url_free(HttpUrl *url) {
+    free(url->text); free(url->host); free(url->path);
+    memset(url, 0, sizeof *url);
 }
+
+int http_url(Tcl_Interp *interp, const wchar_t *text, HttpUrl *url) {
+    memset(url, 0, sizeof *url);
+    size_t length = wcscspn(text, L"#");       /* a fragment is the client's own */
+    url->text = wide_copy(text, length);
+    if (url->text == NULL) return http_error(interp, "oserror", "out of memory");
+    URL_COMPONENTS parts;
+    memset(&parts, 0, sizeof parts);
+    parts.dwStructSize = sizeof parts;
+    parts.dwSchemeLength = parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(url->text, 0, 0, &parts) ||
+            (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS) ||
+            parts.dwHostNameLength == 0 || parts.nPort == 0) {
+        http_url_free(url);
+        return http_error(interp, "badvalue", "expected a URL such as http://host/path or https://host/path");
+    }
+    url->secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
+    url->port = parts.nPort;
+    url->host = wide_copy(parts.lpszHostName, parts.dwHostNameLength);
+    /* Path and query together. An empty path means "/", also before a query. */
+    length = (size_t)parts.dwUrlPathLength + parts.dwExtraInfoLength;
+    url->path = wide_copy(parts.lpszUrlPath, length);
+    if (url->host == NULL || url->path == NULL) {
+        http_url_free(url);
+        return http_error(interp, "oserror", "out of memory");
+    }
+    if (url->path[0] != L'/') {
+        wmemmove(url->path + 1, url->path, length + 1);
+        url->path[0] = L'/';
+    }
+    return TCL_OK;
+}
+
+/* Where a Location leads from here. */
+int http_url_next(Tcl_Interp *interp, const HttpUrl *from, Tcl_Obj *location, HttpUrl *next) {
+    wchar_t *relative = mt_utf8_to_wide(Tcl_GetString(location));
+    DWORD size = (DWORD)((relative != NULL ? wcslen(relative) : 0) + wcslen(from->text) + 32);
+    wchar_t *full = relative != NULL ? malloc(size * sizeof *full) : NULL;
+    int rc = full != NULL && SUCCEEDED(UrlCombineW(from->text, relative, full, &size, 0)) ?
+        http_url(interp, full, next) : TCL_ERROR;
+    free(relative);
+    free(full);
+    return rc;
+}
+
+/* A redirect is a server's word about where to go. What the caller gave is for
+ * the origin it was given for: scheme, host and port. */
+HttpHop http_hop(const HttpUrl *from, const HttpUrl *to, DWORD status, HttpMethod method,
+                 HttpRedirect rule) {
+    /* What browsers do, and servers count on: 303 asks for the result with a
+     * GET, and so do 301 and 302 after a POST. The others repeat the request. */
+    HttpHop hop = {
+        .method = status == 303 || (status < 303 && method == HTTP_POST) ? HTTP_GET : method,
+        .along = rule == REDIRECT_CARRY ||
+            (from->secure == to->secure && from->port == to->port && _wcsicmp(from->host, to->host) == 0)
+    };
+    if (from->secure && !to->secure) {
+        hop.refusal = "the server redirects from https to http";
+    } else if (!hop.along && hop.method != HTTP_GET) {
+        hop.refusal = "the server asks to send the body to another origin; -redirect carry allows that";
+    }
+    return hop;
+}
+
+/* --- options ------------------------------------------------------------------ */
 
 static int http_u64(const char *s, const char **end, unsigned long long *out) {
     if (*s < '0' || *s > '9') return 0;
@@ -133,530 +264,457 @@ static int http_u64(const char *s, const char **end, unsigned long long *out) {
     return 1;
 }
 
-static int http_duration(Tcl_Interp *interp, Tcl_Obj *obj, Tcl_WideInt *out) {
-    if (!http_text_safe(obj, 0)) {
-        return http_error(interp, "badvalue", "-timeout contains NUL or a newline");
-    }
-    const char *end;
-    unsigned long long n, factor;
-    if (!http_u64(Tcl_GetString(obj), &end, &n)) {
-        return http_error(interp, "badvalue", "-timeout takes an integer duration like 30s");
-    }
-    if (strcmp(end, "ms") == 0) factor = 1u;
-    else if (strcmp(end, "s") == 0) factor = 1000u;
-    else if (strcmp(end, "m") == 0) factor = 60000u;
-    else if (strcmp(end, "h") == 0) factor = 3600000u;
-    else return http_error(interp, "badvalue", "-timeout needs a unit: ms, s, m or h");
-    if (n == 0 || n > (unsigned long long)INT_MAX / factor) {
-        return http_error(interp, "badvalue", "-timeout is outside WinHTTP's supported range");
-    }
-    *out = (Tcl_WideInt)(n * factor);
-    return TCL_OK;
-}
-
 static int http_size(Tcl_Interp *interp, Tcl_Obj *obj, Tcl_WideInt *out) {
-    if (!http_text_safe(obj, 0)) {
-        return http_error(interp, "badvalue", "-maxbody contains NUL or a newline");
-    }
     const char *end;
     unsigned long long n, factor = 1u;
-    if (!http_u64(Tcl_GetString(obj), &end, &n)) {
-        return http_error(interp, "badvalue", "-maxbody takes a positive byte count like 8M");
+    int ok = http_u64(Tcl_GetString(obj), &end, &n);
+    if (ok) {
+        if (*end == 'K' || *end == 'k') { factor = 1ull << 10; end++; }
+        else if (*end == 'M' || *end == 'm') { factor = 1ull << 20; end++; }
+        else if (*end == 'G' || *end == 'g') { factor = 1ull << 30; end++; }
+        if (*end == 'B' || *end == 'b') end++;
+        ok = *end == '\0' && n != 0 && n <= (unsigned long long)TCL_SIZE_MAX / factor;
     }
-    if (*end == 'K' || *end == 'k') { factor = 1ull << 10; end++; }
-    else if (*end == 'M' || *end == 'm') { factor = 1ull << 20; end++; }
-    else if (*end == 'G' || *end == 'g') { factor = 1ull << 30; end++; }
-    if (*end == 'B' || *end == 'b') end++;
-    if (*end != '\0' || n == 0 ||
-            n > (unsigned long long)TCL_SIZE_MAX / factor) {
-        return http_error(interp, "badvalue", "-maxbody is outside the supported range");
+    if (!ok) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
+            "bad -maxbody \"%s\": expected a positive byte count such as 8M", Tcl_GetString(obj)));
+        Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", "badvalue", (char *)NULL);
+        return TCL_ERROR;
     }
     *out = (Tcl_WideInt)(n * factor);
     return TCL_OK;
 }
 
-static int http_header_is(Tcl_Obj *obj, const char *expected) {
-    Tcl_Size n;
-    const char *s = Tcl_GetStringFromObj(obj, &n);
-    size_t want = strlen(expected);
-    if (n != (Tcl_Size)want) return 0;
-    for (size_t i = 0; i < want; i++) {
-        char c = s[i];
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if (c != expected[i]) return 0;
+/* The place of a word in a list that ends with NULL. */
+static int http_word(Tcl_Interp *interp, const char *option, Tcl_Obj *obj,
+                     const char *const words[], const char *expected, int *out) {
+    for (int i = 0; words[i] != NULL; i++) {
+        if (_stricmp(Tcl_GetString(obj), words[i]) == 0) {
+            *out = i;
+            return TCL_OK;
+        }
+    }
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad %s \"%s\": expected %s", option, Tcl_GetString(obj), expected));
+    Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", "badvalue", (char *)NULL);
+    return TCL_ERROR;
+}
+
+/* The characters of a header name (RFC 9110, "token"). */
+static int http_token(const char *s) {
+    if (*s == '\0') return 0;
+    for (; *s != '\0'; s++) {
+        if (!((*s >= '0' && *s <= '9') || (*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z') ||
+                strchr("!#$%&'*+-.^_`|~", *s) != NULL)) return 0;
     }
     return 1;
 }
 
+/* A header value goes out as bytes, by the rule of every command that takes
+ * bytes (machteld.h): a bytearray as it is, other text as UTF-8. No control
+ * character gets through: a line end would begin another header, and the rest
+ * is read differently by different servers. */
+static int http_value_ok(Tcl_Obj *value) {
+    Tcl_Size length;
+    Tcl_DString scratch;
+    const unsigned char *bytes = Machteld_ValueBytes(value, &length, &scratch);
+    int ok = 1;
+    for (Tcl_Size i = 0; ok && i < length; i++) ok = bytes[i] >= 0x20 && bytes[i] != 0x7f;
+    Tcl_DStringFree(&scratch);
+    return ok;
+}
+
+static int http_control_error(Tcl_Interp *interp, const char *what) {
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("%s contains a control character", what));
+    Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", "badvalue", (char *)NULL);
+    return TCL_ERROR;
+}
+
+static int http_headers_ok(Tcl_Interp *interp, Tcl_Obj *headers) {
+    Tcl_DictSearch search;
+    Tcl_Obj *name, *value;
+    int done;
+    if (Tcl_DictObjFirst(NULL, headers, &search, &name, &value, &done) != TCL_OK) {
+        return http_error(interp, "badvalue", "bad -headers: expected a dictionary of names and values");
+    }
+    int rc = TCL_OK;
+    for (; !done && rc == TCL_OK; Tcl_DictObjNext(&search, &name, &value, &done)) {
+        if (!http_token(Tcl_GetString(name))) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad header name \"%s\": expected letters, digits and "
+                "the characters !#$%%&'*+-.^_`|~", Tcl_GetString(name)));
+            Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", "badvalue", (char *)NULL);
+            rc = TCL_ERROR;
+        } else if (!http_value_ok(value)) {
+            /* The name is enough. The value may be a secret. */
+            Tcl_Obj *what = Tcl_ObjPrintf("the value of header \"%s\"", Tcl_GetString(name));
+            Tcl_IncrRefCount(what);
+            rc = http_control_error(interp, Tcl_GetString(what));
+            Tcl_DecrRefCount(what);
+        }
+    }
+    Tcl_DictObjDone(&search);
+    return rc;
+}
+
 static int http_opts(Tcl_Interp *interp, int objc, Tcl_Obj *const objv[], int first,
-                     int allow_type, Tcl_WideInt maxbody, HttpOpts *o) {
-    o->timeout = 30000;
-    o->maxbody = maxbody;
-    o->agent   = "machteld";
-    o->headers = NULL;
-    o->type    = NULL;
-    o->has_content_type = 0;
-    o->redirect_none = 0;
-    for (int i = first; i < objc; i++) {
-        const char *a = Tcl_GetString(objv[i]);
-        if (i + 1 >= objc) return http_error(interp, "usage", "option needs a value");
-        Tcl_Obj *v = objv[++i];
-        if (strcmp(a, "-timeout") == 0) {
-            if (http_duration(interp, v, &o->timeout) != TCL_OK) return TCL_ERROR;
-            continue;
-        }
-        if (strcmp(a, "-redirect") == 0) {
-            /* Exactly `none` (plan-machteld-015 H1): the first 3xx returns
-             * normally, Location included, and NO second request is ever
-             * issued - so no caller header or body is forwarded anywhere,
-             * with nothing to guess about which headers are "sensitive".
-             * Other policies need their own consumer and review. */
-            if (strcmp(Tcl_GetString(v), "none") != 0) {
-                return http_error(interp, "badvalue", "-redirect takes exactly \"none\"");
+                     const char *const allowed[], HttpOpts *o) {
+    for (int i = first; i < objc; i += 2) {
+        const char *name = Tcl_GetString(objv[i]);
+        int known = 0;
+        for (int k = 0; allowed[k] != NULL; k++) known |= strcmp(name, allowed[k]) == 0;
+        if (!known) {
+            Tcl_Obj *message = Tcl_ObjPrintf("http %s: unknown option \"%s\": must be",
+                Tcl_GetString(objv[1]), name);
+            for (int k = 0; allowed[k] != NULL; k++) {
+                Tcl_AppendStringsToObj(message, k ? ", " : " ", allowed[k], (char *)NULL);
             }
-            o->redirect_none = 1;
-            continue;
-        }
-        if (strcmp(a, "-maxbody") == 0) {
-            if (http_size(interp, v, &o->maxbody) != TCL_OK) return TCL_ERROR;
-            continue;
-        }
-        if (strcmp(a, "-agent") == 0) {
-            if (!http_text_safe(v, 0)) return http_error(interp, "badvalue", "-agent contains a forbidden newline or NUL");
-            o->agent = Tcl_GetString(v); continue;
-        }
-        if (strcmp(a, "-type")  == 0) {
-            if (!allow_type) return http_error(interp, "usage", "-type is only valid for http post");
-            if (!http_text_safe(v, 0)) return http_error(interp, "badvalue", "-type contains a forbidden newline or NUL");
-            o->type = Tcl_GetString(v); continue;
-        }
-        if (strcmp(a, "-headers") == 0) {
-            Tcl_Size n;
-            if (Tcl_DictObjSize(interp, v, &n) != TCL_OK) {
-                return http_error(interp, "badvalue", "-headers takes a dict");
-            }
-            Tcl_DictSearch search;
-            Tcl_Obj *key, *value;
-            int done;
-            if (Tcl_DictObjFirst(interp, v, &search, &key, &value, &done) != TCL_OK) {
-                return http_error(interp, "badvalue", "-headers takes a dict");
-            }
-            for (; !done; Tcl_DictObjNext(&search, &key, &value, &done)) {
-                if (!http_text_safe(key, 1) || !http_text_safe(value, 0)) {
-                    Tcl_DictObjDone(&search);
-                    return http_error(interp, "badvalue", "header names and values may not contain controls, colon, newline, or NUL");
-                }
-                if (http_header_is(key, "content-type")) o->has_content_type = 1;
-            }
-            Tcl_DictObjDone(&search);
-            o->headers = v;
-            continue;
-        }
-        return http_error(interp, "usage", "unknown option");
-    }
-    return TCL_OK;
-}
-
-/* Everything the request owns, in one place, so the single cleanup label below
- * can release it whatever went wrong. */
-void http_cleanup(HttpReq *r) {
-    if (r->req)     WinHttpCloseHandle(r->req);
-    if (r->conn)    WinHttpCloseHandle(r->conn);
-    if (r->session) WinHttpCloseHandle(r->session);
-    free(r->wurl); free(r->whost); free(r->wpath);
-    free(r->wverb); free(r->wagent); free(r->whdrs);
-    memset(r, 0, sizeof *r);
-}
-
-int http_request_error(Tcl_Interp *interp, DWORD e, const char *what) {
-    if (e == ERROR_WINHTTP_SECURE_FAILURE) {
-        return http_win_error(interp, "tls", "the secure connection was refused", e);
-    }
-    if (e == ERROR_WINHTTP_TIMEOUT) {
-        return http_win_error(interp, "timeout", what, e);
-    }
-    if (e == ERROR_WINHTTP_NAME_NOT_RESOLVED || e == ERROR_WINHTTP_CANNOT_CONNECT) {
-        return http_win_error(interp, "notfound", "cannot reach the host", e);
-    }
-    return http_win_error(interp, "oserror", what, e);
-}
-
-int http_open(Tcl_Interp *interp, const char *verb, const char *url, HttpOpts *o,
-              DWORD sessionFlags, HttpReq *output) {
-    HttpReq r = {0};
-    r.wurl   = mt_utf8_to_wide(url);
-    r.wverb  = mt_utf8_to_wide(verb);
-    r.wagent = mt_utf8_to_wide(o->agent);
-    if (r.wurl == NULL || r.wverb == NULL || r.wagent == NULL) {
-        http_cleanup(&r);
-        return http_error(interp, "badvalue", "the url is not representable");
-    }
-
-    /* CRACK THE URL WITH WINDOWS' OWN PARSER, not a hand-rolled one: a URL
-     * splitter is a security boundary, and the host is what the certificate is
-     * checked against. */
-    URL_COMPONENTS uc;
-    memset(&uc, 0, sizeof uc);
-    uc.dwStructSize = sizeof uc;
-    uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = (DWORD)-1;
-    if (!WinHttpCrackUrl(r.wurl, 0, 0, &uc)) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_win_error(interp, "badvalue", "the url could not be parsed", e);
-    }
-    if (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS) {
-        http_cleanup(&r);
-        return http_error(interp, "badvalue", "only http and https urls are supported");
-    }
-
-    r.whost = (wchar_t *)malloc(((size_t)uc.dwHostNameLength + 1) * sizeof(wchar_t));
-    if (r.whost == NULL) { http_cleanup(&r); return http_error(interp, "oserror", "out of memory"); }
-    memcpy(r.whost, uc.lpszHostName, (size_t)uc.dwHostNameLength * sizeof(wchar_t));
-    r.whost[uc.dwHostNameLength] = L'\0';
-
-    /* Path and query together, and an empty path means "/". */
-    size_t plen = (size_t)uc.dwUrlPathLength + (size_t)uc.dwExtraInfoLength;
-    r.wpath = (wchar_t *)malloc((plen + 2) * sizeof(wchar_t));
-    if (r.wpath == NULL) { http_cleanup(&r); return http_error(interp, "oserror", "out of memory"); }
-    if (plen == 0) {
-        wcscpy(r.wpath, L"/");
-    } else {
-        memcpy(r.wpath, uc.lpszUrlPath, plen * sizeof(wchar_t));
-        r.wpath[plen] = L'\0';
-        wchar_t *fragment = wcschr(r.wpath, L'#');
-        if (fragment != NULL) *fragment = L'\0';
-        if (r.wpath[0] == L'\0') wcscpy(r.wpath, L"/");
-        else if (r.wpath[0] == L'?') {
-            size_t current = wcslen(r.wpath);
-            memmove(r.wpath + 1, r.wpath,
-                    (current + 1) * sizeof(wchar_t));
-            r.wpath[0] = L'/';
-        }
-    }
-
-    r.session = WinHttpOpen(r.wagent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, sessionFlags);
-    if (r.session == NULL) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_win_error(interp, "oserror", "cannot open an http session", e);
-    }
-    int t = (int)o->timeout;
-    if (!WinHttpSetTimeouts(r.session, t, t, t, t)) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_win_error(interp, "oserror", "cannot configure http timeouts", e);
-    }
-    /* WinHttpSetTimeouts' receive value governs socket reads, but WinHTTP has
-     * a separate (90-second by default) deadline for receiving the complete
-     * response headers. The per-request options below make both inherited
-     * receive clocks explicit; either phase then reports ERROR_WINHTTP_TIMEOUT
-     * through http_request_error below. */
-    /* Omitted-option behavior is untouched: follow, but never HTTPS->HTTP.
-     * Under -redirect none WinHTTP is told to follow NOTHING, so the first
-     * 3xx response is returned to the caller as an ordinary response. */
-    DWORD redirect_policy = o->redirect_none
-        ? WINHTTP_OPTION_REDIRECT_POLICY_NEVER
-        : WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    if (!WinHttpSetOption(r.session, WINHTTP_OPTION_REDIRECT_POLICY,
-            &redirect_policy, sizeof redirect_policy)) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_win_error(interp, "oserror", "cannot configure redirect policy", e);
-    }
-
-    r.conn = WinHttpConnect(r.session, r.whost, uc.nPort, 0);
-    if (r.conn == NULL) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_win_error(interp, "notfound", "cannot reach the host", e);
-    }
-
-    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    r.req = WinHttpOpenRequest(r.conn, r.wverb, r.wpath, NULL,
-                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (r.req == NULL) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_win_error(interp, "oserror", "cannot build the request", e);
-    }
-    DWORD receive_timeout = (DWORD)t;
-    if (!WinHttpSetOption(r.req, WINHTTP_OPTION_RECEIVE_TIMEOUT,
-            &receive_timeout, sizeof receive_timeout)) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_win_error(interp, "oserror", "cannot configure the receive timeout", e);
-    }
-    DWORD response_timeout = (DWORD)t;
-    if (!WinHttpSetOption(r.req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,
-            &response_timeout, sizeof response_timeout)) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_win_error(interp, "oserror", "cannot configure the response timeout", e);
-    }
-
-    /* The caller's headers, plus a Content-Type when a body was given and no
-     * explicit type was. */
-    Tcl_Obj *hdrbuf = Tcl_NewObj();
-    Tcl_IncrRefCount(hdrbuf);
-    if (o->headers != NULL) {
-        Tcl_DictSearch s;
-        Tcl_Obj *k, *v;
-        int done;
-        if (Tcl_DictObjFirst(interp, o->headers, &s, &k, &v, &done) != TCL_OK) {
-            Tcl_DecrRefCount(hdrbuf);
-            http_cleanup(&r);
+            Tcl_SetObjResult(interp, message);
+            Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", "usage", (char *)NULL);
             return TCL_ERROR;
         }
-        for (; !done; Tcl_DictObjNext(&s, &k, &v, &done)) {
-            Tcl_AppendObjToObj(hdrbuf, k);
-            Tcl_AppendToObj(hdrbuf, ": ", 2);
-            Tcl_AppendObjToObj(hdrbuf, v);
-            Tcl_AppendToObj(hdrbuf, "\r\n", 2);
+        if (i + 1 >= objc) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("http %s: %s needs a value", Tcl_GetString(objv[1]), name));
+            Tcl_SetErrorCode(interp, "MACHTELD", "HTTP", "usage", (char *)NULL);
+            return TCL_ERROR;
         }
-        Tcl_DictObjDone(&s);
-    }
-    if (o->type != NULL) {
-        Tcl_AppendToObj(hdrbuf, "Content-Type: ", -1);
-        Tcl_AppendToObj(hdrbuf, o->type, -1);
-        Tcl_AppendToObj(hdrbuf, "\r\n", 2);
-    }
-    Tcl_Size hlen;
-    const char *hstr = Tcl_GetStringFromObj(hdrbuf, &hlen);
-    if (hlen > 0) {
-        r.whdrs = mt_utf8_to_wide(hstr);
-        if (r.whdrs == NULL ||
-                !WinHttpAddRequestHeaders(r.req, r.whdrs, (DWORD)-1,
-                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
-            DWORD e = GetLastError();
-            Tcl_DecrRefCount(hdrbuf);
-            http_cleanup(&r);
-            return http_win_error(interp, "badvalue", "the request headers were refused", e);
+        Tcl_Obj *value = objv[i + 1];
+        int rc = TCL_OK, word = 0;
+        if (strcmp(name, "-timeout") == 0) {
+            rc = Machteld_Duration(interp, "HTTP", name, value, INT_MAX, &o->timeout);
+        } else if (strcmp(name, "-deadline") == 0) {
+            rc = Machteld_Duration(interp, "HTTP", name, value, INT_MAX, &o->deadline);
+        } else if (strcmp(name, "-maxbody") == 0) {
+            rc = http_size(interp, value, &o->maxbody);
+        } else if (strcmp(name, "-redirect") == 0) {
+            static const char *const words[] = {"none", "follow", "carry", NULL};
+            rc = http_word(interp, name, value, words, "none, follow or carry", &word);
+            o->redirect = (HttpRedirect)word;
+        } else if (strcmp(name, "-signin") == 0) {
+            static const char *const words[] = {"none", "proxy", "server", NULL};
+            rc = http_word(interp, name, value, words, "none, proxy or server", &word);
+            o->signin = (HttpSignin)word;
+        } else if (strcmp(name, "-method") == 0) {
+            static const char *const words[] = {"get", "post", "put", NULL};
+            rc = http_word(interp, name, value, words, "get, post or put", &word);
+            o->method = (HttpMethod)word;
+        } else if (strcmp(name, "-body") == 0) {
+            o->body = value;
+        } else if (strcmp(name, "-headers") == 0) {
+            rc = http_headers_ok(interp, value);
+            o->headers = value;
+        } else {
+            if (!http_value_ok(value)) rc = http_control_error(interp, name);
+            if (strcmp(name, "-agent") == 0) o->agent = value;
+            else o->type = value;
         }
+        if (rc != TCL_OK) return rc;
     }
-    Tcl_DecrRefCount(hdrbuf);
-
-    *output = r;
+    if (o->method == HTTP_GET && (o->body != NULL || o->type != NULL)) {
+        return http_error(interp, "usage", "-body and -type need -method post or -method put");
+    }
     return TCL_OK;
 }
 
-int http_response_headers(Tcl_Interp *interp, HINTERNET request, Tcl_Obj **headers) {
-    DWORD status = 0, slen = sizeof status;
-    if (!WinHttpQueryHeaders(request,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen,
-            WINHTTP_NO_HEADER_INDEX)) {
-        DWORD e = GetLastError();
-        return http_win_error(interp, "oserror", "cannot read the response status", e);
-    }
+/* --- one request -------------------------------------------------------------- */
 
-    /* Raw headers: asked for its size first, the same discipline as every other
-     * sized Win32 query in this codebase. */
-    DWORD rawlen = 0;
-    if (WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF,
-            WINHTTP_HEADER_NAME_BY_INDEX, NULL, &rawlen,
-            WINHTTP_NO_HEADER_INDEX) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
-        DWORD e = GetLastError();
-        return http_win_error(interp, "oserror", "cannot size the response headers", e);
-    }
-    Tcl_Obj *hdict = Tcl_NewDictObj();
-    Tcl_Obj *rawobj = Tcl_NewStringObj("", 0);
-    Tcl_IncrRefCount(hdict);
-    Tcl_IncrRefCount(rawobj);
-    if (rawlen > 0) {
-        wchar_t *raw = (wchar_t *)malloc(rawlen + sizeof(wchar_t));
-        if (raw == NULL) {
-            Tcl_DecrRefCount(hdict); Tcl_DecrRefCount(rawobj);
-            return http_error(interp, "oserror", "out of memory reading response headers");
-        }
-        if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF,
-                WINHTTP_HEADER_NAME_BY_INDEX, raw, &rawlen,
-                WINHTTP_NO_HEADER_INDEX)) {
-            DWORD e = GetLastError();
-            free(raw);
-            Tcl_DecrRefCount(hdict); Tcl_DecrRefCount(rawobj);
-            return http_win_error(interp, "oserror", "cannot read the response headers", e);
-        }
-        if ((rawlen % sizeof(wchar_t)) != 0) {
-            free(raw);
-            Tcl_DecrRefCount(hdict); Tcl_DecrRefCount(rawobj);
-            return http_error(interp, "oserror", "the response headers have an invalid byte length");
-        }
-        raw[rawlen / sizeof(wchar_t)] = L'\0';
-        char *u = mt_wide_to_utf8(raw, -1);
-        free(raw);
-        if (u == NULL) {
-            Tcl_DecrRefCount(hdict); Tcl_DecrRefCount(rawobj);
-            return http_error(interp, "oserror", "response headers are not representable");
-        }
-        Tcl_SetStringObj(rawobj, u, -1);
-        /* Split on CRLF; the first line is the status line, which is not a
-         * header and is skipped. */
-        const char *p = u;
-        int firstline = 1;
-        while (*p) {
-            const char *nl = strstr(p, "\r\n");
-            size_t len = nl ? (size_t)(nl - p) : strlen(p);
-            if (len > 0 && !firstline && !http_put_header(hdict, p, len)) {
-                free(u);
-                Tcl_DecrRefCount(hdict); Tcl_DecrRefCount(rawobj);
-                return http_error(interp, "oserror", "out of memory reading response headers");
-            }
-            firstline = 0;
-            if (nl == NULL) break;
-            p = nl + 2;
-        }
-        free(u);
-    }
+void http_close(HttpHandles *h) {
+    if (h->req)     WinHttpCloseHandle(h->req);
+    if (h->conn)    WinHttpCloseHandle(h->conn);
+    if (h->session) WinHttpCloseHandle(h->session);
+    memset(h, 0, sizeof *h);
+}
 
+/* One header, as bytes. Replacing a header by nothing would remove it, so an
+ * empty value is added instead. */
+static DWORD http_add_header(HINTERNET request, const char *name, Tcl_Obj *value) {
+    Tcl_Size length;
+    Tcl_DString scratch, text;
+    const unsigned char *bytes = Machteld_ValueBytes(value, &length, &scratch);
+    Tcl_DStringInit(&text);
+    Tcl_DStringAppend(&text, (const char *)bytes, length);      /* ends it with a NUL */
+    HttpHeader header = {.name = {.bytes = name}, .value = {.bytes = Tcl_DStringValue(&text)}};
+    DWORD error = WinHttpAddRequestHeadersEx(request, length > 0 ?
+        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE : WINHTTP_ADDREQ_FLAG_ADD, 0, 0, 1, &header);
+    Tcl_DStringFree(&text);
+    Tcl_DStringFree(&scratch);
+    return error;
+}
+
+static int has_type(Tcl_Obj *headers) {
+    Tcl_DictSearch search;
+    Tcl_Obj *name, *value;
+    int done, found = 0;
+    if (headers == NULL || Tcl_DictObjFirst(NULL, headers, &search, &name, &value, &done) != TCL_OK) return 0;
+    for (; !done; Tcl_DictObjNext(&search, &name, &value, &done)) {
+        found |= _stricmp(Tcl_GetString(name), "content-type") == 0;
+    }
+    Tcl_DictObjDone(&search);
+    return found;
+}
+
+static DWORD http_add_headers(HINTERNET request, const HttpOpts *o, int bodiless) {
+    DWORD error = ERROR_SUCCESS;
+    if (o->agent != NULL) error = http_add_header(request, "User-Agent", o->agent);
+    Tcl_DictSearch search;
+    Tcl_Obj *name, *value;
+    int done;
+    if (error == ERROR_SUCCESS && o->headers != NULL &&
+            Tcl_DictObjFirst(NULL, o->headers, &search, &name, &value, &done) == TCL_OK) {
+        for (; !done && error == ERROR_SUCCESS; Tcl_DictObjNext(&search, &name, &value, &done)) {
+            /* Content-Type, Content-Encoding and the like describe a body. */
+            if (bodiless && _strnicmp(Tcl_GetString(name), "content-", 8) == 0) continue;
+            error = http_add_header(request, Tcl_GetString(name), value);
+        }
+        Tcl_DictObjDone(&search);
+    }
+    if (error == ERROR_SUCCESS && !bodiless && o->method != HTTP_GET) {
+        if (o->type != NULL) {
+            error = http_add_header(request, "Content-Type", o->type);
+        } else if (!has_type(o->headers)) {
+            Tcl_Obj *type = Tcl_NewStringObj("application/octet-stream", -1);
+            Tcl_IncrRefCount(type);
+            error = http_add_header(request, "Content-Type", type);
+            Tcl_DecrRefCount(type);
+        }
+    }
+    return error;
+}
+
+int http_open(Tcl_Interp *interp, const HttpUrl *url, const HttpOpts *o, int bodiless, HttpHandles *h) {
+    static const wchar_t *const verbs[] = {L"GET", L"POST", L"PUT"};
+    if (h->req)  WinHttpCloseHandle(h->req);
+    if (h->conn) WinHttpCloseHandle(h->conn);
+    h->req = h->conn = NULL;
+    if (h->session == NULL) {
+        /* A cookie that a redirect sets is sent along to the host it is for, as
+         * sign-in pages need; the jar belongs to the session and goes with it.
+         *
+         * A name can have several addresses, and "localhost" has ::1 first. Many
+         * servers listen to 127.0.0.1 alone; without the third option Windows
+         * waits two seconds at the first address before it tries the next. */
+        DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        BOOL both = TRUE;
+        h->session = WinHttpOpen(NULL, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                                 WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+        if (h->session == NULL || !WinHttpSetTimeouts(h->session, 0, 0, 0, 0) ||
+                !WinHttpSetOption(h->session, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof never) ||
+                !WinHttpSetOption(h->session, WINHTTP_OPTION_IPV6_FAST_FALLBACK, &both, sizeof both)) {
+            return http_win_error(interp, "cannot open an HTTP session", GetLastError());
+        }
+    }
+    h->conn = WinHttpConnect(h->session, url->host, url->port, 0);
+    h->req = h->conn == NULL ? NULL : WinHttpOpenRequest(h->conn, verbs[o->method], url->path, NULL,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, url->secure ? WINHTTP_FLAG_SECURE : 0);
+    /* The times are kept in http_stream.c. Windows has one more clock for the
+     * headers of an answer, 90 seconds, besides the four set to 0 above. */
+    DWORD forever = INFINITE;
+    if (h->req == NULL ||
+            !WinHttpSetOption(h->req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &forever, sizeof forever)) {
+        DWORD error = GetLastError();
+        return error == ERROR_WINHTTP_INVALID_URL ?
+            http_error(interp, "badvalue", "Windows does not accept the host in the URL") :
+            http_win_error(interp, "cannot prepare the request", error);
+    }
+    /* With authentication off, a request for a sign-in is just an answer. The
+     * policies alone do not do it: even the strictest one signs in to localhost
+     * and to plain addresses.
+     *
+     * Keep-alive off as well. Nothing but a redirect could use the connection
+     * again, and a server that closes it meanwhile would make that one fail. A
+     * sign-in needs it, for it belongs to a connection. */
+    DWORD off = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_KEEP_ALIVE;
+    DWORD policy = o->signin == SIGNIN_SERVER ? WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW :
+        WINHTTP_AUTOLOGON_SECURITY_LEVEL_PROXY_ONLY;
+    if (o->signin == SIGNIN_NONE ?
+            !WinHttpSetOption(h->req, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off) :
+            !WinHttpSetOption(h->req, WINHTTP_OPTION_AUTOLOGON_POLICY, &policy, sizeof policy)) {
+        return http_win_error(interp, "cannot set the sign-in policy", GetLastError());
+    }
+    DWORD error = http_add_headers(h->req, o, bodiless);
+    return error == ERROR_SUCCESS ? TCL_OK :
+        http_win_error(interp, "Windows refused the request headers", error);
+}
+
+/* --- the answer's headers ------------------------------------------------------ */
+
+/* RFC 9110 leaves the encoding of a header value open. Servers send UTF-8 or,
+ * the older ones, Latin-1, in which every byte means something. Never the code
+ * page of this PC: the same answer must read the same everywhere. */
+static Tcl_Obj *http_wire_text(const char *bytes) {
+    Tcl_DString text;
+    Tcl_Encoding encoding = Tcl_GetEncoding(NULL, "utf-8");
+    int rc = Tcl_ExternalToUtfDStringEx(NULL, encoding, bytes, -1, TCL_ENCODING_PROFILE_STRICT, &text, NULL);
+    Tcl_FreeEncoding(encoding);
+    if (rc != TCL_OK) {
+        Tcl_DStringFree(&text);
+        encoding = Tcl_GetEncoding(NULL, "iso8859-1");
+        Tcl_ExternalToUtfDString(encoding, bytes, -1, &text);
+        Tcl_FreeEncoding(encoding);
+    }
+    return Tcl_DStringToObj(&text);
+}
+
+/* RAW AND COOKED, BOTH. `headers` is a dict with lower-cased names, which is
+ * what a caller wants nine times in ten -- and a dict cannot hold `Set-Cookie`
+ * twice, so a repeat is joined with ", " as RFC 9110 permits for list-valued
+ * fields. That is lossy for `Set-Cookie` specifically, so `rawheaders` carries
+ * every line and nothing is actually lost. */
+static void http_put_header(Tcl_Obj *headers, Tcl_Obj *key, Tcl_Obj *value) {
+    Tcl_Obj *earlier = NULL;
+    Tcl_DictObjGet(NULL, headers, key, &earlier);
+    if (earlier == NULL) {
+        Tcl_DictObjPut(NULL, headers, key, value);
+    } else {
+        Tcl_Obj *joined = Tcl_DuplicateObj(earlier);
+        Tcl_AppendToObj(joined, ", ", 2);
+        Tcl_AppendObjToObj(joined, value);
+        Tcl_DictObjPut(NULL, headers, key, joined);
+    }
+    /* The dictionary keeps its first key. Then this equal one has no owner. */
+    Tcl_BounceRefCount(key);
+}
+
+static Tcl_Obj *http_query_text(HINTERNET request, DWORD level) {
+    wchar_t text[512];
+    DWORD size = sizeof text;
+    char *utf8 = WinHttpQueryHeaders(request, level, WINHTTP_HEADER_NAME_BY_INDEX, text, &size,
+        WINHTTP_NO_HEADER_INDEX) ? mt_wide_to_utf8(text, -1) : NULL;
+    Tcl_Obj *result = Tcl_NewStringObj(utf8 != NULL ? utf8 : "", -1);
+    free(utf8);
+    return result;
+}
+
+/* All headers in one block of memory, which the caller frees. */
+static DWORD http_query_all(HINTERNET request, void **memory, HttpHeader **list, DWORD *count) {
+    union { FARPROC address; QueryHeadersEx call; } query = {
+        GetProcAddress(GetModuleHandleW(L"winhttp.dll"), "WinHttpQueryHeadersEx")
+    };
+    const DWORD level = WINHTTP_QUERY_RAW_HEADERS | WINHTTP_QUERY_FLAG_WIRE_ENCODING;
+    *memory = NULL;
+    *list = NULL;
+    *count = 0;
+    if (query.address == NULL) return ERROR_PROC_NOT_FOUND;
+    DWORD size = 0;
+    DWORD error = query.call(request, level, 0, 0, NULL, NULL, NULL, &size, list, count);
+    if (error == ERROR_INSUFFICIENT_BUFFER) {
+        *memory = malloc(size);
+        if (*memory == NULL) return ERROR_NOT_ENOUGH_MEMORY;
+        error = query.call(request, level, 0, 0, NULL, NULL, *memory, &size, list, count);
+    }
+    return error;
+}
+
+/* How much body the server promised, or -1 when it promised nothing. WinHTTP
+ * ends a body that is too short as if it were complete. */
+static Tcl_WideInt http_promised(DWORD status, Tcl_Obj *headers) {
+    Tcl_Obj *length = Tcl_NewStringObj("content-length", -1), *coding = Tcl_NewStringObj("transfer-encoding", -1);
+    Tcl_Obj *value = NULL, *coded = NULL;
+    Tcl_DictObjGet(NULL, headers, length, &value);
+    Tcl_DictObjGet(NULL, headers, coding, &coded);
+    Tcl_BounceRefCount(length);
+    Tcl_BounceRefCount(coding);
+    const char *end;
+    unsigned long long n;
+    if (status == 204 || status == 304 || coded != NULL || value == NULL ||
+            !http_u64(Tcl_GetString(value), &end, &n) || *end != '\0' || n > LLONG_MAX) return -1;
+    return (Tcl_WideInt)n;
+}
+
+int http_response(Tcl_Interp *interp, HINTERNET request, const HttpUrl *url,
+                  DWORD *status, Tcl_WideInt *expected, Tcl_Obj **answer) {
+    DWORD size = sizeof *status;
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, status, &size, WINHTTP_NO_HEADER_INDEX)) {
+        return http_win_error(interp, "cannot read the status of the answer", GetLastError());
+    }
+    void *memory;
+    HttpHeader *list;
+    DWORD count;
+    DWORD error = http_query_all(request, &memory, &list, &count);
+    char *address = mt_wide_to_utf8(url->text, -1);
+    if (error != ERROR_SUCCESS || address == NULL) {
+        free(memory);
+        free(address);
+        return http_win_error(interp, "cannot read the headers of the answer", error);
+    }
+    Tcl_Obj *headers = Tcl_NewDictObj();
+    Tcl_Obj *raw = http_query_text(request, WINHTTP_QUERY_VERSION);
+    Tcl_Obj *reason = http_query_text(request, WINHTTP_QUERY_STATUS_TEXT);
+    Tcl_AppendPrintfToObj(raw, " %lu %s\r\n", (unsigned long)*status, Tcl_GetString(reason));
+    Tcl_BounceRefCount(reason);
+    for (DWORD i = 0; i < count; i++) {
+        Tcl_Obj *name = http_wire_text(list[i].name.bytes), *value = http_wire_text(list[i].value.bytes);
+        Tcl_IncrRefCount(value);
+        Tcl_AppendStringsToObj(raw, Tcl_GetString(name), ": ", Tcl_GetString(value), "\r\n", (char *)NULL);
+        /* A new string, and nobody else's yet. */
+        for (char *c = Tcl_GetString(name); *c != '\0'; c++) {
+            if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+        }
+        http_put_header(headers, name, value);
+        Tcl_DecrRefCount(value);
+    }
+    Tcl_AppendToObj(raw, "\r\n", 2);
+    free(memory);
+    *expected = http_promised(*status, headers);
     Tcl_Obj *d = Tcl_NewDictObj();
-    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("status", -1), Tcl_NewWideIntObj((Tcl_WideInt)status));
-    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("headers", -1), hdict);
-    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("rawheaders", -1), rawobj);
-    Tcl_DecrRefCount(hdict);
-    Tcl_DecrRefCount(rawobj);
+    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("status", -1), Tcl_NewWideIntObj(*status));
+    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("headers", -1), headers);
+    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("rawheaders", -1), raw);
+    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("url", -1), Tcl_NewStringObj(address, -1));
+    free(address);
     Tcl_IncrRefCount(d);
-    *headers = d;
+    *answer = d;
     return TCL_OK;
 }
 
-static int http_do(Tcl_Interp *interp, const char *verb, const char *url,
-                   const unsigned char *body, Tcl_Size bodylen, HttpOpts *o) {
-    HttpReq r;
-    memset(&r, 0, sizeof r);
-
-    if (bodylen < 0 || (unsigned long long)bodylen > MAXDWORD) {
-        return http_error(interp, "toobig", "the request body exceeds WinHTTP's size limit");
-    }
-
-    if (http_open(interp, verb, url, o, 0, &r) != TCL_OK) return TCL_ERROR;
-    if (!WinHttpSendRequest(r.req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            (LPVOID)body, (DWORD)bodylen, (DWORD)bodylen, 0)) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_request_error(interp, e, "the request failed");
-    }
-    if (!WinHttpReceiveResponse(r.req, NULL)) {
-        DWORD e = GetLastError();
-        http_cleanup(&r);
-        return http_request_error(interp, e, "the response could not be received");
-    }
-
-    Tcl_Obj *d;
-    if (http_response_headers(interp, r.req, &d) != TCL_OK) {
-        http_cleanup(&r);
-        return TCL_ERROR;
-    }
-
-    /* The body, grown geometrically and capped. */
-    Tcl_WideInt cap = 0, used = 0;
-    unsigned char *buf = NULL;
-    for (;;) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(r.req, &avail)) {
-            DWORD e = GetLastError();
-            free(buf);
-            Tcl_DecrRefCount(d);
-            http_cleanup(&r);
-            return http_request_error(interp, e, "the response could not be read");
-        }
-        if (avail == 0) break;
-        Tcl_WideInt chunk = (Tcl_WideInt)avail;
-        if (used > o->maxbody - chunk) {
-            free(buf);
-            Tcl_DecrRefCount(d);
-            http_cleanup(&r);
-            /* REFUSED, NOT TRUNCATED. A short body that looks whole is the one
-             * answer this codebase never gives. */
-            return http_error(interp, "toobig",
-                "the response exceeds -maxbody; choose a larger explicit cap");
-        }
-        if (used + chunk > cap) {
-            Tcl_WideInt need = used + chunk;
-            Tcl_WideInt ncap = cap ? cap : (Tcl_WideInt)HTTP_READ_CHUNK;
-            if (ncap > o->maxbody) ncap = o->maxbody;
-            while (ncap < need) {
-                if (ncap > o->maxbody / 2) { ncap = need; break; }
-                ncap *= 2;
-            }
-            unsigned char *g = (unsigned char *)realloc(buf, (size_t)ncap);
-            if (g == NULL) {
-                free(buf);
-                Tcl_DecrRefCount(d);
-                http_cleanup(&r);
-                return http_error(interp, "oserror", "out of memory reading the response");
-            }
-            buf = g;
-            cap = ncap;
-        }
-        DWORD got = 0;
-        if (!WinHttpReadData(r.req, buf + used, avail, &got)) {
-            DWORD e = GetLastError();
-            free(buf);
-            Tcl_DecrRefCount(d);
-            http_cleanup(&r);
-            return http_request_error(interp, e, "the response could not be read");
-        }
-        if (got == 0) break;
-        used += (Tcl_WideInt)got;
-    }
-
-    /* A BYTE ARRAY, NOT A STRING. An HTTP body is bytes until something says
-     * otherwise, and guessing an encoding here would corrupt every image and
-     * mis-decode every page whose charset disagrees with the guess. Decode with
-     * `encoding convertfrom` once the content-type has been read. */
-    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("body", -1),
-                   Tcl_NewByteArrayObj(buf ? buf : (unsigned char *)"", (Tcl_Size)used));
-    Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("bytes", -1), Tcl_NewWideIntObj(used));
-    free(buf);
-    http_cleanup(&r);
-    Tcl_SetObjResult(interp, d);
-    Tcl_DecrRefCount(d);
-    return TCL_OK;
-}
+/* --- the command --------------------------------------------------------------- */
 
 static int HttpCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
-    static const char *const subs[] = { "get", "post", "stream", NULL };
-    enum { H_GET, H_POST, H_STREAM };
-    int idx;
+    static const char *const subs[] = {"get", "post", "stream", NULL};
+    enum {H_GET, H_POST, H_STREAM};
+    static const char *const get_options[] = {"-agent", "-deadline", "-headers", "-maxbody", "-redirect",
+        "-signin", "-timeout", NULL};
+    static const char *const post_options[] = {"-agent", "-deadline", "-headers", "-maxbody", "-redirect",
+        "-signin", "-timeout", "-type", NULL};
+    static const char *const stream_options[] = {"-agent", "-body", "-deadline", "-headers", "-maxbody",
+        "-method", "-redirect", "-signin", "-timeout", "-type", NULL};
+    static const char *const *const allowed[] = {get_options, post_options, stream_options};
+    int sub;
     if (objc < 3) {
-        Tcl_WrongNumArgs(interp, 1, objv, "get|post|stream url ?body? ?-headers dict? "
-                                          "?-timeout 30s? ?-agent name? ?-type mime? "
-                                          "?-maxbody n? ?-redirect none?");
+        Tcl_WrongNumArgs(interp, 1, objv, "get|stream url ?option value ...? | post url body ?option value ...?");
         return TCL_ERROR;
     }
-    if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK) {
+    if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &sub) != TCL_OK) {
         return TCL_ERROR;
     }
-    if (!http_text_safe(objv[2], 0)) {
-        return http_error(interp, "badvalue", "the url contains NUL or a newline");
-    }
-    const char *url = Tcl_GetString(objv[2]);
-    HttpOpts o;
-    if (idx != H_POST) {
-        Tcl_WideInt maxbody = idx == H_STREAM ? TCL_SIZE_MAX : HTTP_MAXBODY_DEFAULT;
-        if (http_opts(interp, objc, objv, 3, 0, maxbody, &o) != TCL_OK) return TCL_ERROR;
-        if (idx == H_STREAM) return http_stream(interp, url, &o);
-        return http_do(interp, "GET", url, NULL, 0, &o);
-    }
-    if (objc < 4) {
-        Tcl_WrongNumArgs(interp, 1, objv, "post url body ?options?");
+    if (sub == H_POST && objc < 4) {
+        Tcl_WrongNumArgs(interp, 2, objv, "url body ?option value ...?");
         return TCL_ERROR;
     }
-    if (http_opts(interp, objc, objv, 4, 1, HTTP_MAXBODY_DEFAULT, &o) != TCL_OK) return TCL_ERROR;
-    /* The body follows the byte rule (machteld.h): a byte array is sent
-     * byte-for-byte, any other value as UTF-8. Tcl_GetByteArrayFromObj was
-     * wrong here twice over -- it coerced text to Latin-1 for U+0080..U+00FF
-     * and returned NULL (with the length untouched) for anything beyond, so
-     * a JSON body with non-ASCII text either went out mis-encoded or read an
-     * uninitialized length. */
-    Tcl_Size blen = 0;
-    Tcl_DString bds;
-    const unsigned char *b = Machteld_ValueBytes(objv[3], &blen, &bds);
-    if (o.type == NULL && !o.has_content_type) o.type = "application/octet-stream";
-    int rc = http_do(interp, "POST", url, b, blen, &o);
-    Tcl_DStringFree(&bds);
+    Tcl_Obj *agent = Tcl_NewStringObj("machteld", -1);
+    Tcl_IncrRefCount(agent);
+    HttpOpts o = {
+        .method = sub == H_POST ? HTTP_POST : HTTP_GET,
+        .redirect = REDIRECT_FOLLOW,
+        .timeout = 30000,
+        .maxbody = sub == H_STREAM ? TCL_SIZE_MAX : HTTP_MAXBODY_DEFAULT,
+        .agent = agent,
+        .body = sub == H_POST ? objv[3] : NULL
+    };
+    wchar_t *text = NULL;
+    HttpUrl url = {0};
+    int rc = http_opts(interp, objc, objv, sub == H_POST ? 4 : 3, allowed[sub], &o);
+    if (rc == TCL_OK) {
+        text = http_value_ok(objv[2]) ? mt_utf8_to_wide(Tcl_GetString(objv[2])) : NULL;
+        rc = text != NULL ? http_url(interp, text, &url) :
+            http_error(interp, "badvalue", "the url contains a control character or is no valid text");
+    }
+    if (rc == TCL_OK) {
+        rc = sub == H_STREAM ? http_stream(interp, &url, &o) : http_exchange(interp, &url, &o);
+    }
+    free(text);
+    http_url_free(&url);
+    Tcl_DecrRefCount(agent);
     return rc;
 }
 

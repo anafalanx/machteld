@@ -1,6 +1,9 @@
 /* Independent test-only RFC 8915 peer. Runs entirely on IPv4 loopback,
  * creates a fresh private CA/leaf in memory, and publishes just the CA DER
- * and ephemeral port under the invoking test's scratch directory. */
+ * and ephemeral port under the invoking test's scratch directory.
+ *
+ * The modes that begin with "https" use the same certificates for a web server,
+ * with nothing of NTS in it. */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -32,17 +35,18 @@ static void extension(X509 *crt,X509 *issuer,int nid,const char *value) {
 static X509 *cert(EVP_PKEY *key,X509 *issuer,EVP_PKEY *signer,int leaf) {
     X509 *c=X509_new(); if(!c)die("certificate");
     X509_set_version(c,2);ASN1_INTEGER_set(X509_get_serialNumber(c),leaf?2:1);
-    X509_gmtime_adj(X509_getm_notBefore(c),-86400);
-    X509_gmtime_adj(X509_getm_notAfter(c),86400);
+    int expired=leaf && strstr(mode,"expired")!=NULL;
+    X509_gmtime_adj(X509_getm_notBefore(c),expired?-172800:-86400);
+    X509_gmtime_adj(X509_getm_notAfter(c),expired?-86400:86400);
     X509_set_pubkey(c,key);X509_NAME *name=X509_get_subject_name(c);
-    const char *cn=leaf?(!strcmp(mode,"wronghost")?"different.invalid":"localhost"):"Machteld test root";
+    const char *cn=leaf?(strstr(mode,"wronghost")?"different.invalid":"localhost"):"Machteld test root";
     X509_NAME_add_entry_by_txt(name,"CN",MBSTRING_ASC,(const unsigned char*)cn,-1,-1,0);
     X509_set_issuer_name(c,issuer?X509_get_subject_name(issuer):name);
     extension(c,issuer?issuer:c,NID_basic_constraints,leaf?"critical,CA:FALSE":"critical,CA:TRUE");
     extension(c,issuer?issuer:c,NID_key_usage,leaf?"critical,digitalSignature":"critical,keyCertSign,cRLSign");
     if(leaf) {
         extension(c,issuer,NID_ext_key_usage,"serverAuth");
-        extension(c,issuer,NID_subject_alt_name,!strcmp(mode,"wronghost")?"DNS:different.invalid":"DNS:localhost");
+        extension(c,issuer,NID_subject_alt_name,strstr(mode,"wronghost")?"DNS:different.invalid":"DNS:localhost");
     }
     if(!X509_sign(c,signer,EVP_sha256()))die("certificate signature");
     return c;
@@ -119,10 +123,6 @@ static void answer(SOCKET udp,const unsigned char s2c[32],const unsigned char c2
     EVP_CIPHER_free(cipher);EVP_CIPHER_CTX_free(ctx);
     if(!strcmp(mode,"tag"))p[108]^=1;
     if(!strcmp(mode,"timestamp"))p[40]^=1;
-    if(sendto(udp,(char *)p,160,0,(struct sockaddr*)&src,len)!=160)die("UDP response");
-}
-int main(int argc,char **argv) {
-    if(argc!=4) return 2;
     if(!strcmp(mode,"forged")) {
         /* What anyone could send to the client's port before the answer: a copy
          * with another tag, another request's identifier, the time in clear,
@@ -135,6 +135,22 @@ int main(int argc,char **argv) {
         sendto(udp,(char *)p,1,0,(struct sockaddr*)&src,len);
         sendto(udp,flood,sizeof flood,0,(struct sockaddr*)&src,len);
     }
+    if(sendto(udp,(char *)p,160,0,(struct sockaddr*)&src,len)!=160)die("UDP response");
+}
+/* Answers every request with 200, until the test ends this process. A client
+ * that does not like the certificate never gets that far. */
+static void serve_https(SSL_CTX *ctx,SOCKET tcp) {
+    static const char reply[]="HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    for(;;) {
+        SOCKET peer=accept(tcp,NULL,NULL);if(peer==INVALID_SOCKET)die("accept");
+        char request[4096];
+        SSL *ssl=SSL_new(ctx);SSL_set_fd(ssl,(int)peer);
+        if(SSL_accept(ssl)==1&&SSL_read(ssl,request,sizeof request)>0){SSL_write(ssl,reply,sizeof reply-1);SSL_shutdown(ssl);}
+        SSL_free(ssl);closesocket(peer);
+    }
+}
+int main(int argc,char **argv) {
+    if(argc!=4) return 2;
     mode=argv[1];WSADATA w;
     if(WSAStartup(MAKEWORD(2,2),&w))die("Winsock");
     EVP_PKEY *root_key=EVP_PKEY_Q_keygen(NULL,NULL,"EC","P-256"),*key=EVP_PKEY_Q_keygen(NULL,NULL,"EC","P-256");
@@ -142,14 +158,18 @@ int main(int argc,char **argv) {
     X509 *root=cert(root_key,NULL,root_key,0),*leaf=cert(key,root,root_key,1);
     SSL_CTX *ctx=SSL_CTX_new(TLS_server_method());
     if(!ctx || !SSL_CTX_use_certificate(ctx,leaf)|| !SSL_CTX_use_PrivateKey(ctx,key))die("TLS identity");
-    SSL_CTX_set_min_proto_version(ctx,TLS1_3_VERSION);SSL_CTX_set_max_proto_version(ctx,TLS1_3_VERSION);
-    SSL_CTX_set_alpn_select_cb(ctx,alpn,NULL);
+    int https=!strncmp(mode,"https",5);
+    if(!https){SSL_CTX_set_min_proto_version(ctx,TLS1_3_VERSION);SSL_CTX_set_alpn_select_cb(ctx,alpn,NULL);}
+    SSL_CTX_set_max_proto_version(ctx,strstr(mode,"old")?TLS1_1_VERSION:TLS1_3_VERSION);
+    /* OpenSSL must be told that it may speak so old a version at all. */
+    if(strstr(mode,"old"))SSL_CTX_set_security_level(ctx,0);
     SSL_CTX_set_num_tickets(ctx,!strcmp(mode,"tickets")?2:0);
     X509 *localroot=!strcmp(mode,"wrongroot")?cert(key,NULL,key,0):root;
     FILE *f=fopen(argv[2],"wb");if(!f || !i2d_X509_fp(f,localroot))die("DER root");fclose(f);
     if(localroot!=root)X509_free(localroot);
     unsigned short ke_port,udp_port;SOCKET tcp=local(SOCK_STREAM,&ke_port),udp=local(SOCK_DGRAM,&udp_port);
     f=fopen(argv[3],"wb");if(!f)die("port file");fprintf(f,"%u\n",ke_port);fclose(f);
+    if(https){DWORD forever=0;setsockopt(tcp,SOL_SOCKET,SO_RCVTIMEO,(char*)&forever,sizeof forever);serve_https(ctx,tcp);}
     SOCKET peer=accept(tcp,NULL,NULL);if(peer==INVALID_SOCKET)die("accept");closesocket(tcp);
     SSL *ssl=SSL_new(ctx);SSL_set_fd(ssl,(int)peer);
     if(!strcmp(mode,"stall")){Sleep(4000);goto cleanup;}

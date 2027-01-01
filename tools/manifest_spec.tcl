@@ -116,15 +116,15 @@ set ::machteld::manifest::native {
     http {
         kind c domain HTTP
         doc machteld/command/http
-        codes {badvalue notfound oserror timeout tls toobig usage}
-        limits {stream_buffer_bytes 65536}
-        options {-agent -headers -maxbody -redirect -timeout -type}
+        codes {badvalue certificate closed oserror redirect refused timeout tls toobig unknownhost unreachable usage}
+        limits {redirects 10 stream_buffer_bytes 65536}
+        options {-agent -body -deadline -headers -maxbody -method -redirect -signin -timeout -type}
         subcommands {
-            get  {options {-agent -headers -maxbody -redirect -timeout} doc machteld/command/http#get}
-            post {options {-agent -headers -maxbody -redirect -timeout -type} doc machteld/command/http#post}
-            stream {options {-agent -headers -maxbody -redirect -timeout} doc machteld/command/http#stream}
+            get  {options {-agent -deadline -headers -maxbody -redirect -signin -timeout} doc machteld/command/http#get}
+            post {options {-agent -deadline -headers -maxbody -redirect -signin -timeout -type} doc machteld/command/http#post}
+            stream {options {-agent -body -deadline -headers -maxbody -method -redirect -signin -timeout -type} doc machteld/command/http#stream}
         }
-        returns {body bytes headers rawheaders status}
+        returns {body bytes headers rawheaders status url}
     }
     json {
         kind c domain JSON codes {absent depth limit parse strict type usage}
