@@ -414,9 +414,9 @@ static int env_item_order(const void *a, const void *b) {
 static wchar_t *build_env_block(Tcl_Interp *interp, const char *dom, Tcl_Obj *pairs) {
     Tcl_Size words;
     Tcl_Obj **word;
+    /* The values can be passwords, so no message here shows one. */
     if (Tcl_ListObjGetElements(NULL, pairs, &words, &word) != TCL_OK || words % 2 != 0) {
-        mt_errorf(interp, dom, "badvalue", "bad -env \"%s\": expected a dictionary of names and values",
-                  Tcl_GetString(pairs));
+        mt_error(interp, dom, "badvalue", "bad -env: expected a dictionary, a list with a value after each name");
         return NULL;
     }
     size_t set = (size_t)words / 2, count = set, room = 2;
@@ -430,9 +430,11 @@ static wchar_t *build_env_block(Tcl_Interp *interp, const char *dom, Tcl_Obj *pa
     for (size_t i = 0; i < set; i++) {
         const char *name = text_of(word[2 * i]), *value = text_of(word[2 * i + 1]);
         if (name == NULL || name[0] == '\0' || strchr(name, '=') != NULL) {
+            const char *given = Tcl_GetString(word[2 * i]);
+            int shown = (int)strcspn(given, "=");
             mt_errorf(interp, dom, "badvalue",
-                      "bad name \"%s\" in -env: a variable needs a name without \"=\" and NUL",
-                      Tcl_GetString(word[2 * i]));
+                      "bad name \"%.*s%s\" in -env: a variable needs a name without \"=\" and NUL",
+                      shown, given, given[shown] != '\0' ? "=..." : "");
             goto done;
         }
         if (value == NULL) {

@@ -325,9 +325,9 @@ check "an environment may have any size" [expr {
     [lmap line [split [string trim [dict get $result out]] \n] {string length $line}] eq {22 30017 40017 23}}]
 foreach {label script code text} [list \
     "one name twice, in any case" {run -env {Path a PATH b} -- x} {RUN badvalue} {-env names "PATH" twice*} \
-    "a name with an equals sign" {run -env {a=b c} -- x} {RUN badvalue} {bad name "a=b" in -env*} \
+    "a name with an equals sign" {run -env {a=b c} -- x} {RUN badvalue} {bad name "a=..." in -env*} \
     "a name that is empty" {run -env {{} c} -- x} {RUN badvalue} {bad name "" in -env*} \
-    "a name without a value" {run -env {lonely} -- x} {RUN badvalue} {bad -env "lonely"*} \
+    "a name without a value" {run -env {name secret lonely} -- x} {RUN badvalue} {bad -env: expected a dictionary*} \
     "a value with NUL" {run -env [list name a\0b] -- x} {RUN badvalue} {the value of "name" in -env contains NUL} \
     "an argument with NUL" {child start -- cmd.exe a\0b} {CHILD badvalue} {word 2 of the command contains NUL} \
     "a folder with NUL" {detach -dir a\0b -- x} {DETACH badvalue} {the folder in -dir contains NUL} \
@@ -343,6 +343,12 @@ foreach {label script code text} [list \
     set failed [catch {eval $script} message options]
     check "the error for $label says what was wrong" [expr {
         $failed && [dict get $options -errorcode] eq [list MACHTELD {*}$code] && [string match $text $message]}]
+}
+
+# Programs put passwords into the environment of others, and errors into logs.
+foreach pairs [list {name secret lonely} {KEY=secret OTHER=secret} [list name secret\0] {name secret NAME secret}] {
+    catch {run -env $pairs -- x} message
+    check "no error about -env shows a value ($message)" [expr {$message ne {} && [string first secret $message] < 0}]
 }
 
 set ::callback_lines {}
