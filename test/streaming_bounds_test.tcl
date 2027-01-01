@@ -55,6 +55,27 @@ set lines {}
 run -onout {lappend ::lines} -- $fixture stream-nul
 check "a NUL in a line arrives as that character" [expr {$lines eq [list a\0b] && [string length [lindex $lines 0]] == 3}]
 
+# A callback is a command prefix. One that is none is refused before the program
+# starts, or its output would run as commands here.
+set started_file [file join $::env(TEMP) machteld-callback-[pid]]
+foreach stream {out err} {
+    foreach {kind prefix} [list "an empty" {} "a malformed" "lappend \{lines"] {
+        set caught [catch {run -env [list MACHTELD_TEST_PIDFILE $started_file] -on$stream $prefix -- \
+            $fixture stream-split} message options]
+        check "$kind prefix for $stream is refused before the start" [expr {
+            $caught && [dict get $options -errorcode] eq {MACHTELD RUN badvalue} &&
+            [string match "bad -on$stream \"$prefix\": *" $message] && ![file exists $started_file]}]
+        file delete $started_file
+    }
+}
+# A script that is written out in the call is one object for all lines. So Tcl
+# compiles it once, and a callback takes two microseconds instead of forty.
+set scripts {}
+run -onout {apply {{line} { lappend ::scripts [lindex [info level 0] 1] }}} -- $fixture stream-numbers 100 20 one
+check "a callback written out in the call is made once, not for each line" [expr {
+    [llength $scripts] == 100 && [llength [lsort -unique [lmap script $scripts {
+        regexp -inline {object pointer at \S+} [::tcl::unsupported::representation $script]}]]] == 1}]
+
 # Lines are handed on when they arrive, not when a clock ticks. The child writes
 # a line only after the one before it has been read, so a reader that sleeps for
 # the shortest time Windows knows needs more than twenty seconds for these.

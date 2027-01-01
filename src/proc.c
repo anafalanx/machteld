@@ -312,7 +312,7 @@ typedef struct {
     wchar_t           *env_block;  /* what came of it, in UTF-16; the command that launches frees it */
     Tcl_Obj           *onout;      /* -onout prefix: each stdout line appended + evaluated (run only) */
     Tcl_Obj           *onerr;      /* -onerr prefix: each stderr line appended + evaluated (run only) */
-    Tcl_Obj           *onexit;
+    Tcl_Obj           *onexit;     /* each of these three is a list of one word at least */
     wj_window_mode     window;
     int                no_console; /* -console none: start without any console */
     int                private_desktop; /* -desktop private: its windows are on no screen */
@@ -573,14 +573,15 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
          * objects for later evaluation or conversion. */
         case OPT_STDIN: o->stdin_obj = value; break;
         case OPT_ENV:   o->env_obj = value; break;
-        case OPT_ONOUT: o->onout = value; break;
-        case OPT_ONERR: o->onerr = value; break;
-        case OPT_ONEXIT: {
+        /* A value written out in the call, such as {apply {{line} {...}}}, is text
+         * until it is taken as a list here. From then on every call has the same
+         * words, and Tcl compiles the script in them once and not for each line. */
+        case OPT_ONOUT: case OPT_ONERR: case OPT_ONEXIT: {
             Tcl_Size length;
             if (Tcl_ListObjLength(NULL, value, &length) != TCL_OK || length == 0)
-                return mt_errorf(interp, dom, "badvalue", "bad -onexit \"%s\": expected a nonempty command prefix",
-                                 Tcl_GetString(value));
-            o->onexit = value;
+                return mt_errorf(interp, dom, "badvalue", "bad %s \"%s\": expected a nonempty command prefix",
+                                 name, Tcl_GetString(value));
+            *(option == OPT_ONOUT ? &o->onout : option == OPT_ONERR ? &o->onerr : &o->onexit) = value;
             break;
         }
         case OPT_CONSOLE: case OPT_DESKTOP: case OPT_BREAKAWAY: case OPT_WAIT: case OPT_TRUNCATE: {

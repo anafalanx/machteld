@@ -15,8 +15,8 @@ Machteld's root Job Object and its own kill-on-close job before user code runs.
 
 ```tcl
 run ?-timeout duration? ?-mem size? ?-cpu duration? ?-dir path? \
-    ?-env dict? ?-arg0 word? ?-stdin bytes? ?-onout script? \
-    ?-onerr script? ?-inherit? ?-console default|none? \
+    ?-env dict? ?-arg0 word? ?-stdin bytes? ?-onout commandPrefix? \
+    ?-onerr commandPrefix? ?-inherit? ?-console default|none? \
     ?-desktop default|private? ?-breakaway deny|allow? \
     ?-wait tree|root? ?-truncate keep|error? \
     ?--? command ?arg ...?
@@ -51,9 +51,12 @@ Use `--` when `command` or one of its arguments could be read as an option.
   The child need not read all of it: when it stops reading or ends, the rest is
   dropped and its result is returned as usual.
   Without `-stdin`, captured mode connects standard input to `NUL`.
-- `-onout script` and `-onerr script` stream complete lines to callbacks. The
+- `-onout commandPrefix` and `-onerr commandPrefix` stream complete lines to
+  callbacks. The prefix is a nonempty Tcl list, a command and perhaps its first
+  arguments, such as `{lappend ::lines}` or `{apply {{line} {puts $line}}}`. Any
+  other value fails with `{MACHTELD RUN badvalue}` before the program starts. The
   line (without newline or a trailing carriage return) is appended as one
-  argument to the script prefix and evaluated at global scope. Callback-mode
+  argument, and the command is evaluated at global scope. Callback-mode
   output must be valid UTF-8. Each line is limited to 16 MiB of incoming bytes,
   excluding LF but including an optional trailing CR. The limit is enforced
   during reading, including for a line that never ends. The final partial line
