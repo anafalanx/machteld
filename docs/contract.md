@@ -22,8 +22,8 @@ the contracted floor, and ARM64 is not a target. These are the platform policy,
 not a claim of acceptance on every listed OS. The baseline was tested on the
 Windows 11 build PC and in hosted Windows Server 2025 CI. Record fresh
 acceptance results for every release on both target families.
-The binary may start on older builds — ConPTY has existed since Windows 10
-1809 — but that API minimum does not widen the supported platform policy.
+On an older Windows the host says what it needs and ends before it does
+anything else. Windows itself refuses the executable before Windows 10 1809.
 
 ## Entry and package
 

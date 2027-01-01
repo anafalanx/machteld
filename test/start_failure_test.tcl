@@ -212,6 +212,18 @@ RaiseException 0xC0000005 1 0 NULL}
     set seen [ran {} $fixture error-mode]
     check "a child inherits that Windows shows no error windows" [expr {([string trim [dict get $seen out]] & 3) == 3}] $seen
 
+    # An older Windows, as the compatibility layer shows it to one process.
+    set environment [list {*}$environment __COMPAT_LAYER WIN8RTM]
+    set older [format {Machteld %s needs Windows 11 24H2 or Windows Server 2025 (build 26100) or newer; this is Windows build 9200} [version]]
+    foreach arguments {--version missing.tcl} {
+        set seen [ran {} $exe $arguments]
+        check "an older Windows gets one line that says what is needed, for $arguments" [expr {
+            [dict get $seen exit] == 1 && [dict get $seen out] eq "" && [dict get $seen err] eq "$older\n"}] $seen
+    }
+    set seen [started shortcut $exe missing.tcl]
+    check "an older Windows gets that line in a box" [expr {[oneBox $seen $name $older] && [dict get $seen exit] == 1}] $seen
+    set environment [lrange $environment 0 1]
+
     # A full log moves aside. It never grows without end.
     writeText $log [string repeat "an old entry\n" 90000]
     set result [run -timeout 90s -dir $work -env $environment -- $fixture start null $exe missing.tcl]

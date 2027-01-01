@@ -72,6 +72,9 @@ windows are off for the host and for everything it starts, unless a child turns
 them on again. Windows then keeps no record of such a crash, and the log is the
 only one.
 
+Machteld needs Windows 11 24H2 or Windows Server 2025, both build 26100, or
+newer. On an older Windows it says so and ends with code 1.
+
 ## Where packages come from
 
 Tcl's and Tk's script libraries, packages, modules and encodings come from the
@@ -122,7 +125,7 @@ A renamed copy such as `notes.exe` runs an opted-in `notes.tcl` next to it when 
 
 ## Standalone executables
 
-Use `machteld.exe wrap app.dict -o FieldNotes.exe --gui` for a standalone Windows app. The executable always runs its own verified entry, even if a matching `.tcl` file is beside it. Arguments such as `--help` and `--docs` reach that entry. `app launch` adds an internal generation check when starting another instance. The full host carries the searchable offline manual. Wrapped executables carry their licenses and the app's selected assets.
+Use `machteld.exe wrap app.dict -o FieldNotes.exe --gui` for a standalone Windows app. The executable always runs its own verified entry, even if a matching `.tcl` file is beside it. Arguments such as `--help` and `--docs` reach that entry. `app launch` adds an internal generation check when starting another instance. The full host carries the searchable offline manual. Wrapped executables carry their licenses and the app's selected assets. Everything above about messages, exit codes, packages and the Windows version holds for them too.
 
 ## Replacing a copy that runs
 

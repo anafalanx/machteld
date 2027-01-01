@@ -21,6 +21,7 @@
 #define PATH_UNITS 1024
 #define LOG_BYTES_MAX (1024 * 1024)
 #define BOX_MILLISECONDS (5 * 60 * 1000)
+#define WINDOWS_FLOOR 26100      /* Windows 11 24H2 and Windows Server 2025 */
 
 static char text[TEXT_MAX];      /* UTF-8, as it is written to a file or pipe */
 static WCHAR wide[TEXT_MAX];     /* the same for a console or a message box */
@@ -339,6 +340,16 @@ Machteld_ContainFaults(void)
     (void)SetThreadStackGuarantee(&stack);
     (void)SetUnhandledExceptionFilter(native_fault);
     (void)signal(SIGABRT, aborted);
+
+    typedef LONG (WINAPI *version_proc)(OSVERSIONINFOW *);
+    OSVERSIONINFOW version = {.dwOSVersionInfoSize = sizeof version};
+    version_proc get_version = (version_proc)(void (*)(void))GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (get_version != NULL && get_version(&version) == 0 &&
+            version.dwBuildNumber < WINDOWS_FLOOR) {
+        Machteld_Refuse(1, L"Machteld %hs needs Windows 11 24H2 or Windows Server 2025 (build %d)"
+            L" or newer; this is Windows build %lu", MACHTELD_VERSION, WINDOWS_FLOOR, version.dwBuildNumber);
+    }
     (void)Tcl_SetPanicProc(panic);
 }
 
