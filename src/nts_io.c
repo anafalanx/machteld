@@ -3,6 +3,10 @@
 #include "nts_client.h"
 #include <wchar.h>
 
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
 /* Available since Windows 8. MinGW's current headers provide GetAddrInfoExW
  * but omit the two completion functions exported by the same system DLL. */
 WINSOCK_API_LINKAGE INT WSAAPI GetAddrInfoExCancel(LPHANDLE);
@@ -82,6 +86,11 @@ int nts_connect(NtsJob *job, const wchar_t *host, unsigned short port, int type,
             NtsSocket attempt = {.job = job};
             attempt.fd = WSASocketW(a->ai_family, type, a->ai_protocol, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
             if (attempt.fd == INVALID_SOCKET) continue;
+            /* "Port unreachable" is a packet too, and no more authentic than any
+             * other. It does not end the wait for a time sample. */
+            BOOL report = FALSE;
+            DWORD returned;
+            if (type == SOCK_DGRAM) WSAIoctl(attempt.fd, SIO_UDP_CONNRESET, &report, sizeof report, NULL, 0, &returned, NULL, NULL);
             attempt.event = WSACreateEvent();
             if (attempt.event != WSA_INVALID_EVENT && WSAEventSelect(attempt.fd, attempt.event, FD_CONNECT|FD_READ|FD_WRITE|FD_CLOSE) == 0) {
                 if (connect(attempt.fd, a->ai_addr, (int)a->ai_addrlen) == 0) ok = 1;
@@ -119,6 +128,7 @@ int nts_recv(NtsSocket *s, void *data, size_t cap) {
         int v = recv(s->fd, data, (int)cap, 0);
         if (v >= 0) return v;
         int err = WSAGetLastError();
+        if (err == WSAEMSGSIZE) return 0;   /* a datagram too long to be an answer */
         if (err != WSAEWOULDBLOCK) {nts_fail(s->job, "receive", err); return -1;}
         if (!net_event(s)) return -1;
     }

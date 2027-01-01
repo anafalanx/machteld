@@ -123,6 +123,18 @@ static void answer(SOCKET udp,const unsigned char s2c[32],const unsigned char c2
 }
 int main(int argc,char **argv) {
     if(argc!=4) return 2;
+    if(!strcmp(mode,"forged")) {
+        /* What anyone could send to the client's port before the answer: a copy
+         * with another tag, another request's identifier, the time in clear,
+         * one byte, and more than any answer holds. */
+        static char flood[9000];
+        unsigned char forged[160];
+        memcpy(forged,p,160);forged[108]^=1;sendto(udp,(char *)forged,160,0,(struct sockaddr*)&src,len);
+        memcpy(forged,p,160);forged[60]^=1;sendto(udp,(char *)forged,160,0,(struct sockaddr*)&src,len);
+        sendto(udp,(char *)p,48,0,(struct sockaddr*)&src,len);
+        sendto(udp,(char *)p,1,0,(struct sockaddr*)&src,len);
+        sendto(udp,flood,sizeof flood,0,(struct sockaddr*)&src,len);
+    }
     mode=argv[1];WSADATA w;
     if(WSAStartup(MAKEWORD(2,2),&w))die("Winsock");
     EVP_PKEY *root_key=EVP_PKEY_Q_keygen(NULL,NULL,"EC","P-256"),*key=EVP_PKEY_Q_keygen(NULL,NULL,"EC","P-256");

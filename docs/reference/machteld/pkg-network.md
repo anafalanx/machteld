@@ -25,10 +25,10 @@ commands: machteld::network, ::machteld::network::wifi, ::machteld::network::pin
   restriction leaves the adapter identity available and omits the private
   measurements. An empty adapter list with `status ok` means that Windows
   enumerated zero interfaces.
-- `::machteld::network::ping sourceIPv4 destinationIPv4 ?timeoutMs?`
+- `::machteld::network::ping sourceIPv4 destinationIPv4 ?-timeout duration?`
   sends one IPv4 echo using the supplied preferred address of an active
-  local interface. Both arguments are numeric IPv4 literals. The deadline
-  defaults to 1,000 ms and accepts 1 through 60,000 ms. A result with
+  local interface. Both arguments are numeric IPv4 literals. The wait
+  defaults to `1s` and can be at most `60s`. A result with
   `status ok` supplies `rttms` and `winerror 0`. A `timeout` or `error`
   supplies the Windows/IP status in `winerror`. The call waits for its
   result. Use a worker for Tk applications that need to remain responsive
@@ -80,11 +80,11 @@ vwait ::done
 
 ## Authenticated network time
 
-`::machteld::network::nts sample hostname ?-port port? ?-timeout ms?
+`::machteld::network::nts sample hostname ?-port port? ?-timeout duration?
 ?-trustroot derBytes?` obtains one authenticated Network Time Security
 sample. The host name selects the TLS key-exchange server. Port defaults
-to 4460. The deadline covers resolution, TLS, key negotiation and the UDP
-exchange. It defaults to 5,000 ms and accepts 1 through 120,000 ms.
+to 4460. The time covers resolution, TLS, key negotiation and the UDP
+exchange. It defaults to `5s` and can be at most `2m`.
 
 The result contains `unixms`, the estimated UTC Unix time in milliseconds
 at receipt, `rttms`, the measured UDP round-trip time, and the authenticated
@@ -104,6 +104,11 @@ Each request performs fresh key establishment and releases its session keys
 and cookies when it finishes. The client accepts up to 16 KiB of key-exchange
 records, 2 KiB per cookie and an 8 KiB UDP reply. There are no automatic retries.
 
+Anyone can send a packet to the client's port. One that does not authenticate is
+dropped, and the client keeps waiting for the real reply until its time is up, as
+RFC 8915 says. So a server that answers wrongly is a timeout, and the message then
+counts what was dropped.
+
 `::machteld::network::nts start hostname ?options?` starts the same
 exchange asynchronously and returns a request command. `$request status`
 returns `pending`, `ok`, `error`, `timeout` or `cancelled`. `$request result`
@@ -115,7 +120,7 @@ Tk programs can poll `status` with `after` while their window handles input.
 
 On timeout, cancellation or a premature result lookup, the error code is
 `MACHTELD NTS timeout`, `MACHTELD NTS cancelled` or `MACHTELD NTS pending`.
-Transport, certificate, protocol and authentication failures report
+Transport, certificate and protocol failures report
 `MACHTELD NTS failed stage code`. A successful sample contains no key or
 cookie material. The public API only reads the system clock.
 

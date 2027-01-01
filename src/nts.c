@@ -68,11 +68,14 @@ static int sample(NtsJob *j, NtsKeys *keys, NtsSocket *udp) {
     LARGE_INTEGER freq, start, stop;
     QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start);
     if (!nts_send(udp, query, query_len)) goto done;
-    int n = nts_recv(udp, reply, sizeof reply);
-    QueryPerformanceCounter(&stop);
-    if (n < 0) goto done;
-    if (NtsEf_ParseResponse(reply, (size_t)n, uid, keys->s2c, cookies, lengths, &count)) {
-        nts_fail(j, "NTS authentication", ERROR_INVALID_DATA); goto done;
+    /* Anyone can send a packet to this port. One that is not authentic is
+     * discarded, and the wait for the real answer goes on (RFC 8915, 5.7). */
+    for (;;) {
+        int n = nts_recv(udp, reply, sizeof reply);
+        QueryPerformanceCounter(&stop);
+        if (n < 0) goto done;
+        if (!NtsEf_ParseResponse(reply, (size_t)n, uid, keys->s2c, cookies, lengths, &count)) break;
+        InterlockedIncrement(&j->dropped);
     }
     if ((reply[0] & 0x3f) != 0x24 || (reply[0] >> 6) == 3 || reply[1] == 0 || reply[1] > 15 ||
         memcmp(reply+24, h+40, 8) || (!be32(reply+32) && !be32(reply+36)) ||
@@ -146,7 +149,13 @@ static int result(Tcl_Interp *ip, NtsJob *j, int wait) {
         Tcl_SetErrorCode(ip, "MACHTELD", "NTS", "failed", j->stage, number, NULL);
         Tcl_SetObjResult(ip, Tcl_ObjPrintf("%s failed (code %s)", j->stage, number)); return TCL_ERROR;
     }
-    case NTS_TIMEOUT: return failed(ip, "timeout", "NTS request expired");
+    case NTS_TIMEOUT: {
+        LONG dropped = InterlockedCompareExchange(&j->dropped, 0, 0);
+        failed(ip, "timeout", "the NTS request ran out of time");
+        if (dropped) Tcl_AppendPrintfToObj(Tcl_GetObjResult(ip),
+            " (packets dropped as not authentic: %ld)", dropped);
+        return TCL_ERROR;
+    }
     case NTS_CANCELLED: return failed(ip, "cancelled", "NTS request was cancelled");
     default: return failed(ip, "pending", "NTS request is still running");
     }
@@ -167,7 +176,7 @@ static int nts_cmd(void *unused, Tcl_Interp *ip, int objc, Tcl_Obj *const objv[]
     int op;
     static const char *const ops[] = {"sample","start",NULL};
     if (objc < 3 || (objc-3)%2) {
-        Tcl_WrongNumArgs(ip,1,objv,"sample|start hostname ?-port port? ?-timeout milliseconds? ?-trustroot derBytes?");
+        Tcl_WrongNumArgs(ip,1,objv,"sample|start hostname ?-port port? ?-timeout duration? ?-trustroot derBytes?");
         return TCL_ERROR;
     }
     if (Tcl_GetIndexFromObj(ip,objv[1],ops,"operation",TCL_EXACT,&op) != TCL_OK) return TCL_ERROR;
@@ -175,15 +184,17 @@ static int nts_cmd(void *unused, Tcl_Interp *ip, int objc, Tcl_Obj *const objv[]
     const char *host = Tcl_GetStringFromObj(objv[2], &chars);
     if (chars < 1 || chars > 253 || strspn(host,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:-") != (size_t)chars)
         return failed(ip,"badvalue","expected an ASCII DNS name or IP literal");
-    int port = 4460, timeout = 5000;
+    int port = 4460;
+    Tcl_WideInt timeout = 5000;
     unsigned char *root = NULL; Tcl_Size n = 0;
     static const char *const opt[] = {"-port","-timeout","-trustroot",NULL};
     for (int i = 3; i < objc; i += 2) {
         int k; if (Tcl_GetIndexFromObj(ip,objv[i],opt,"option",TCL_EXACT,&k) != TCL_OK) return TCL_ERROR;
-        if (k < 2) {
-            int *dest = k == 0 ? &port : &timeout;
-            if (Tcl_GetIntFromObj(ip,objv[i+1],dest) != TCL_OK) return TCL_ERROR;
-            if (*dest < 1 || *dest > (k == 0 ? 65535 : 120000)) return failed(ip,"badvalue","port or timeout is out of range");
+        if (k == 0) {
+            if (Tcl_GetIntFromObj(ip,objv[i+1],&port) != TCL_OK) return TCL_ERROR;
+            if (port < 1 || port > 65535) return failed(ip,"badvalue","expected a -port from 1 through 65535");
+        } else if (k == 1) {
+            if (Machteld_Duration(ip,"NTS","-timeout",objv[i+1],120000,&timeout) != TCL_OK) return TCL_ERROR;
         } else {
             root = Tcl_GetBytesFromObj(ip,objv[i+1],&n);
             if (!root || n < 1 || n > 65536) return failed(ip,"badvalue","expected one DER trust root of at most 64 KiB");
@@ -191,7 +202,7 @@ static int nts_cmd(void *unused, Tcl_Interp *ip, int objc, Tcl_Obj *const objv[]
     }
     NtsJob *j = calloc(1,sizeof *j);
     if (!j) return failed(ip,"oserror","cannot allocate NTS request");
-    j->refs = 1; j->port = (unsigned short)port; j->deadline = GetTickCount64() + timeout;
+    j->refs = 1; j->port = (unsigned short)port; j->deadline = GetTickCount64() + (ULONGLONG)timeout;
     for (Tcl_Size i = 0; i < chars; ++i) j->host[i] = (unsigned char)host[i];
     if (root) {
         j->trust = malloc((size_t)n);

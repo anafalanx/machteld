@@ -112,14 +112,14 @@ int main(int argc, char **argv) {
         list_mode = 1; expect(ip, "dict get [::machteld::network::wifi] status", "restricted");
         list_mode = 2; expect(ip, "dict get [::machteld::network::wifi] winerror", "1062");
         expected_source = htonl(0xc0000202); outcome = IP_SUCCESS;
-        expect(ip, "dict get [::machteld::network::ping 192.0.2.2 192.0.2.1 91] rttms", "7");
+        expect(ip, "dict get [::machteld::network::ping 192.0.2.2 192.0.2.1 -timeout 91ms] rttms", "7");
         expected_source = htonl(0xc0000203); outcome = IP_REQ_TIMED_OUT;
-        expect(ip, "dict get [::machteld::network::ping 192.0.2.3 192.0.2.1 91] status", "timeout");
+        expect(ip, "dict get [::machteld::network::ping 192.0.2.3 192.0.2.1 -timeout 91ms] status", "timeout");
         outcome = ERROR_TIMEOUT;
-        expect(ip, "dict get [::machteld::network::ping 192.0.2.3 192.0.2.1 91] status", "timeout");
+        expect(ip, "dict get [::machteld::network::ping 192.0.2.3 192.0.2.1 -timeout 91ms] status", "timeout");
         outcome = IP_DEST_NET_UNREACHABLE;
-        expect(ip, "dict get [::machteld::network::ping 192.0.2.3 192.0.2.1 91] status", "error");
-        expect(ip, "dict get [::machteld::network::ping 192.0.2.9 192.0.2.1 91] winerror", "1168");
+        expect(ip, "dict get [::machteld::network::ping 192.0.2.3 192.0.2.1 -timeout 91ms] status", "error");
+        expect(ip, "dict get [::machteld::network::ping 192.0.2.9 192.0.2.1 -timeout 91ms] winerror", "1168");
     }
     Tcl_DeleteInterp(ip); Tcl_Finalize();
     if (sent != 160 || closed != sent || allocations || handle_tally) return 1;
