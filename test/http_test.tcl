@@ -81,10 +81,10 @@ if {[lindex $argv 0] eq "server"} {
         # Not on ::1, which "localhost" means too, and first.
         lappend ports [lindex [chan configure [socket -server [list accept $name] -myaddr 127.0.0.1 0] -sockname] 2]
     }
-    set channel [open [lindex $argv 1].new w]
-    puts $channel $ports
-    close $channel
-    file rename [lindex $argv 1].new [lindex $argv 1]
+    # Not through a file that the test waits for: Windows can still refuse to
+    # open one that has just got its name.
+    puts $ports
+    flush stdout
     vwait forever
 }
 
@@ -136,17 +136,10 @@ proc carried {request} {
     }]
 }
 
-set work [file tempdir]
-set server [child start -timeout 120s -- [info nameofexecutable] [file normalize [info script]] server [file join $work ports]]
+set server [child start -timeout 120s -channels -- [info nameofexecutable] [file normalize [info script]] server]
 try {
-    set deadline [expr {[clock milliseconds] + 15000}]
-    while {![file exists [file join $work ports]]} {
-        if {[clock milliseconds] > $deadline} {error "the test server did not start: [child info $server]"}
-        after 20
-    }
-    set channel [open [file join $work ports]]
-    lassign [read $channel] a b
-    close $channel
+    if {[gets [dict get [child info $server] stdout] line] < 0} {error "the test server did not start: [child info $server]"}
+    lassign $line a b
     set ports [dict create A $a B $b]
     set secret [dict create Authorization {Bearer SECRET} Cookie sid=1 X-Api-Key k]
     set names {authorization cookie x-api-key}
@@ -325,8 +318,5 @@ try {
         check "[list $url] is no URL for http" {[outcome http get $url] eq "badvalue"}
     }
     check "nothing of that was sent either" {[seen] eq {}}
-} finally {
-    child close $server
-    file delete -force -- $work
-}
+} finally {child close $server}
 puts "HTTP requests: $checks checks passed"
