@@ -16,10 +16,11 @@ planned for the release after this one. [Roadmap](docs/roadmap.md)
 
 ## Machteld 31
 
-The next release is 31, and this branch prepares it. One number now names the
+The next release is 31, and this source prepares it. One number now names the
 product, the Windows file and the Tcl package: `machteld.exe --version` and
-`package present machteld` both answer `31`. The last signed release is
-[0.51](https://github.com/anafalanx/machteld/releases/tag/v0.51).
+`package present machteld` both answer `31`. Until it is out, the newest
+download is [0.21](https://github.com/anafalanx/machteld/releases/tag/v0.21).
+0.51, the release before 31, is no longer offered here.
 
 Release 31 removes the X language and repairs the runtime. The X compiler is
 in no later release than 0.51; programs that 0.51 packed from X sources carry

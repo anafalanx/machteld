@@ -615,8 +615,10 @@ public release with X. It also brought faster JSON, `json children` and
 `intervals gaps`, which stay.
 
 On 2027-01-01 the owner ended this line: X moved to a repository of its own.
-The tag `v0.51` keeps the last state here. The two sections below describe the
-unsigned work that 0.50 was built on.
+The tag `v0.51` keeps the last state here; the executable is no longer offered
+for download. The two sections below describe the unsigned work that 0.50 was
+built on.
+
 ## 30 — Unsigned runtime baseline
 
 On 2026-11-25 the owner closed 0.22 as an unsigned development milestone.
@@ -629,7 +631,8 @@ The runtime includes supervised Tcl jobs, the upstream SQLite binding,
 same-version archive workers, atomic file publication and process-owned
 locks. The desktop changes cover metadata-only path inspection, quiet workers,
 attended child windows and process-scoped clipboard ownership. The beta also
-corrected Tcl control flow through `scope`. [Beta 1 scope and release checklist](https://github.com/anafalanx/machteld/blob/2de876a3791bda43c439504dae8a5ffef70715f9/docs/releases/0.22-beta.1.md)
+corrected Tcl control flow through `scope`. Its scope and checklist are in
+`docs/releases/0.22-beta.1.md`.
 
 The Tcl package reports `30`, and the fixed Windows file version
 is `30.0.0.0`. An existing entry with a requirement of `22-` accepts 30.
@@ -701,7 +704,7 @@ the PC and hosted binaries still differed. Substituting just the hosted
 MSYS2 `default-manifest.o` in a local replay reproduced the hosted SHA-256.
 Controlling that link input allowed later baselines to demonstrate
 whole-executable equality on both hosts. Subsequent comparisons are recorded
-in `docs/releases/0.30-qualification.md`. [Hosted verification](https://github.com/anafalanx/machteld/actions/runs/45636999191)
+in `docs/releases/0.30-qualification.md`. Hosted run 45636999191.
 
 The build PC and hosted CI may run unsigned builds. Executables produced in
 CI stay in the job and expire with it. Other machines use signed releases.
