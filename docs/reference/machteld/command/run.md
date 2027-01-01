@@ -36,7 +36,9 @@ Use `--` when `command` or one of its arguments could be read as an option.
   elapsed time, a CPU percentage, or an aggregate tree limit.
 - `-dir path` selects the working directory; the default is inherited.
 - `-env dict` overlays environment names and values on the inherited
-  environment. Names compare case-insensitively on Windows.
+  environment. Names compare case-insensitively on Windows, so `Path` and
+  `PATH` in one dictionary are an error. A value, and the environment as a whole,
+  may have any size.
 - `-arg0 word` changes only argument zero after executable resolution.
 - `-stdin bytes` supplies the child's standard input and then closes it. A
   bytearray is written byte-for-byte; any other value is written as UTF-8.

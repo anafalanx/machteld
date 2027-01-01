@@ -28,7 +28,7 @@ one whose wait completed.
 
 ## Errors
 
-Raised codes are `WAIT badvalue`, `WAIT nohandle`, `WAIT oserror`, and
+Raised codes are `WAIT nohandle`, `WAIT oserror`, and
 `WAIT usage`. A stale, foreign, duplicated, or unsupported handle is rejected.
 
 ## Lifetime and timeouts

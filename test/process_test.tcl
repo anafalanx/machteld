@@ -227,6 +227,41 @@ check "custom environment is merged, overridden, and ordinally sorted" [expr {
         ZZZ_MACHTELD_ENV=end]
 }]
 
+# Windows limits neither a variable nor the environment as a whole. Inherited and
+# set ones together are far beyond the 32768 characters of older versions here.
+set ::env(MACHTELD_LARGE_A) [string repeat a 30000]
+set ::env(MACHTELD_LARGE_B) [string repeat b 30000]
+try {
+    set many {}
+    for {set index 0} {$index < 2000} {incr index} { lappend many MACHTELD_MANY_[expr {$index * 7919 % 2003}] $index }
+    set result [run -env [list MACHTELD_LARGE_C [string repeat c 40000] machteld_large_a short {*}$many] -- \
+        $FIXTURE environment-order MACHTELD_LARGE_A MACHTELD_LARGE_B MACHTELD_LARGE_C MACHTELD_MANY_1999]
+} finally { unset ::env(MACHTELD_LARGE_A) ::env(MACHTELD_LARGE_B) }
+check "an environment may have any size" [expr {
+    [dict get $result status] eq "ok" &&
+    [lmap line [split [string trim [dict get $result out]] \n] {string length $line}] eq {22 30017 40017 23}}]
+foreach {label script code text} [list \
+    "one name twice, in any case" {run -env {Path a PATH b} -- x} {RUN badvalue} {-env names "PATH" twice*} \
+    "a name with an equals sign" {run -env {a=b c} -- x} {RUN badvalue} {bad name "a=b" in -env*} \
+    "a name that is empty" {run -env {{} c} -- x} {RUN badvalue} {bad name "" in -env*} \
+    "a name without a value" {run -env {lonely} -- x} {RUN badvalue} {bad -env "lonely"*} \
+    "a value with NUL" {run -env [list name a\0b] -- x} {RUN badvalue} {the value of "name" in -env contains NUL} \
+    "an argument with NUL" {child start -- cmd.exe a\0b} {CHILD badvalue} {word 2 of the command contains NUL} \
+    "a folder with NUL" {detach -dir a\0b -- x} {DETACH badvalue} {the folder in -dir contains NUL} \
+    "a duration without its unit" {run -timeout 5 -- x} {RUN badvalue} {bad -timeout "5": expected a duration*} \
+    "a duration that is too long" {run -timeout 2000h -- x} {RUN badvalue} {*4294967294ms} \
+    "a size that is none" {child start -mem much -- x} {CHILD badvalue} {bad -mem "much": expected a size*} \
+    "a word that is not in the list" {run -console maybe -- x} {RUN badvalue} {bad -console "maybe": expected default or none} \
+    "an unknown option" {detach -timeout 5s -- x} {DETACH usage} {unknown option "-timeout": expected -arg0, -dir, -env, or --*} \
+    "an option without its value" {run -dir} {RUN usage} {option -dir needs a value} \
+    "no command" {pty spawn -mem 1M} {PTY usage} {usage: pty spawn*} \
+    "a token of nobody" {child info child#x} {CHILD nohandle} {no child "child#x" in this interpreter} \
+    "an unknown subcommand" {watch look} {WATCH usage} {unknown subcommand "look": expected start,*}] {
+    set failed [catch {eval $script} message options]
+    check "the error for $label says what was wrong" [expr {
+        $failed && [dict get $options -errorcode] eq [list MACHTELD {*}$code] && [string match $text $message]}]
+}
+
 set ::callback_lines {}
 set result [run -onout {lappend ::callback_lines} -- cmd /c "echo one&echo two"]
 check "run stdout callback remains supported" [expr {$::callback_lines eq {one two}}]

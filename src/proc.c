@@ -250,7 +250,7 @@ typedef struct {
     const char        *dir;
     Tcl_Obj           *stdin_obj;  /* the -stdin value; NULL => child stdin is the null device */
     Tcl_Obj           *env_obj;    /* the -env {K V ...} list, or NULL to inherit */
-    wchar_t           *env_block;  /* built UTF-16 env block (borrowed; the command owns the buffer) */
+    wchar_t           *env_block;  /* what came of it, in UTF-16; the command that launches frees it */
     Tcl_Obj           *onout;      /* -onout prefix: each stdout line appended + evaluated (run only) */
     Tcl_Obj           *onerr;      /* -onerr prefix: each stderr line appended + evaluated (run only) */
     Tcl_Obj           *onexit;
@@ -302,358 +302,282 @@ static int no_program(Tcl_Interp *interp, const char *domain, const char *name) 
                : mt_errorf(interp, domain, "notfound", "no program \"%s\" in the folders of PATH", name);
 }
 
-/* Build a UTF-16 environment block into buf (cap wchars): the inherited
- * environment with the given key/value overrides applied (case-insensitive key;
- * the override wins). pairs is a Tcl list {K V K V ...}. Returns 0 (buf holds a
- * double-NUL-terminated block) or -1 and sets *err on bad input / overflow. buf
- * is the caller's (stack) buffer -- valid only for that frame, which suffices
- * because CreateProcess copies the block into the child at launch. */
-static const char *obj_no_nul(Tcl_Obj *obj, Tcl_Size *len) {
-    const char *s = Tcl_GetStringFromObj(obj, len);
-    return memchr(s, '\0', (size_t)*len) == NULL ? s : NULL;
+/* The text of a value, or NULL when it contains U+0000. Windows' strings end
+ * there, so the rest would be lost without a word. Tcl keeps that character as
+ * the two bytes C0 80. */
+static const char *text_of(Tcl_Obj *value) {
+    Tcl_Size length;
+    const char *text = Tcl_GetStringFromObj(value, &length);
+    return strstr(text, "\xC0\x80") == NULL && strlen(text) == (size_t)length ? text : NULL;
 }
 
+/* One entry of a child's environment, NAME=VALUE. `order` keeps entries of the
+ * same name in the order they came in, what -env sets before what is inherited. */
 typedef struct {
     const wchar_t *text;
-    size_t text_len;
-    size_t name_len;
+    int name_length;
+    size_t order;
     wchar_t *owned;
 } env_item;
 
 /* Ordinary entries are NAME=VALUE. Windows' per-drive current-directory
  * entries are exceptional: =C:=C:\path has the name =C:, so its separator is
  * the second '='. They must be copied and sorted with the ordinary entries. */
-static size_t env_name_len(const wchar_t *entry) {
-    size_t n = entry[0] == L'=' ? 1 : 0;
+static int env_name_length(const wchar_t *entry) {
+    int n = entry[0] == L'=' ? 1 : 0;
     while (entry[n] != L'\0' && entry[n] != L'=') n++;
     return n;
 }
 
 /* Windows requires environment names in case-insensitive Unicode ordinal
- * order, without locale influence. A zero return is an API failure; otherwise
- * the result is one of CSTR_LESS_THAN, CSTR_EQUAL, CSTR_GREATER_THAN. */
-static int env_name_compare(const wchar_t *a, size_t na,
-                            const wchar_t *b, size_t nb) {
-    if (na > INT_MAX || nb > INT_MAX) return 0;
-    return CompareStringOrdinal(a, (int)na, b, (int)nb, TRUE);
+ * order, without locale influence. */
+static int env_name_order(const env_item *a, const env_item *b) {
+    return CompareStringOrdinal(a->text, a->name_length, b->text, b->name_length, TRUE) - CSTR_EQUAL;
 }
 
-static int build_env_block(Tcl_Interp *interp, Tcl_Obj *pairs, wchar_t *buf, size_t cap, const char **err) {
-    Tcl_Size np;
-    Tcl_Obj **pv;
-    if (Tcl_ListObjGetElements(interp, pairs, &np, &pv) != TCL_OK) { *err = "bad -env value"; return -1; }
-    if (np % 2 != 0) { *err = "-env needs key/value pairs"; return -1; }
-    if (np / 2 > INT_MAX) { *err = "environment too large"; return -1; }
-    int nover = (int)(np / 2);
+static int env_item_order(const void *a, const void *b) {
+    const env_item *x = (const env_item *)a, *y = (const env_item *)b;
+    int order = env_name_order(x, y);
+    return order != 0 ? order : x->order < y->order ? -1 : x->order > y->order;
+}
 
-    wchar_t **okey = (wchar_t **)calloc((size_t)(nover ? nover : 1), sizeof(wchar_t *));
-    size_t *okey_len = (size_t *)calloc((size_t)(nover ? nover : 1), sizeof(size_t));
-    if (okey == NULL || okey_len == NULL) {
-        free(okey);
-        free(okey_len);
-        *err = "out of memory";
-        return -1;
+/* The UTF-16 environment block for a child: ours with the {NAME VALUE ...} of
+ * -env on top. Windows limits neither the block nor a variable in it, so its
+ * size is whatever it takes. malloc'd; NULL with the error in the interpreter. */
+static wchar_t *build_env_block(Tcl_Interp *interp, const char *dom, Tcl_Obj *pairs) {
+    Tcl_Size words;
+    Tcl_Obj **word;
+    if (Tcl_ListObjGetElements(NULL, pairs, &words, &word) != TCL_OK || words % 2 != 0) {
+        mt_errorf(interp, dom, "badvalue", "bad -env \"%s\": expected a dictionary of names and values",
+                  Tcl_GetString(pairs));
+        return NULL;
     }
-    int rc = 0;
-    const char *e2 = NULL;
-    for (int j = 0; j < nover; j++) {
-        Tcl_Size nk = 0;
-        const char *key = obj_no_nul(pv[2 * j], &nk);
-        if (key == NULL || nk == 0 || memchr(key, '=', (size_t)nk) != NULL) {
-            rc = -1;
-            e2 = "environment keys must be nonempty and contain neither NUL nor '='";
-            break;
-        }
-        okey[j] = mt_utf8_to_wide(key);
-        if (okey[j] == NULL) { rc = -1; e2 = "bad -env entry"; break; }
-        okey_len[j] = wcslen(okey[j]);
-        for (int k = 0; k < j; k++) {
-            int comparison = env_name_compare(okey[k], okey_len[k], okey[j], okey_len[j]);
-            if (comparison == 0) {
-                rc = -1;
-                e2 = "cannot compare environment keys";
-                break;
-            }
-            if (comparison == CSTR_EQUAL) {
-                rc = -1;
-                e2 = "duplicate environment key";
-                break;
-            }
-        }
-        if (rc != 0) break;
+    size_t set = (size_t)words / 2, count = set, room = 2;
+    wchar_t *inherited = GetEnvironmentStringsW(), *block = NULL;
+    for (wchar_t *e = inherited; e != NULL && *e != L'\0'; e += wcslen(e) + 1) count++;
+    env_item *items = (env_item *)calloc(count + 1, sizeof(*items));
+    if (inherited == NULL || items == NULL) {
+        mt_error(interp, dom, "oserror", "cannot copy the environment: out of memory");
+        goto done;
     }
+    for (size_t i = 0; i < set; i++) {
+        const char *name = text_of(word[2 * i]), *value = text_of(word[2 * i + 1]);
+        if (name == NULL || name[0] == '\0' || strchr(name, '=') != NULL) {
+            mt_errorf(interp, dom, "badvalue",
+                      "bad name \"%s\" in -env: a variable needs a name without \"=\" and NUL",
+                      Tcl_GetString(word[2 * i]));
+            goto done;
+        }
+        if (value == NULL) {
+            mt_errorf(interp, dom, "badvalue", "the value of \"%s\" in -env contains NUL", name);
+            goto done;
+        }
+        Tcl_Obj *entry = Tcl_ObjPrintf("%s=%s", name, value);
+        items[i].owned = mt_utf8_to_wide(Tcl_GetString(entry));
+        Tcl_BounceRefCount(entry);
+        if (items[i].owned == NULL) {
+            mt_errorf(interp, dom, "badvalue", "\"%s\" in -env is not valid Unicode", name);
+            goto done;
+        }
+        items[i].text = items[i].owned;
+    }
+    size_t at = set;
+    for (wchar_t *e = inherited; *e != L'\0'; e += wcslen(e) + 1) items[at++].text = e;
+    for (size_t i = 0; i < count; i++) {
+        items[i].order = i;
+        items[i].name_length = env_name_length(items[i].text);
+        room += wcslen(items[i].text) + 1;
+    }
+    qsort(items, count, sizeof(*items), env_item_order);
 
-    LPWCH env = NULL;
-    env_item *items = NULL;
-    size_t nitems = 0;
-    size_t pos = 0;
+    block = (wchar_t *)malloc(room * sizeof(wchar_t));
+    if (block == NULL) { mt_error(interp, dom, "oserror", "cannot copy the environment: out of memory"); goto done; }
+    size_t used = 0;
+    const env_item *kept = NULL;
+    for (size_t i = 0; i < count; i++) {
+        if (kept != NULL && kept->owned != NULL && env_name_order(kept, &items[i]) == 0) {
+            if (items[i].owned == NULL) continue; /* -env sets it */
+            mt_errorf(interp, dom, "badvalue", "-env names \"%s\" twice; Windows ignores case here",
+                      Tcl_GetString(word[2 * items[i].order]));
+            free(block);
+            block = NULL;
+            goto done;
+        }
+        kept = &items[i];
+        size_t n = wcslen(kept->text) + 1;
+        wmemcpy(block + used, kept->text, n);
+        used += n;
+    }
+    block[used] = L'\0';
+    if (used == 0) block[1] = L'\0'; /* an empty block still ends in two */
 
-    /* Collect inherited entries, including =X: drive-current-directory state,
-     * but skip an ordinary entry when a caller override names it. Keep pointers
-     * into the inherited block until the sorted block has been emitted. */
-    env = rc == 0 ? GetEnvironmentStringsW() : NULL;
-    if (rc == 0 && env == NULL) { rc = -1; e2 = "cannot read inherited environment"; }
-    size_t inherited_count = 0;
-    for (wchar_t *e = env; e != NULL && *e; e += wcslen(e) + 1) inherited_count++;
-    if (rc == 0 && inherited_count > SIZE_MAX - (size_t)nover) {
-        rc = -1;
-        e2 = "environment too large";
-    }
-    if (rc == 0) {
-        size_t capacity = inherited_count + (size_t)nover;
-        items = (env_item *)calloc(capacity ? capacity : 1, sizeof(*items));
-        if (items == NULL) { rc = -1; e2 = "out of memory"; }
-    }
-    for (wchar_t *e = env; e != NULL && *e && rc == 0; ) {
-        size_t elen = wcslen(e);
-        size_t klen = env_name_len(e);
-        int overridden = 0;
-        for (int j = 0; j < nover; j++) {
-            int comparison = env_name_compare(e, klen, okey[j], okey_len[j]);
-            if (comparison == 0) {
-                rc = -1;
-                e2 = "cannot compare environment keys";
-                break;
-            }
-            if (comparison == CSTR_EQUAL) { overridden = 1; break; }
-        }
-        if (rc == 0 && !overridden) {
-            items[nitems].text = e;
-            items[nitems].text_len = elen;
-            items[nitems].name_len = klen;
-            nitems++;
-        }
-        e += elen + 1;
-    }
-
-    /* Materialize caller overrides as ordinary NAME=VALUE entries. Keys were
-     * already validated and de-duplicated case-insensitively above. */
-    for (int j = 0; j < nover && rc == 0; j++) {
-        Tcl_Size nv = 0;
-        const char *value = obj_no_nul(pv[2 * j + 1], &nv);
-        wchar_t *wv = value ? mt_utf8_to_wide(value) : NULL;
-        size_t lk = okey_len[j], lv = wv ? wcslen(wv) : 0;
-        if (value == NULL) { rc = -1; e2 = "environment values may not contain NUL"; }
-        else if (okey[j] == NULL || wv == NULL) { rc = -1; e2 = "bad -env entry"; }
-        else if (lk >= cap || lv >= cap || lk + lv + 2 > cap) {
-            rc = -1;
-            e2 = "environment too large";
-        }
-        else {
-            size_t entry_len = lk + 1 + lv;
-            wchar_t *entry = (wchar_t *)malloc((entry_len + 1) * sizeof(wchar_t));
-            if (entry == NULL) {
-                rc = -1;
-                e2 = "out of memory";
-            } else {
-                memcpy(entry, okey[j], lk * sizeof(wchar_t));
-                entry[lk] = L'=';
-                memcpy(entry + lk + 1, wv, lv * sizeof(wchar_t));
-                entry[entry_len] = L'\0';
-                items[nitems].text = entry;
-                items[nitems].text_len = entry_len;
-                items[nitems].name_len = lk;
-                items[nitems].owned = entry;
-                nitems++;
-            }
-        }
-        free(wv);
-    }
-
-    /* Stable insertion sort is ample for a block capped at 32K characters and
-     * lets CompareStringOrdinal failures remain reportable. Case-insensitive
-     * equal names retain their inherited order. */
-    for (size_t i = 1; i < nitems && rc == 0; i++) {
-        env_item item = items[i];
-        size_t j = i;
-        while (j > 0) {
-            int comparison = env_name_compare(items[j - 1].text, items[j - 1].name_len,
-                                              item.text, item.name_len);
-            if (comparison == 0) {
-                rc = -1;
-                e2 = "cannot sort environment";
-                break;
-            }
-            if (comparison != CSTR_GREATER_THAN) break;
-            items[j] = items[j - 1];
-            j--;
-        }
-        items[j] = item;
-    }
-
-    for (size_t i = 0; i < nitems && rc == 0; i++) {
-        if (pos >= cap || items[i].text_len > cap - pos - 1) {
-            rc = -1;
-            e2 = "environment too large";
-            break;
-        }
-        memcpy(buf + pos, items[i].text, items[i].text_len * sizeof(wchar_t));
-        pos += items[i].text_len;
-        buf[pos++] = L'\0';
-    }
-    if (rc == 0) {
-        size_t closing_nuls = nitems == 0 ? 2 : 1;
-        if (closing_nuls > cap - pos) { rc = -1; e2 = "environment too large"; }
-        else while (closing_nuls-- > 0) buf[pos++] = L'\0';
-    }
-
-    for (size_t i = 0; i < nitems; i++) free(items[i].owned);
+done:
+    for (size_t i = 0; items != NULL && i < set; i++) free(items[i].owned);
     free(items);
-    if (env != NULL) FreeEnvironmentStringsW(env);
-    for (int j = 0; j < nover; j++) free(okey[j]);
-    free(okey);
-    free(okey_len);
-    if (rc != 0) *err = e2;
-    return rc;
+    if (inherited != NULL) FreeEnvironmentStringsW(inherited);
+    return block;
+}
+
+static const struct { const char *name; unsigned bit; } option_names[] = {
+    { "-arg0", OPT_ARG0 },         { "-breakaway", OPT_BREAKAWAY }, { "-channels", OPT_CHANNELS },
+    { "-console", OPT_CONSOLE },   { "-cpu", OPT_CPU },             { "-dir", OPT_DIR },
+    { "-env", OPT_ENV },           { "-inherit", OPT_INHERIT },     { "-mem", OPT_MEM },
+    { "-onerr", OPT_ONERR },       { "-onexit", OPT_ONEXIT },       { "-onout", OPT_ONOUT },
+    { "-stdin", OPT_STDIN },       { "-timeout", OPT_TIMEOUT },     { "-window", OPT_WINDOW }
+};
+enum { OPTION_COUNT = sizeof(option_names) / sizeof(option_names[0]) };
+
+/* The option a word stands for, or 0 with an error that lists those allowed here. */
+static unsigned option_of(Tcl_Interp *interp, const char *dom, Tcl_Obj *word, unsigned allowed) {
+    const char *text = Tcl_GetString(word);
+    for (int i = 0; i < OPTION_COUNT; i++) {
+        if ((option_names[i].bit & allowed) && strcmp(text, option_names[i].name) == 0)
+            return option_names[i].bit;
+    }
+    Tcl_Obj *message = Tcl_ObjPrintf("unknown option \"%s\": expected ", text);
+    for (int i = 0; i < OPTION_COUNT; i++) {
+        if (option_names[i].bit & allowed) Tcl_AppendStringsToObj(message, option_names[i].name, ", ", (char *)NULL);
+    }
+    Tcl_AppendToObj(message, "or -- before the command", -1);
+    mt_error_obj(interp, dom, "usage", message);
+    return 0;
+}
+
+/* The place of a value in a list of words, or -1 with an error that names them. */
+static int word_of(Tcl_Interp *interp, const char *dom, const char *option, Tcl_Obj *value,
+                   const char *const *words) {
+    for (int i = 0; words[i] != NULL; i++) {
+        if (strcmp(Tcl_GetString(value), words[i]) == 0) return i;
+    }
+    Tcl_Obj *message = Tcl_ObjPrintf("bad %s \"%s\": expected ", option, Tcl_GetString(value));
+    for (int i = 0; words[i] != NULL; i++)
+        Tcl_AppendStringsToObj(message, i == 0 ? "" : words[i + 1] == NULL ? " or " : ", ", words[i], (char *)NULL);
+    return mt_error_obj(interp, dom, "badvalue", message) == TCL_ERROR ? -1 : 0;
+}
+
+/* A duration for which Windows can be asked to wait, in milliseconds; -1 with an error. */
+static long long wait_duration(Tcl_Interp *interp, const char *dom, const char *option, Tcl_Obj *value) {
+    long long ms = parse_duration_ms(Tcl_GetString(value));
+    if (ms >= 0 && (unsigned long long)ms < WJ_INFINITE) return ms;
+    mt_errorf(interp, dom, "badvalue", "bad %s \"%s\": expected a duration such as 500ms, 30s, 5m or 2h, "
+              "of at most 4294967294ms", option, Tcl_GetString(value));
+    return -1;
 }
 
 static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
                       Tcl_Obj *const objv[], int i0, unsigned allowed, run_opts *o) {
-    o->timeout_ms = -1;
-    o->mem = 0;
-    o->cpu_100ns = 0;
-    o->dir = NULL;
-    o->stdin_obj = NULL;
-    o->env_obj = NULL;
-    o->env_block = NULL;
-    o->onout = NULL;
-    o->onerr = NULL;
-    o->onexit = NULL;
-    o->channels = 0;
-    o->no_console = 0;
-    o->breakaway = 0;
-    o->window = WJ_WINDOW_DEFAULT;
-    /* Initialize every field because this structure lives on the stack. */
-    o->inherit = 0;
-    o->arg0 = NULL;
+    *o = (run_opts){ .timeout_ms = -1 };
     int i = i0;
     for (; i < objc; i++) {
-        Tcl_Size alen = 0;
-        const char *a = obj_no_nul(objv[i], &alen);
-        if (a == NULL) return mt_error(interp, dom, "badvalue", "option name may not contain NUL");
-        if (strcmp(a, "--") == 0) { i++; break; }
-        if (a[0] != '-' || a[1] == '\0') break;
-        if (strcmp(a, "-channels") == 0) {
-            if (!(allowed & OPT_CHANNELS)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->channels = 1;
-            continue;
-        }
-        if (strcmp(a, "-inherit") == 0) {
-            if (!(allowed & OPT_INHERIT)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->inherit = 1;
-            continue;
-        }
-        if (i + 1 >= objc) return mt_error(interp, dom, "usage", "option needs a value");
-        Tcl_Obj *value = objv[i + 1];
+        const char *name = Tcl_GetString(objv[i]);
+        if (strcmp(name, "--") == 0) { i++; break; }
+        if (name[0] != '-' || name[1] == '\0') break;
+        unsigned option = option_of(interp, dom, objv[i], allowed);
+        if (option == 0) return TCL_ERROR;
+        if (option == OPT_CHANNELS) { o->channels = 1; continue; }
+        if (option == OPT_INHERIT) { o->inherit = 1; continue; }
+        if (++i >= objc) return mt_errorf(interp, dom, "usage", "option %s needs a value", name);
+        Tcl_Obj *value = objv[i];
+        const char *text = text_of(value);
+        switch (option) {
         /* Options that take a Tcl VALUE rather than text. -stdin follows the
          * byte rule (machteld.h): a byte array is written exactly, anything
          * else as UTF-8; child_launch converts it where the writer's copy is
          * made. Reading the string representation here re-encoded every high
          * byte, so `-stdin $bytes` was never binary-safe. The others stay
          * objects for later evaluation or conversion. */
-        if (strcmp(a, "-stdin") == 0) {
-            if (!(allowed & OPT_STDIN)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->stdin_obj = value;
-            i++;
-            continue;
-        }
-        if (strcmp(a, "-env") == 0) {
-            if (!(allowed & OPT_ENV)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->env_obj = value;
-            i++;
-            continue;
-        }
-        if (strcmp(a, "-onout") == 0) {
-            if (!(allowed & OPT_ONOUT)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->onout = value;
-            i++;
-            continue;
-        }
-        if (strcmp(a, "-onerr") == 0) {
-            if (!(allowed & OPT_ONERR)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->onerr = value;
-            i++;
-            continue;
-        }
-        if (strcmp(a, "-onexit") == 0) {
-            if (!(allowed & OPT_ONEXIT)) return mt_error(interp, dom, "usage", "-onexit is supported only by child start");
+        case OPT_STDIN: o->stdin_obj = value; break;
+        case OPT_ENV:   o->env_obj = value; break;
+        case OPT_ONOUT: o->onout = value; break;
+        case OPT_ONERR: o->onerr = value; break;
+        case OPT_ONEXIT: {
             Tcl_Size length;
-            if (Tcl_ListObjLength(interp, value, &length) != TCL_OK || length == 0)
-                return mt_error(interp, dom, "badvalue", "-onexit expects a nonempty command prefix");
+            if (Tcl_ListObjLength(NULL, value, &length) != TCL_OK || length == 0)
+                return mt_errorf(interp, dom, "badvalue", "bad -onexit \"%s\": expected a nonempty command prefix",
+                                 Tcl_GetString(value));
             o->onexit = value;
-            i++;
-            continue;
+            break;
         }
-        Tcl_Size vlen = 0;
-        const char *v = Tcl_GetStringFromObj(value, &vlen);
-        int has_nul = memchr(v, '\0', (size_t)vlen) != NULL;
-        if (strcmp(a, "-console") == 0) {
-            if (!(allowed & OPT_CONSOLE)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul || (strcmp(v, "default") != 0 && strcmp(v, "none") != 0))
-                return mt_error(interp, dom, "badvalue", "-console expects default or none");
-            o->no_console = strcmp(v, "none") == 0;
-        } else if (strcmp(a, "-breakaway") == 0) {
-            if (!(allowed & OPT_BREAKAWAY)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul || (strcmp(v, "deny") != 0 && strcmp(v, "allow") != 0))
-                return mt_error(interp, dom, "badvalue", "-breakaway expects deny or allow");
-            o->breakaway = strcmp(v, "allow") == 0;
-        } else if (strcmp(a, "-window") == 0) {
-            if (!(allowed & OPT_WINDOW)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (!has_nul && strcmp(v, "default") == 0) o->window = WJ_WINDOW_DEFAULT;
-            else if (!has_nul && (strcmp(v, "visible") == 0 || strcmp(v, "normal") == 0)) o->window = WJ_WINDOW_VISIBLE;
-            else if (!has_nul && strcmp(v, "hidden") == 0) o->window = WJ_WINDOW_HIDDEN;
-            else return mt_error(interp, dom, "badvalue", "-window expects default, visible, hidden or normal");
-        } else if (strcmp(a, "-timeout") == 0) {
-            if (!(allowed & OPT_TIMEOUT)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "duration may not contain NUL");
-            o->timeout_ms = parse_duration_ms(v);
-            if (o->timeout_ms < 0 || (unsigned long long)o->timeout_ms >= WJ_INFINITE)
-                return mt_error(interp, dom, "badvalue", "bad -timeout value");
-        } else if (strcmp(a, "-mem") == 0) {
-            if (!(allowed & OPT_MEM)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "byte size may not contain NUL");
-            long long b = parse_bytes(v);
-            if (b < 0) return mt_error(interp, dom, "badvalue", "bad -mem value");
-            o->mem = (unsigned long long)b;
-        } else if (strcmp(a, "-cpu") == 0) {
-            if (!(allowed & OPT_CPU)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "duration may not contain NUL");
-            long long d = parse_duration_ms(v);
-            if (d < 0 || (unsigned long long)d > (unsigned long long)LLONG_MAX / 10000ULL)
-                return mt_error(interp, dom, "badvalue", "bad -cpu value");
-            o->cpu_100ns = (unsigned long long)d * 10000ULL;
-        } else if (strcmp(a, "-dir") == 0) {
-            if (!(allowed & OPT_DIR)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "working directory may not contain NUL");
-            o->dir = v;
-        } else if (strcmp(a, "-arg0") == 0) {
-            if (!(allowed & OPT_ARG0)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "-arg0 may not contain NUL");
+        case OPT_CONSOLE: {
+            int word = word_of(interp, dom, name, value, (const char *const[]){ "default", "none", NULL });
+            if (word < 0) return TCL_ERROR;
+            o->no_console = word;
+            break;
+        }
+        case OPT_BREAKAWAY: {
+            int word = word_of(interp, dom, name, value, (const char *const[]){ "deny", "allow", NULL });
+            if (word < 0) return TCL_ERROR;
+            o->breakaway = word;
+            break;
+        }
+        case OPT_WINDOW: {
+            static const wj_window_mode modes[] = { WJ_WINDOW_DEFAULT, WJ_WINDOW_VISIBLE, WJ_WINDOW_HIDDEN,
+                                                    WJ_WINDOW_VISIBLE };
+            int word = word_of(interp, dom, name, value,
+                               (const char *const[]){ "default", "visible", "hidden", "normal", NULL });
+            if (word < 0) return TCL_ERROR;
+            o->window = modes[word];
+            break;
+        }
+        case OPT_TIMEOUT:
+            o->timeout_ms = wait_duration(interp, dom, name, value);
+            if (o->timeout_ms < 0) return TCL_ERROR;
+            break;
+        case OPT_MEM: {
+            long long bytes = parse_bytes(Tcl_GetString(value));
+            if (bytes < 0) return mt_errorf(interp, dom, "badvalue",
+                                            "bad -mem \"%s\": expected a size such as 512K, 128M or 2G",
+                                            Tcl_GetString(value));
+            o->mem = (unsigned long long)bytes;
+            break;
+        }
+        case OPT_CPU: {
+            /* Counted in units of 100 ns, which makes the longest one shorter. */
+            long long ms = parse_duration_ms(Tcl_GetString(value));
+            if (ms < 0 || ms > LLONG_MAX / 10000) return mt_errorf(interp, dom, "badvalue",
+                                            "bad -cpu \"%s\": expected a duration such as 500ms, 30s, 5m or 2h",
+                                            Tcl_GetString(value));
+            o->cpu_100ns = (unsigned long long)ms * 10000ULL;
+            break;
+        }
+        case OPT_DIR:
+            if (text == NULL) return mt_error(interp, dom, "badvalue", "the folder in -dir contains NUL");
+            o->dir = text;
+            break;
+        case OPT_ARG0:
+            if (text == NULL) return mt_error(interp, dom, "badvalue", "-arg0 contains NUL");
             /* Resolution uses the command name; -arg0 only changes argv[0]. */
-            o->arg0 = v;
-        } else {
-            return mt_error(interp, dom, "usage", "unknown option");
+            o->arg0 = text;
+            break;
         }
-        i++;
     }
     o->cmd_index = i;
     return TCL_OK;
 }
 
-/* -env is built into a caller-owned stack block that stays valid through the
- * launch; CreateProcess copies it into the child. One helper for the four
- * launchers, so the domain-labelled failure and the 32K-character cap cannot
- * drift between run, child start, detach, and pty spawn. */
-#define LAUNCH_ENV_CHARS 32768
-static int launch_env(Tcl_Interp *interp, const char *dom, run_opts *o,
-                      wchar_t *buf, size_t cap) {
-    if (o->env_obj == NULL) return TCL_OK;
-    const char *err = NULL;
-    if (build_env_block(interp, o->env_obj, buf, cap, &err) != 0) {
-        return mt_error(interp, dom, "badvalue", err);
+/* What the four launchers need beyond their options: the program and its
+ * arguments (the caller frees the array, not the words), and the environment of
+ * -env in o->env_block (the caller frees it). NULL with the error set. */
+static const char **launch_words(Tcl_Interp *interp, const char *dom, int objc, Tcl_Obj *const objv[],
+                                 run_opts *o, const char *usage, int *count) {
+    int n = objc - o->cmd_index;
+    if (n <= 0) { mt_errorf(interp, dom, "usage", "usage: %s ?--? command ?arg ...?", usage); return NULL; }
+    const char **words = (const char **)calloc((size_t)n, sizeof(char *));
+    if (words == NULL) { mt_error(interp, dom, "oserror", "out of memory"); return NULL; }
+    for (int i = 0; i < n; i++) {
+        words[i] = text_of(objv[o->cmd_index + i]);
+        if (words[i] == NULL) {
+            free(words);
+            mt_errorf(interp, dom, "badvalue", "word %d of the command contains NUL", i + 1);
+            return NULL;
+        }
     }
-    o->env_block = buf;
-    return TCL_OK;
+    if (o->env_obj != NULL && (o->env_block = build_env_block(interp, dom, o->env_obj)) == NULL) {
+        free(words);
+        return NULL;
+    }
+    *count = n;
+    return words;
 }
 
 /* ---- launch / reap / dict / free (shared core) ------------------------- */
@@ -1142,29 +1066,6 @@ static void child_free(child_t *c) {
     free(c);
 }
 
-/* Build the command argv (UTF-8) from objv[cmd_index..objc). Caller frees. */
-static const char **build_argv(Tcl_Interp *interp, const char *dom, int objc,
-                               Tcl_Obj *const objv[], int cmd_index, int *cargc) {
-    int n = objc - cmd_index;
-    if (n <= 0) return NULL;
-    const char **cargv = (const char **)calloc((size_t)n, sizeof(char *));
-    if (cargv == NULL) {
-        mt_error(interp, dom, "oserror", "out of memory");
-        return NULL;
-    }
-    for (int k = 0; k < n; k++) {
-        Tcl_Size len = 0;
-        cargv[k] = obj_no_nul(objv[cmd_index + k], &len);
-        if (cargv[k] == NULL) {
-            free(cargv);
-            mt_error(interp, dom, "badvalue", "command arguments may not contain NUL");
-            return NULL;
-        }
-    }
-    *cargc = n;
-    return cargv;
-}
-
 /* ---- live line streaming (run -onout / -onerr) ------------------------- *
  *
  * When a callback is supplied, run does NOT drain the pipe on a reader thread;
@@ -1356,20 +1257,13 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
                         "-inherit cannot be combined with -stdin: the child reads our stdin");
     }
     int cargc = 0;
-    if (o.cmd_index >= objc)
-        return mt_error(interp, "RUN", "usage", "run ?-opt val ...? ?--? command ?arg ...?");
-    const char **cargv = build_argv(interp, "RUN", objc, objv, o.cmd_index, &cargc);
+    const char **cargv = launch_words(interp, "RUN", objc, objv, &o, "run ?option value ...?", &cargc);
     if (cargv == NULL) return TCL_ERROR;
-
-    wchar_t envbuf[LAUNCH_ENV_CHARS];
-    if (launch_env(interp, "RUN", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) {
-        free(cargv);
-        return TCL_ERROR;
-    }
 
     const char *err = NULL;
     int stream = (o.onout != NULL || o.onerr != NULL);
     child_t *c = child_launch(interp, "RUN", ctx, &o, cargc, cargv, 0, stream);
+    free(o.env_block);
     free(cargv);
     if (c == NULL) return TCL_ERROR;
 
@@ -1400,7 +1294,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         return mt_error(interp, "CHILD", "usage", "child subcommand ?arg ...?");
     }
     if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
-        return mt_error(interp, "CHILD", "usage", "unknown child subcommand");
+        return mt_errorf(interp, "CHILD", "usage", "unknown subcommand \"%s\": expected start, wait, kill, info, list, close, present or shutdown", Tcl_GetString(objv[1]));
 
     if (idx == START) {
         run_opts o;
@@ -1413,16 +1307,10 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
                             "-channels cannot be combined with -stdin: write to the stdin channel instead");
         }
         int cargc = 0;
-        if (o.cmd_index >= objc)
-            return mt_error(interp, "CHILD", "usage", "child start ?-opt val ...? ?--? command ?arg ...?");
-        const char **cargv = build_argv(interp, "CHILD", objc, objv, o.cmd_index, &cargc);
+        const char **cargv = launch_words(interp, "CHILD", objc, objv, &o, "child start ?option value ...?", &cargc);
         if (cargv == NULL) return TCL_ERROR;
-        wchar_t envbuf[LAUNCH_ENV_CHARS];
-        if (launch_env(interp, "CHILD", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) {
-            free(cargv);
-            return TCL_ERROR;
-        }
         child_t *c = child_launch(interp, "CHILD", ctx, &o, cargc, cargv, 1, 0);
+        free(o.env_block);
         free(cargv);
         if (c == NULL) return TCL_ERROR;
         if (o.channels && child_channels(interp, c) != 0) {
@@ -1454,7 +1342,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     if (objc < 3) return mt_error(interp, "CHILD", "usage", "child subcommand token ?arg ...?");
     const char *token = Tcl_GetString(objv[2]);
     child_t *c = registry_find(ctx, token);
-    if (c == NULL) return mt_error(interp, "CHILD", "nohandle", "no such child");
+    if (c == NULL) return mt_errorf(interp, "CHILD", "nohandle", "no child \"%s\" in this interpreter", token);
 
     switch (idx) {
     case WAIT: {
@@ -1463,17 +1351,13 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
          * enforced by the monitor thread. */
         if (objc != 3 && objc != 5)
             return mt_error(interp, "CHILD", "usage", "child wait token ?-timeout duration?");
-        long long want = -1;
-        if (objc == 5) {
-            if (strcmp(Tcl_GetString(objv[3]), "-timeout") != 0)
-                return mt_error(interp, "CHILD", "usage", "unknown option");
-            want = parse_duration_ms(Tcl_GetString(objv[4]));
-            if (want < 0) return mt_error(interp, "CHILD", "badvalue", "bad -timeout value");
-            if ((unsigned long long)want >= WJ_INFINITE)
-                return mt_error(interp, "CHILD", "badvalue", "bad -timeout value");
-        }
         unsigned wait_ms = WJ_INFINITE;
-        if (want >= 0) wait_ms = (unsigned)want;
+        if (objc == 5) {
+            if (option_of(interp, "CHILD", objv[3], OPT_TIMEOUT) == 0) return TCL_ERROR;
+            long long want = wait_duration(interp, "CHILD", "-timeout", objv[4]);
+            if (want < 0) return TCL_ERROR;
+            wait_ms = (unsigned)want;
+        }
         int w = child_reap(c, wait_ms, &err);
         if (w == 1) {
             Tcl_SetObjResult(interp, child_dict_ex(interp, c, 1));
@@ -1547,7 +1431,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         if (objc >= 4) {
             int v;
             if (Tcl_GetIntFromObj(interp, objv[3], &v) != TCL_OK)
-                return mt_error(interp, "CHILD", "badvalue", "bad exit code");
+                return mt_errorf(interp, "CHILD", "badvalue", "bad exit code \"%s\": expected an integer", Tcl_GetString(objv[3]));
             code = (unsigned)v;
         }
         if (!c->reaped) {
@@ -1604,17 +1488,14 @@ static int WaitCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     int i = 1;
     if (i < objc && strcmp(Tcl_GetString(objv[i]), "-any") == 0) { any = 1; i++; }
     else if (i < objc && Tcl_GetString(objv[i])[0] == '-')
-        return mt_error(interp, "WAIT", "usage", "unknown option");
+        return mt_errorf(interp, "WAIT", "usage", "unknown option \"%s\": expected -any", Tcl_GetString(objv[i]));
     int n = objc - i;
     if (n <= 0) return mt_error(interp, "WAIT", "usage", "wait ?-any? token ...");
-    if (n > MAXIMUM_WAIT_OBJECTS) return mt_error(interp, "WAIT", "usage", "too many children to wait on (max 64)");
+    if (n > MAXIMUM_WAIT_OBJECTS) return mt_errorf(interp, "WAIT", "usage", "%d tokens given: Windows waits for at most 64 at once", n);
     for (int k = 0; k < n; k++) {
-        Tcl_Size len = 0;
-        const char *tok = obj_no_nul(objv[i + k], &len);
-        if (tok == NULL) return mt_error(interp, "WAIT", "badvalue", "handle token may not contain NUL");
         for (int j = 0; j < k; j++) {
-            if (strcmp(tok, Tcl_GetString(objv[i + j])) == 0)
-                return mt_error(interp, "WAIT", "usage", "duplicate handle token");
+            if (strcmp(Tcl_GetString(objv[i + k]), Tcl_GetString(objv[i + j])) == 0)
+                return mt_errorf(interp, "WAIT", "usage", "\"%s\" is given twice", Tcl_GetString(objv[i + k]));
         }
     }
 
@@ -1638,7 +1519,7 @@ static int WaitCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
                 w.ready = c->reaped || WaitForSingleObject(c->doneEv, 0) == WAIT_OBJECT_0;
             } else if (!watch_waitable(ctx, tok, &w)) {
                 Tcl_DecrRefCount(done);
-                return mt_error(interp, "WAIT", "nohandle", "no such child or watch");
+                return mt_errorf(interp, "WAIT", "nohandle", "no child or watch \"%s\" in this interpreter", tok);
             }
             if (w.ready) {
                 Tcl_ListObjAppendElement(interp, done, Tcl_NewStringObj(w.token, -1));
@@ -1691,9 +1572,7 @@ static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
     unsigned allowed = OPT_DIR | OPT_ARG0 | OPT_ENV;
     if (parse_opts(interp, "DETACH", objc, objv, 1, allowed, &o) != TCL_OK) return TCL_ERROR;
     int cargc = 0;
-    if (o.cmd_index >= objc)
-        return mt_error(interp, "DETACH", "usage", "detach ?-opt val ...? ?--? command ?arg ...?");
-    const char **cargv = build_argv(interp, "DETACH", objc, objv, o.cmd_index, &cargc);
+    const char **cargv = launch_words(interp, "DETACH", objc, objv, &o, "detach ?option value ...?", &cargc);
     if (cargv == NULL) return TCL_ERROR;
     char       *exe = NULL;
     int         result = TCL_ERROR;
@@ -1702,8 +1581,6 @@ static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
     void       *proch = NULL;
     int         pid = 0;
 
-    wchar_t envbuf[LAUNCH_ENV_CHARS];
-    if (launch_env(interp, "DETACH", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) goto cleanup;
     exe = wj_find_program(cargv[0], o.dir, o.env_block);
     if (exe == NULL) { no_program(interp, "DETACH", cargv[0]); goto cleanup; }
 
@@ -1729,6 +1606,7 @@ cleanup:
     if (proch) wj_proc_close(proch); /* stop supervising; the daemon runs on */
     if (nul) CloseHandle(nul);
     free(exe);
+    free(o.env_block);
     free(cargv);
     return result;
 }
@@ -1983,23 +1861,17 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
     int idx;
     if (objc < 2) return mt_error(interp, "PTY", "usage", "pty subcommand ?arg ...?");
     if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
-        return mt_error(interp, "PTY", "usage", "unknown pty subcommand");
+        return mt_errorf(interp, "PTY", "usage", "unknown subcommand \"%s\": expected spawn, send, read, close, list or info", Tcl_GetString(objv[1]));
 
     if (idx == SPAWN) {
         run_opts o;
         unsigned allowed = OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 | OPT_ENV | OPT_BREAKAWAY;
         if (parse_opts(interp, "PTY", objc, objv, 2, allowed, &o) != TCL_OK) return TCL_ERROR;
         int cargc = 0;
-        if (o.cmd_index >= objc)
-            return mt_error(interp, "PTY", "usage", "pty spawn ?-opt val ...? ?--? command ?arg ...?");
-        const char **cargv = build_argv(interp, "PTY", objc, objv, o.cmd_index, &cargc);
+        const char **cargv = launch_words(interp, "PTY", objc, objv, &o, "pty spawn ?option value ...?", &cargc);
         if (cargv == NULL) return TCL_ERROR;
-        wchar_t envbuf[LAUNCH_ENV_CHARS];
-        if (launch_env(interp, "PTY", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) {
-            free(cargv);
-            return TCL_ERROR;
-        }
         pty_t *p = pty_spawn(interp, ctx, &o, cargc, cargv, 80, 25);
+        free(o.env_block);
         free(cargv);
         if (p == NULL) return TCL_ERROR;
         Tcl_SetObjResult(interp, Tcl_NewStringObj(p->token, -1));
@@ -2017,7 +1889,7 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 
     if (objc < 3) return mt_error(interp, "PTY", "usage", "pty subcommand token ?arg ...?");
     pty_t *p = pty_find(ctx, Tcl_GetString(objv[2]));
-    if (p == NULL) return mt_error(interp, "PTY", "nohandle", "no such pty");
+    if (p == NULL) return mt_errorf(interp, "PTY", "nohandle", "no pty \"%s\" in this interpreter", Tcl_GetString(objv[2]));
 
     switch (idx) {
     /* INFO LOOKS WITHOUT TAKING. `pty read` consumes the child's output, so a
@@ -2137,11 +2009,9 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
             return mt_error(interp, "PTY", "usage", "pty read token ?-timeout duration?");
         DWORD timeout_ms = 0;
         if (objc == 5) {
-            if (strcmp(Tcl_GetString(objv[3]), "-timeout") != 0)
-                return mt_error(interp, "PTY", "usage", "unknown option");
-            long long t = parse_duration_ms(Tcl_GetString(objv[4]));
-            if (t < 0 || (unsigned long long)t >= WJ_INFINITE)
-                return mt_error(interp, "PTY", "badvalue", "bad -timeout value");
+            if (option_of(interp, "PTY", objv[3], OPT_TIMEOUT) == 0) return TCL_ERROR;
+            long long t = wait_duration(interp, "PTY", "-timeout", objv[4]);
+            if (t < 0) return TCL_ERROR;
             timeout_ms = (DWORD)t;
         }
         if (pty_output_result(p, interp)) return TCL_OK;
@@ -2423,7 +2293,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         return mt_error(interp, "WATCH", "usage", "watch subcommand ?arg ...?");
     }
     if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
-        return mt_error(interp, "WATCH", "usage", "unknown watch subcommand");
+        return mt_errorf(interp, "WATCH", "usage", "unknown subcommand \"%s\": expected start, read, close, list or info", Tcl_GetString(objv[1]));
 
     if (idx == START) {
         if (objc != 3 && objc != 4)
@@ -2433,7 +2303,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         for (int i = 3; i < objc; i++) {
             const char *a = Tcl_GetString(objv[i]);
             if (strcmp(a, "-recursive") == 0) { recursive = 1; }
-            else return mt_error(interp, "WATCH", "usage", "unknown option");
+            else return mt_errorf(interp, "WATCH", "usage", "unknown option \"%s\": expected -recursive", a);
         }
         wchar_t *wdir = mt_utf8_to_wide(dir);
         if (wdir == NULL) return mt_error(interp, "WATCH", "badvalue", "bad directory name");
@@ -2487,7 +2357,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
 
     if (objc < 3) return mt_error(interp, "WATCH", "usage", "watch subcommand token ?arg ...?");
     watch_t *w = watch_find(ctx, Tcl_GetString(objv[2]));
-    if (w == NULL) return mt_error(interp, "WATCH", "nohandle", "no such watch");
+    if (w == NULL) return mt_errorf(interp, "WATCH", "nohandle", "no watch \"%s\" in this interpreter", Tcl_GetString(objv[2]));
 
     /* Info reads queue state without consuming events. */
     if (idx == INFO) {
@@ -2533,13 +2403,12 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         if (strcmp(a, "-timeout") == 0) {
             if (saw_timeout) return mt_error(interp, "WATCH", "usage", "duplicate -timeout option");
             if (i + 1 >= objc) return mt_error(interp, "WATCH", "usage", "option needs a value");
-            tmo = parse_duration_ms(Tcl_GetString(objv[++i]));
-            if (tmo < 0 || (unsigned long long)tmo >= WJ_INFINITE)
-                return mt_error(interp, "WATCH", "badvalue", "bad -timeout value");
+            tmo = wait_duration(interp, "WATCH", "-timeout", objv[++i]);
+            if (tmo < 0) return TCL_ERROR;
             saw_timeout = 1;
             continue;
         }
-        return mt_error(interp, "WATCH", "usage", "unknown option");
+        return mt_errorf(interp, "WATCH", "usage", "unknown option \"%s\": expected -raw or -timeout", a);
     }
     if (tmo > 0) {
         EnterCriticalSection(&w->lock);

@@ -200,7 +200,7 @@ set ::machteld::manifest::native {
         }
     }
     wait {
-        kind c domain WAIT codes {badvalue nohandle oserror usage} options -any
+        kind c domain WAIT codes {nohandle oserror usage} options -any
         doc machteld/command/wait
     }
     watch {
