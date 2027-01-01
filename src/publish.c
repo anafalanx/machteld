@@ -129,16 +129,20 @@ fresh_access(const Present *present, int flush)
 static PSECURITY_DESCRIPTOR
 access_list(HANDLE file, DWORD *size, DWORD *error)
 {
-    *size = 0;
+    DWORD room = 0, ignored;
     *error = ERROR_SUCCESS;
-    if (GetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, NULL, 0, size) ||
+    if (GetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, NULL, 0, &room) ||
             GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
         return NULL;
     }
-    PSECURITY_DESCRIPTOR list = malloc(*size);
+    PSECURITY_DESCRIPTOR list = malloc(room);
     if (list == NULL) {
         *error = ERROR_NOT_ENOUGH_MEMORY;
-    } else if (!GetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, list, *size, size)) {
+    } else if (GetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, list, room, &ignored)) {
+        /* Ask the list itself. Of a file on a share Windows gives a size of 0
+         * here, and two lists of no length look equal. */
+        *size = GetSecurityDescriptorLength(list);
+    } else {
         *error = GetLastError();
         free(list);
         list = NULL;

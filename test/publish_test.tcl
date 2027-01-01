@@ -194,21 +194,34 @@ namespace eval ::publishTest {
         file stat $dest created
         # Long enough for a new creation time to differ.
         after 20
-        foreach how {bytes {bytes -flush} file} {
-            set options [lassign $how mode]
-            set value $how
-            if {$mode eq "file"} {
-                publish bytes $staged $how
-                set value $staged
+        # A server answers questions about rights in its own way.
+        set folders [list $home]
+        set share "//localhost/[string map {: $} $home]"
+        if {[file isdirectory $share]} {
+            lappend folders $share
+        } else {
+            puts "SKIP publication through a share: $share cannot be reached"
+        }
+        foreach folder $folders where {{} { on a share}} {
+            if {$folder eq {}} continue
+            set path [file join $folder shared.cfg]
+            foreach how {bytes {bytes -flush} file} {
+                set options [lassign $how mode]
+                set value $how$where
+                if {$mode eq "file"} {
+                    publish bytes $staged $value
+                    set value [file join $folder ready.tmp]
+                }
+                publish $mode $path $value {*}$options
+                set after [entry $dest]
+                file stat $dest now
+                check "publish $how$where keeps access rights" {[bytes $dest] eq "$how$where" && [rights $dest] eq $rights}
+                check "publish $how$where keeps attributes" {[dict get $after attributes] == [dict get $before attributes]}
+                check "publish $how$where keeps the creation time" {$now(ctime) == $created(ctime)}
             }
-            publish $mode $dest $value {*}$options
-            set after [entry $dest]
-            file stat $dest now
-            check "publish $how keeps access rights" {[bytes $dest] eq $how && [rights $dest] eq $rights}
-            check "publish $how keeps attributes" {[dict get $after attributes] == [dict get $before attributes]}
-            check "publish $how keeps the creation time" {$now(ctime) == $created(ctime)}
         }
         check "the new file has no rights of the staged one" {![string match "*ready.tmp*" [rights $dest]]}
+        check "nothing stays beside it" {[names $home] eq {shared.cfg}}
     }
 
     # One process replaces the file as fast as it can, while this one looks.
