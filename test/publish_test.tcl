@@ -89,6 +89,12 @@ namespace eval ::publishTest {
         check "a path over 260 characters is an ordinary path" {
             [publish bytes $deep one] eq $deep && [publish bytes $deep two -flush] eq $deep &&
             [bytes $deep] eq "two" && [names $long] eq {deep.txt}}
+        # "file delete -force" passes over what is this deep, and does not say so.
+        file delete $deep
+        while {$long ne $home} {
+            file delete $long
+            set long [file dirname $long]
+        }
         set other [file join $home other]
         file mkdir $other
         set junction [file join $home junction]
@@ -256,13 +262,14 @@ namespace eval ::publishTest {
         package require machteld::files
         if {![llength $parts]} {set parts {values refusals kept race killed}}
         foreach part $parts {
-            set home [file tempdir]
+            set home [file normalize [file tempdir]]
             try {
                 $part $home
             } finally {
                 foreach path [glob -nocomplain -directory $home *] {catch {file attributes $path -readonly 0}}
                 file delete -force -- $home
             }
+            if {[file exists $home]} { error "FAIL publish: $part left $home behind" }
         }
     }
 }

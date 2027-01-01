@@ -102,6 +102,9 @@ proc testLongPaths {scratch} {
         } message] == 0}]
         check "the file has its own name at $length characters" [expr {
             [file isfile $name] && [file isfile $name.other]}]
+        # "file delete -force" passes over what is this deep, and does not say so.
+        foreach suffix {{} -wal -shm -journal} {file delete $name$suffix $name.other$suffix}
+        while {[set name [file dirname $name]] ne $folder} {file delete $name}
     }
 }
 
@@ -177,5 +180,6 @@ try {
     catch {store close}
     file delete -force $marker
 }
+check "the test leaves nothing behind" [expr {![file exists $marker]}]
 puts "native filesystem: $checks checks, $failures failures"
 if {$failures} {exit 1}

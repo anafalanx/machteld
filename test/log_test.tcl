@@ -34,7 +34,7 @@ proc lines {path {profile strict}} {
 }
 
 set script [file normalize [info script]]
-set work [file tempdir]
+set work [file normalize [file tempdir]]
 try {
     set shared [file join $work shared.log]
     set start [file join $work start]
@@ -133,6 +133,15 @@ try {
     check "a channel takes over" { [dict get [log configure] channel] eq "stderr" && [dict get [log configure] file] eq {} }
 } finally {
     log configure -channel stderr
+    # "file delete -force" passes over what is this deep, and does not say so.
+    if {[info exists deep]} {
+        file delete [file join $deep deep.log]
+        while {$deep ne $work} {
+            file delete $deep
+            set deep [file dirname $deep]
+        }
+    }
     file delete -force -- $work
 }
+check "the test leaves nothing behind" { ![file exists $work] }
 puts "log files: $checks checks passed"
