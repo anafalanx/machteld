@@ -111,73 +111,78 @@ proc ::machteld::manifest {} {
 # naturally. The cleanup also runs when the body throws, and the body's
 # result or error goes on unchanged.
 #
-# "That it started" means by the body's own commands, however deep they call.
-# While a body waits in the event loop, handlers run that have nothing to do with
-# it: a timer of another part of the program, a pool that replaces a worker. What
-# they start is not the body's. So there is a current scope while a body runs,
-# and none while a command below runs the event loop, which is when Tcl calls
-# handlers. A body in a coroutine can be suspended while other code runs, so a
-# coroutine has a current scope of its own.
+# "That it started" means by the body's own commands, however deep they call, also
+# through a coroutine that they resume. While a body waits, the event loop calls
+# handlers that have nothing to do with it: a timer of another part of the program,
+# a pool that replaces a worker. And while a body in a coroutine is suspended, other
+# code runs. What those start is not the body's.
 namespace eval ::machteld {
-    variable SCOPE {}         ;# coroutine ({} outside) -> number of its current scope, 0 for none
+    # For each body that has begun, the innermost last: its number, its coroutine,
+    # and how many event loops ran when it got control.
+    variable SCOPES {}
     variable SCOPE_LAST 0
-    variable SCOPE_PAUSED {}  ;# what to restore after each running event loop
-    variable EVENT_LOOPS {vwait update tkwait tk_messageBox tk_getOpenFile tk_getSaveFile \
-        tk_chooseDirectory tk_chooseColor tk_popup}
 }
 
-# The scope to which a child belongs that is started now. child start asks.
-# A coroutine without a scope of its own acts for whoever resumed it.
+# The scope to which a child or pool belongs that is started now, or 0. child start
+# asks. It is that of the innermost body that is not suspended, unless an event
+# handler runs: then there are more event loops than when that body got control.
 proc ::machteld::ScopeCurrent {} {
-    variable SCOPE
-    return [dict getdef $SCOPE [info coroutine] [dict getdef $SCOPE {} 0]]
-}
-
-# Set the current scope here, or none of its own when number is empty. Returns
-# what it was.
-proc ::machteld::ScopeSwap {number} {
-    variable SCOPE
-    set here [info coroutine]
-    set before [dict getdef $SCOPE $here {}]
-    if {$number eq {}} { dict unset SCOPE $here } else { dict set SCOPE $here $number }
-    return $before
-}
-
-# Runs before and after each command that runs the event loop.
-proc ::machteld::ScopeEvents {args} {
-    variable SCOPE_PAUSED
-    if {[lindex $args end] eq "enter"} {
-        lappend SCOPE_PAUSED [ScopeSwap 0]
-    } else {
-        ScopeSwap [lindex $SCOPE_PAUSED end]
-        set SCOPE_PAUSED [lrange $SCOPE_PAUSED 0 end-1]
+    variable SCOPES
+    foreach scope [lreverse $SCOPES] {
+        lassign $scope number coroutine loops
+        if {[ScopeSleeps $coroutine]} continue
+        if {[EventLoops] == $loops} { return $number }
+        break
     }
+    return 0
+}
+
+# Whether a coroutine is suspended. Only then does Tcl run a probe in it.
+proc ::machteld::ScopeSleeps {coroutine} {
+    return [expr {$coroutine ne {} && ![catch {coroprobe $coroutine list}]}]
+}
+
+# Runs each time before a coroutine with open scopes goes on. They are the innermost
+# ones now, and only an event loop that begins from here on runs within their bodies.
+# A trace on yield would see the same, but slow down every coroutine there is.
+proc ::machteld::ScopeResumed {coroutine args} {
+    variable SCOPES
+    set loops [EventLoops]
+    if {[lrange [lindex $SCOPES end] 1 2] eq [list $coroutine $loops]} return
+    if {![ScopeSleeps $coroutine]} return ;# it runs already, and Tcl will say so
+    set own [lsearch -all -inline -exact -index 1 $SCOPES $coroutine]
+    set others [lsearch -all -inline -not -exact -index 1 $SCOPES $coroutine]
+    set SCOPES [concat $others [lmap scope $own {lreplace $scope 2 2 $loops}]]
 }
 
 proc ::machteld::scope {body} {
+    variable SCOPES
     variable SCOPE_LAST
-    variable EVENT_LOOPS
-    variable POOL
-    # Once is enough, but Tk can come later and brings some of them.
-    foreach name $EVENT_LOOPS {
-        if {[info commands ::$name] ne {} &&
-                {{enter leave} ::machteld::ScopeEvents} ni [trace info execution ::$name]} {
-            trace add execution ::$name {enter leave} ::machteld::ScopeEvents
-        }
-    }
     set number [incr SCOPE_LAST]
-    set outer [ScopeSwap $number]
+    set coroutine [info coroutine]
+    # This variable ends with this procedure, also when the coroutine is deleted.
+    trace add variable number unset [list ::machteld::ScopeEnd $number $coroutine]
+    if {$coroutine ne {}} { trace add execution $coroutine enter [list ::machteld::ScopeResumed $coroutine] }
+    lappend SCOPES [list $number $coroutine [EventLoops]]
     catch {uplevel 1 $body} result options
-    ScopeSwap $outer
-    dict for {token pool} $POOL {
-        if {[dict get $pool scope] == $number} { catch {PoolClose $token} }
-    }
-    foreach token [ScopeChildren $number] { catch {::machteld::child close $token} }
+    unset number
     # Returning through this procedure consumes one level. Restore that level
     # so the caller receives the same completion it would get from the body.
     dict incr options -level
     return -options $options $result
 }
+
+proc ::machteld::ScopeEnd {number coroutine args} {
+    variable SCOPES
+    variable POOL
+    set SCOPES [lsearch -all -inline -not -exact -index 0 $SCOPES $number]
+    if {$coroutine ne {}} { catch {trace remove execution $coroutine enter [list ::machteld::ScopeResumed $coroutine]} }
+    dict for {token pool} $POOL {
+        if {[dict get $pool scope] == $number} { catch {PoolClose $token} }
+    }
+    foreach token [ScopeChildren $number] { catch {::machteld::child close $token} }
+}
+
 # Remove ANSI/VT escape sequences from text, so output captured from a
 # pseudo-console (pty read) can be matched or displayed as clean text. Strips CSI
 # (ESC [ ...), OSC (ESC ] ... BEL/ST), and the common two/one-char ESC sequences

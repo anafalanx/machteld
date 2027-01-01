@@ -377,6 +377,14 @@ scope {
 check "scope closes a pool of its body with every worker" [expr {[child list] eq $before}]
 check "a pool closed by its scope is gone, not broken" [expr {
     [errcode_of {pool info $inner_pool}] eq {MACHTELD POOL nohandle}}]
+proc make_pool {} { set ::inner_pool [pool create -width 1 -- $::MT $::WORKER] }
+coroutine pool_body apply {{} { scope { coroutine pool_maker make_pool } }}
+check "so is one that a coroutine made for a body in another coroutine" [expr {
+    [errcode_of {pool info $inner_pool}] eq {MACHTELD POOL nohandle} && [child list] eq $before}]
+coroutine pool_body apply {{} { scope { make_pool; yield } }}
+rename pool_body {}
+check "and one whose coroutine is deleted in the scope" [expr {
+    [errcode_of {pool info $inner_pool}] eq {MACHTELD POOL nohandle} && [child list] eq $before}]
 
 # A pool from outside keeps its workers, whenever they were started: by a submit
 # in the body, or by the event loop while the body waits for an answer.

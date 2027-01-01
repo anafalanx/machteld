@@ -147,12 +147,13 @@ proc ::machteld::PoolCreate {argl} {
 # pipes. Returns the child token.
 proc ::machteld::PoolSpawn {tok} {
     variable POOL
+    variable SCOPES
     set cmd [dict get $POOL $tok cmd]
     set launch [dict get $POOL $tok launch]
     # A worker is its pool's and ends with it, whichever scope runs just now.
-    set scope [ScopeSwap 0]
+    lappend SCOPES [list 0 {} [EventLoops]]
     set failed [catch {child start -channels {*}$launch -- {*}$cmd} c]
-    ScopeSwap $scope
+    set SCOPES [lrange $SCOPES 0 end-1]
     if {$failed} { Fail POOL launch "pool: cannot start a worker: $c" }
     set ci [child info $c]
     set in  [dict get $ci stdin]

@@ -2727,6 +2727,30 @@ static int TokenNumberCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const
     return TCL_OK;
 }
 
+/* ::machteld::EventLoops: how many event loops run on this thread, one within the
+ * other. Tcl calls event handlers from the two functions below and from nowhere
+ * else, whatever it is that waits: vwait, update, a dialog, an open menu, in this
+ * interpreter or in another one. So a handler runs when there are more of them
+ * than before. Tcl does not tell their number, but the stack shows it. */
+static int EventLoopsCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    enum { PART = 256 };
+    void *caller[PART];
+    int loops = 0;
+    (void)cd;
+    if (objc != 1) { Tcl_WrongNumArgs(interp, 1, objv, NULL); return TCL_ERROR; }
+    for (ULONG seen = 0, found = PART; found == PART; seen += PART) {
+        found = RtlCaptureStackBackTrace(seen, PART, caller, NULL);
+        for (ULONG i = 0; i < found; i++) {
+            DWORD64 image = 0;
+            const RUNTIME_FUNCTION *function = RtlLookupFunctionEntry((DWORD64)(uintptr_t)caller[i], &image, NULL);
+            uintptr_t start = function != NULL ? (uintptr_t)image + function->BeginAddress : 0;
+            loops += start == (uintptr_t)Tcl_DoOneEvent || start == (uintptr_t)Tcl_ServiceAll;
+        }
+    }
+    Tcl_SetObjResult(interp, Tcl_NewIntObj(loops));
+    return TCL_OK;
+}
+
 /* ::machteld::ScopeChildren number: the children that the body of a scope started. */
 static int ScopeChildrenCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     Tcl_WideInt number;
@@ -2813,6 +2837,7 @@ int Machteldproc_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::machteld::pty", PtyCmd, ctx, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::watch", WatchCmd, ctx, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::TokenNumber", TokenNumberCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::machteld::EventLoops", EventLoopsCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::ScopeChildren", ScopeChildrenCmd, ctx, NULL);
     Tcl_CreateExitHandler(proc_atexit, ctx);
     Tcl_SetAssocData(interp, "machteld::proc", proc_interp_delete, ctx);

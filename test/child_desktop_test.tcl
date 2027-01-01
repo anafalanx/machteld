@@ -1,8 +1,8 @@
 package require machteld
 
 # Programs with windows on a desktop of their own, and photographs of what they
-# show there. The gate runs this through desktop_runner.exe, so that even a fault
-# of this feature shows nothing on the screen.
+# show there. Also what a scope closes while a menu or a dialog is open. The gate
+# runs this through desktop_runner.exe, so that nothing of it is on the screen.
 if {[llength $argv] != 1 || ![exec [lindex $argv 0] --private-test-desktop]} {
     error "usage: desktop_runner.exe machteld.exe child_desktop_test.tcl window_fixture.exe"
 }
@@ -128,6 +128,45 @@ try {
     check "a program on our own desktop can be photographed too" [expr {
         [lsearch -exact [titles] "photo behind"] >= 0 &&
         [about 30000 [seen [child photo $token -title "photo behind"]] #ff0000]}]
+
+    # While a menu or a dialog of Windows is open, Tcl's timers and idle handlers go
+    # on. What they start is not the scope's whose body has opened it.
+    $user function EndMenu int {}
+    $user function FindWindowW ulonglong {class {winstring nullifempty} title {winstring nullifempty}}
+    $user function PostMessageW int {window ulonglong message uint first ulonglong second longlong}
+    menu .menu -tearoff 0
+    .menu add command -label entry
+    proc start_waiting {name} {
+        set folder [file join $::work $name[incr ::folders]]
+        file mkdir $folder
+        set ::started($name) [child start -dir $folder -timeout 2m -- $::fixture direct MachteldScope hidden]
+    }
+    proc dismiss {} {
+        EndMenu
+        set dialog [FindWindowW #32770 {}]
+        if {$dialog != 0} { PostMessageW $dialog 0x10 0 0 }
+        set ::dismissal [after 50 dismiss]
+    }
+    foreach {label open} {
+        "a menu" {.menu post 100 100}
+        "the font dialog" {tk fontchooser show}
+        "a message box" {tk_messageBox -message text}
+    } {
+        after 0 {
+            start_waiting ofTimer
+            after idle {start_waiting ofIdleTime; dismiss}
+        }
+        scope {
+            start_waiting ofBody
+            eval $open
+        }
+        after cancel $dismissal
+        set alive [lsort [lmap {name token} [array get started] {if {$token in [child list]} {set name} else continue}]]
+        check "a scope that has $label open closes only what its body started ($alive)" [expr {
+            [array size started] == 3 && $alive eq {ofIdleTime ofTimer}}]
+        foreach name $alive { child close $started($name) }
+        array unset started
+    }
 } finally {
     foreach token $tokens { catch {child close $token} }
     file delete -force $work

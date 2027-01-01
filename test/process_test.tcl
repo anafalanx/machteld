@@ -113,8 +113,8 @@ try {
 }
 
 # A scope closes what its body started, and nothing that an event handler started
-# while the body waited. Handlers run in vwait and update, in a nested scope of
-# their own too, and while a coroutine with a scope is suspended.
+# while the body waited. Handlers run in every event loop, whatever command began
+# to wait, in this interpreter or in another one. They can have a scope of their own.
 proc start_hanging {name} { set ::started($name) [child start -- $::FIXTURE hang 60000] }
 proc alive_ones {} { lsort [lmap {name token} [array get ::started] {if {$token in [child list]} {set name} else continue}] }
 proc close_ones {} {
@@ -126,14 +126,18 @@ proc nested_in_handler {} {
     start_hanging ofHandler
     set ::handled 1
 }
-foreach {label wait} {
-    vwait  {vwait ::handled}
-    update {while {![info exists ::handled]} {update; after 5}}
+set other [interp create]
+foreach {label when wait} {
+    "vwait"                            {after 20}   {vwait ::handled}
+    "update"                           {after 20}   {while {![info exists ::handled]} {update; after 5}}
+    "update idletasks"                 {after idle} {update idletasks}
+    "another interpreter"              {after 20}   {while {![info exists ::handled]} {interp eval $::other update; after 5}}
+    "another interpreter's idle time"  {after idle} {interp eval $::other update}
 } {
     unset -nocomplain ::handled
     scope {
         start_hanging ofBodyBefore
-        after 20 nested_in_handler
+        {*}$when nested_in_handler
         eval $wait
         start_hanging ofBodyAfter
     }
@@ -141,6 +145,7 @@ foreach {label wait} {
         [lsort [array names ::started]] eq {ofBodyAfter ofBodyBefore ofHandler ofNested} && [alive_ones] eq {ofHandler}}]
     close_ones
 }
+interp delete $other
 scope {
     catch {vwait ::no::such::namespace::variable}
     proc deeper {} { uplevel #0 {start_hanging ofBodyDeep} }
@@ -163,6 +168,61 @@ scope { start_hanging ofOther }
 check "a suspended scope is nobody else's ([alive_ones])" [expr {[alive_ones] eq {ofCoroutineBefore ofMain}}]
 suspended_scope
 check "and closes its own children when it ends ([alive_ones])" [expr {[alive_ones] eq {ofMain}}]
+close_ones
+
+# A coroutine that a body calls works for that body, wherever the body itself runs.
+proc generator {} { yield; start_hanging ofGenerator; yield }
+proc with_generator {} {
+    scope {
+        coroutine body_generator generator
+        body_generator
+        coroutine brief_generator start_hanging ofBriefOne
+    }
+    rename body_generator {}
+}
+foreach {label call} {"at the main level" {with_generator} "in a coroutine" {coroutine body_itself with_generator}} {
+    eval $call
+    check "a body $label closes what its coroutines started ([alive_ones])" [expr {
+        [lsort [array names ::started]] eq {ofBriefOne ofGenerator} && [alive_ones] eq {}}]
+    close_ones
+}
+
+# A scope ends with its coroutine, also when that is deleted. The next coroutine
+# with the same name has nothing to do with it.
+coroutine same_name suspended
+set asleep [alive_ones]
+rename same_name {}
+check "a scope ends when its coroutine is deleted ($asleep, then [alive_ones])" [expr {
+    $asleep eq {ofCoroutineBefore} && [alive_ones] eq {}}]
+scope { coroutine same_name start_hanging ofNamesake }
+check "the next coroutine with that name works for the body that calls it ([alive_ones])" [expr {
+    [info exists ::started(ofNamesake)] && [alive_ones] eq {}}]
+close_ones
+
+# A timer resumes a coroutine, and the scope in it waits too. A handler there calls
+# the coroutine once more, which Tcl refuses, since it runs already.
+proc waiting {} {
+    yield
+    scope {
+        start_hanging ofWaitingBefore
+        after 0 {catch {waiting_one} ::refused; start_hanging ofItsHandler; set ::handled 1}
+        vwait ::handled
+        start_hanging ofWaitingAfter
+        set ::turned 1
+        yield
+        uplevel #0 {start_hanging ofWaitingLast}
+    }
+}
+coroutine waiting_one waiting
+scope {
+    after 0 waiting_one
+    vwait ::turned
+    start_hanging ofMainAfter
+    waiting_one
+}
+check "a scope knows its own, whoever resumes its coroutine ([alive_ones])" [expr {
+    [string match {*already running} $::refused] && [alive_ones] eq {ofItsHandler} &&
+    [lsort [array names ::started]] eq {ofItsHandler ofMainAfter ofWaitingAfter ofWaitingBefore ofWaitingLast}}]
 close_ones
 
 # Ordinary results, Unicode argv, full-width exit codes, and callbacks form one

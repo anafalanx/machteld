@@ -37,12 +37,16 @@ still-running tree, and so is every pool that it created, with all its workers.
 Scopes nest naturally: what a body starts belongs to the innermost scope.
 `scope` adds no timeout.
 
-What the body started is what its own commands started, in procedures that it
-calls too. While the body waits in `vwait`, `update`, `tkwait`, `pool wait` or a
-dialog of Tk, Tcl calls event handlers. A child or pool that such a handler
-creates belongs to the handler, also when the body itself set that handler up:
-close it there, or use `scope` in the handler. In the same way a scope in a
-coroutine owns nothing of what runs while the coroutine is suspended.
+What the body started is what its own commands started: in procedures that it
+calls, in the callbacks of `run`, and in coroutines that it resumes. While the body
+waits, Tcl calls event handlers: in `vwait`, `update` or `pool wait`, in a dialog or
+an open menu, and also while another interpreter waits. A child or pool that such a
+handler creates belongs to the handler, also when the body itself set that handler
+up: close it there, or use `scope` in the handler.
+
+A scope in a coroutine owns nothing of what runs while the coroutine is suspended.
+It ends with the coroutine: when that is deleted, what the body has started is
+closed.
 
 ## Examples
 
