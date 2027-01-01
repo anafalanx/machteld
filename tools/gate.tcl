@@ -61,7 +61,8 @@ package require machteld 0.21
 # under test, the Tcl-only checks on the dependency cache's static tclsh. The
 # gate removes every inherited MACHTELD_TEST_* and MACHTELD_WRAP_GUI_* variable
 # before its lanes and sets only what its options ask for (an opt-in set in the
-# shell no longer reaches a lane); it refuses MACHTELD_WERROR=0; it names the
+# shell no longer reaches a lane); it refuses MACHTELD_WERROR=0, and an
+# executable that does not answer --version as Machteld does; it names the
 # tested executable by version and SHA-256 and fails when it changes during
 # the run; it prints PASS and the seconds of each step. The first failure
 # stops it.
@@ -436,14 +437,21 @@ proc ::gate::withLaneEnvironment {settings compilerBin script} {
     }
 }
 
-# The tested executable's identity: its --version and SHA-256.
+# The tested executable's identity: its --version and SHA-256. Machteld answers
+# with its natural number, the signed 0.21 that runs this gate's own test with
+# 0.21. An application made with wrap answers for itself. It would start for
+# every lane, run none of them and exit 0, so refuse it before the first.
 proc ::gate::identify {runtime} {
     set result [run -timeout 1m -- $runtime --version]
     if {[dict get $result status] ne "ok" || [dict get $result exit] != 0} {
         fail "cannot identify the tested executable: [file nativename $runtime]"
     }
-    dict create version [string trim [encoding convertfrom utf-8 [dict get $result out]]] \
-        sha256 [hash file sha256 $runtime]
+    set version [string trim [encoding convertfrom -profile replace utf-8 [dict get $result out]]]
+    if {![regexp {^(?:[1-9][0-9]*|0\.21)$} $version]} {
+        set answer [string range [regsub -all {\s+} $version { }] 0 79]
+        fail "cannot test [file nativename $runtime]: it answers --version with \"$answer\", not with a natural number"
+    }
+    dict create version $version sha256 [hash file sha256 $runtime]
 }
 
 proc ::gate::seconds {started} {

@@ -5,8 +5,9 @@ package require machteld 0.21
 # group plans (fixtures only where they are used, the opt-in lanes only behind
 # their options, a shared step once); the lanes' environment (inherited opt-ins
 # and overlays removed, only the requested ones set, the caller's environment
-# back after success and after failure); and the tested executable's identity
-# held through every step, and publication of qualified bytes only.
+# back after success and after failure); the refusal of an executable that is
+# not Machteld; the tested executable's identity held through every step; and
+# publication of qualified bytes only.
 #
 #     machteld.exe test/gate_test.tcl
 #
@@ -440,6 +441,34 @@ try {
         check {the historical profile qualification entry selects the SQLite archive case} \
             [expr {[$probeInterp eval {set ::selected}] eq {sqlite-profile archive}}]
     } finally {interp delete $probeInterp}
+
+    # An application made with wrap answers --version itself, with anything or
+    # with nothing. In the runtime's place it would exit 0 for each lane without
+    # running it. A batch file that prints the text beside it does the same.
+    set application [file join $work application.cmd]
+    writeText $application "@type \"%~dp0answer.txt\"\r\n"
+    proc answering {bytes} {
+        set channel [open [file join $::work answer.txt] wb]
+        try { puts -nonewline $channel $bytes } finally { close $channel }
+        if {![catch {::gate::identify $::application} result options]} { return [dict get $result version] }
+        if {[dict get $options -errorcode] eq {GATE fail}} { return refused }
+        return "error: $result"
+    }
+    check {a natural number is a version the gate can test, one digit or three} \
+        [expr {[answering "31\r\n"] eq "31" && [answering 9] eq "9" && [answering 105] eq "105"}]
+    set taken {}
+    foreach answer [list "" "Field Notes 7\r\n" "Caf\xE9 7" 0.42 0.51 1.10 31.0 031 31-dev "31\r\n32\r\n"] {
+        set verdict [answering $answer]
+        if {$verdict ne "refused"} { lappend taken $answer $verdict }
+    }
+    check {an executable that answers --version with nothing, text or another kind of number is refused} \
+        [expr {![llength $taken]}] $taken
+    answering "Field Notes 7\r\nready\r\n"
+    set stopped [run -timeout 1m -- [info nameofexecutable] [file join $root tools gate.tcl] \
+        --group audio-device --runtime $application]
+    check {the gate stops at such an executable before its first step, and names it and its answer} [expr {
+        [dict get $stopped exit] == 1 && [string first "==" [dict get $stopped out]] == -1 &&
+        [string match {gate: *application.cmd*"Field Notes 7 ready"*} [dict get $stopped err]]}] $stopped
 
     set tested [file join $work tested.bin]
     writeText $tested "tested bytes"
