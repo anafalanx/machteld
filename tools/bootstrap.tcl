@@ -689,6 +689,7 @@ proc ::boot::main {argv} {
     foreach name {sqlite3.c sqlite3.h} {
         file copy -force [file join [file dirname $sqliteC] $name] [file join $cache sqlite $name]
     }
+    applyLockedFilePatch $lock $cache sqlite-direct-only
 
     set upstreamBinding [getDownload $binding]
     file copy -force $upstreamBinding [file join $cache sqlite tclsqlite.c]

@@ -26,9 +26,18 @@ set ::machteld::build::DEFINES {
 # own minimal flags, never the authored warning gate. SQLite is serialized,
 # omits run-time extension loading, double-quoted string literals, deprecated
 # interfaces and shared cache. Both the store and the Tcl binding use this core.
+# It has every capability of the amalgamation that a script can reach and that
+# costs neither safety nor speed. The page machteld/package/sqlite3 lists them
+# and says what is left off and why.
 set ::machteld::build::SQLITE_FLAGS {
-    -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5
+    -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION
     -DSQLITE_DQS=0 -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE
+    -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS3_PARENTHESIS
+    -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY
+    -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE -DSQLITE_SOUNDEX
+    -DSQLITE_ENABLE_CARRAY -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK
+    -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_STMTVTAB
+    -DSQLITE_ENABLE_BYTECODE_VTAB -DSQLITE_ENABLE_OFFSET_SQL_FUNC
 }
 set ::machteld::build::YYJSON_FLAGS {-O2 -ffunction-sections -fdata-sections}
 

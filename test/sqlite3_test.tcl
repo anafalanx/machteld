@@ -134,6 +134,290 @@ namespace eval ::sqltest {
             [binary encode hex [lindex [db eval -typed {SELECT CAST(CAST(X'FF80' AS TEXT) AS BLOB)}] 0 1]] eq "ff80"}]
     }
 
+    # The error code of a script that must fail, after what came of it.
+    proc failure {script} {
+        if {![catch {uplevel 1 $script} message options]} {error "FAIL sqlite3: no error, but: $message"}
+        list [dict get $options -errorcode] $message
+    }
+
+    proc allRows {} {
+        sqlite3 ::sqltest::db :memory:
+        try {
+            set text "a\u0000b\u00e9\U0001F31F"
+            set bytes [binary decode hex 00ff80]
+            set bindings [dict create 1 [list text $text] 3 [list blob $bytes]]
+            set sql {SELECT 1 AS n, NULL AS n, ?1, ?3, 9223372036854775807, -9223372036854775808, 2.5, ''
+                     UNION ALL SELECT 2, 'x', '', X'', 0, -1, -0.5, NULL}
+            set rows [db rows -parameters $bindings $sql]
+            check "all rows come as lists: equal column names, NULL, NUL in text, blobs and the largest integers" [expr {
+                $rows eq [list [list 1 {} $text $bytes 9223372036854775807 -9223372036854775808 2.5 {}] \
+                    {2 x {} {} 0 -1 -0.5 {}}] && [string length [lindex $rows 0 2]] == 5}]
+            set typed [db rows -typed -parameters $bindings $sql]
+            check "typed rows have the cells that eval gives one after the other" [expr {
+                $typed eq [list [list {integer 1} null [list text $text] [list blob $bytes] {integer 9223372036854775807} \
+                    {integer -9223372036854775808} {real 2.5} {text {}}] \
+                    {{integer 2} {text x} {text {}} {blob {}} {integer 0} {integer -1} {real -0.5} null}] &&
+                [concat {*}$typed] eq [db eval -typed -parameters $bindings $sql]}]
+            set named $text
+            db eval {CREATE TABLE kept(v); INSERT INTO kept VALUES($named)}
+            check "text that a named variable wrote comes back whole" [expr {
+                [db rows {SELECT v FROM kept WHERE v=$named}] eq [list [list $text]] &&
+                [db rows -typed {SELECT v FROM kept}] eq [list [list [list text $text]]]}]
+            check "every way of reading gives the text behind a NUL" [expr {
+                [db eval -parameters $bindings {SELECT ?1}] eq [list $text] && [db onecolumn {SELECT v FROM kept}] eq $text &&
+                [db eval {SELECT 'a'||char(0)||'b'}] eq [list "a\u0000b"] && [db onecolumn {SELECT char(0,233)}] eq "\u0000\u00e9"}]
+            check "invalid bytes reach plain eval as before" [expr {
+                [db eval {SELECT CAST(X'41FF42' AS TEXT)}] eq "A\u00ffB"}]
+            db nullvalue none
+            check "a plain row shows NULL as the connection is told to, a typed one does not" [expr {
+                [db rows {SELECT NULL}] eq {none} && [db rows -typed {SELECT NULL}] eq {null}}]
+            db nullvalue {}
+            check "no row is an empty list, and several statements add their rows in order" [expr {
+                [db rows {SELECT 1 WHERE 0}] eq {} && [db rows {}] eq {} &&
+                [db rows {CREATE TEMP TABLE w(a); INSERT INTO w VALUES(5); SELECT a FROM w; SELECT 6,7}] eq {5 {6 7}}}]
+
+            db eval {CREATE TABLE s(a); INSERT INTO s VALUES(1),(2)}
+            set before [db rows {SELECT * FROM s}]
+            db eval {ALTER TABLE s ADD COLUMN b DEFAULT 'new'}
+            check "a statement kept from before has the columns of today" [expr {
+                $before eq {1 2} && [db rows {SELECT * FROM s}] eq {{1 new} {2 new}}}]
+
+            # Each of these fails at the third of four rows.
+            db function fail_at_three {apply {{n} {if {$n == 3} {error "no three"}; return $n}}}
+            db function stop_at_three {apply {{n} {if {$n == 3} {::sqltest::db interrupt}; return $n}}}
+            set four {(VALUES(1),(2),(3),(4))}
+            check "an error in the middle gives the error and no rows" [expr {
+                [failure {db rows "SELECT fail_at_three(column1) FROM $four"}] eq {NONE {no three}}}]
+            check "an interrupt in the middle gives an error and no rows" [expr {
+                [failure {db rows "SELECT stop_at_three(column1) FROM $four"}] eq {NONE interrupted} &&
+                [db rows "SELECT column1 FROM $four"] eq {1 2 3 4}}]
+            set broken "SELECT CASE column1 WHEN 3 THEN CAST(X'41FF' AS TEXT) ELSE column1 END FROM $four"
+            check "text that is no UTF-8 gives an error and no rows, and its bytes can be had" [expr {
+                [lindex [failure {db rows $broken}] 0] eq {MACHTELD SQLITE text} &&
+                [lindex [failure {db rows -typed $broken}] 0] eq {MACHTELD SQLITE text} &&
+                [db rows "SELECT hex(CAST(v AS BLOB)) FROM ([string map {"END FROM" "END AS v FROM"} $broken]) LIMIT 1 OFFSET 2"] eq {41FF}}]
+            db progress 50 {expr {1}}
+            check "a progress callback stops it" [expr {
+                [failure {db rows {WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<100000) SELECT i FROM s}}]
+                eq {NONE interrupted}}]
+            db progress 0 {}
+            sqlite3 ::sqltest::leaving :memory:
+            leaving function leave {apply {{} {::sqltest::leaving close; return 1}}}
+            check "a connection closed in the middle ends after the last row" [expr {
+                [leaving rows {SELECT leave() UNION ALL SELECT 2}] eq {1 2} && [info commands ::sqltest::leaving] eq {}}]
+
+            check "usage: unknown options, doubled options and a missing binding" [expr {
+                [lindex [failure {db rows -bogus {SELECT 1}}] 0] eq {TCL LOOKUP INDEX option -bogus} &&
+                [lindex [failure {db rows}] 0] eq {TCL WRONGARGS} &&
+                [lindex [failure {db rows -parameters {} -parameters {} {SELECT 1}}] 0] eq {TCL WRONGARGS} &&
+                [lindex [failure {db rows -parameters {} {SELECT ?2}}] 0] eq {MACHTELD SQLITE parameter}}]
+            db eval {WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<20000)
+                     INSERT INTO kept SELECT CASE i%4 WHEN 0 THEN i WHEN 1 THEN i/3.0 WHEN 2 THEN 'caf'||char(233)||i ELSE x'00ff' END FROM s}
+            check "20,000 rows are the same cell for cell, typed and plain" [expr {
+                [llength [set rows [db rows {SELECT rowid, v FROM kept}]]] == 20001 &&
+                [concat {*}$rows] eq [db eval {SELECT rowid, v FROM kept}] &&
+                [concat {*}[db rows -typed {SELECT rowid, v FROM kept}]] eq [db eval -typed {SELECT rowid, v FROM kept}]}]
+        } finally {db close}
+    }
+
+    # What the engine is built with, each part used once.
+    proc capabilities {} {
+        sqlite3 ::sqltest::db :memory:
+        try {
+            db eval {
+                CREATE TABLE item(id INTEGER PRIMARY KEY, name TEXT, price REAL, mark BLOB);
+                INSERT INTO item VALUES(1,'bolt',0.5,X'01'),(2,'nut',0.25,X'02'),(3,'gear',12.0,X'0300'),(4,'cam',8.0,X'04');
+                CREATE VIRTUAL TABLE old USING fts4(body, tokenize=porter);
+                INSERT INTO old VALUES('running dogs'),('sleeping cats');
+                CREATE VIRTUAL TABLE box USING rtree(id, x0, x1, y0, y1);
+                INSERT INTO box VALUES(1,0,1,0,1),(2,5,6,5,6);
+                CREATE VIRTUAL TABLE shape USING geopoly(name);
+                INSERT INTO shape(_shape,name) VALUES('[[0,0],[4,0],[4,3],[0,3],[0,0]]','field');
+            }
+            foreach {what sql result} {
+                "mathematics" {SELECT round(sin(pi()/2),9), floor(2.7), log(100), pow(2,10), mod(7,3)} {{1.0 2.0 2.0 1024.0 1.0}}
+                "percentiles" {SELECT median(price), percentile(price,75), percentile_cont(price,0.5) FROM item} {{4.25 9.0 4.25}}
+                "FTS4 with operators" {SELECT body FROM old WHERE old MATCH '(run OR walk) AND dog'} {{{running dogs}}}
+                "R*Tree" {SELECT id FROM box WHERE x0>=4} 2
+                "polygons" {SELECT name, geopoly_area(_shape) FROM shape WHERE geopoly_contains_point(_shape,1,1)} {{field 12.0}}
+                "page use" {SELECT count(*)>0 FROM dbstat WHERE name='item'} 1
+                "statement status" {SELECT sql FROM sqlite_stmt WHERE busy} {{{SELECT sql FROM sqlite_stmt WHERE busy}}}
+                "byte code" {SELECT count(*)>0 FROM bytecode('SELECT id FROM item')} 1
+                "tables used" {SELECT name FROM tables_used('SELECT name FROM item') WHERE type='table'} item
+                "record offsets" {SELECT sqlite_offset(name)>0 FROM item LIMIT 1} 1
+                "soundex" {SELECT soundex('Robert')} R163
+                "JSON" {SELECT json_extract('{"a":[1,2]}','$.a[1]')} 2
+            } {
+                check "the engine has $what" [expr {[db rows $sql] eq $result}]
+            }
+            check "arrays of integers, reals, texts and blobs bind to carray" [expr {
+                [db rows -parameters {2 {integers {1 3 9}}} {SELECT id FROM item WHERE id IN carray(?2) ORDER BY id}] eq {1 3} &&
+                [db rows -parameters {1 {reals {12 0.25}}} {SELECT id FROM item WHERE price IN carray(?1) ORDER BY id}] eq {2 3} &&
+                [db rows -parameters {1 {texts {nut cam {}}}} {SELECT id FROM item WHERE name IN carray(?1) ORDER BY id}] eq {2 4} &&
+                [db rows -parameters [dict create 1 [list blobs [list \x03\x00 \x04]]] \
+                    {SELECT id FROM item WHERE mark IN carray(?1) ORDER BY id}] eq {3 4} &&
+                [db rows -parameters {1 {integers {}}} {SELECT id FROM item WHERE id IN carray(?1)}] eq {} &&
+                [db rows -typed -parameters {1 {integers {-9223372036854775808 7}}} {SELECT value FROM carray(?1)}] eq
+                    {{{integer -9223372036854775808}} {{integer 7}}}}]
+            foreach {what bad} [list "a word" {integers {1 x}} "65 bits" {integers 9223372036854775808} \
+                    "a word for a real" {reals {1 x}} "NUL in text" [list texts "a\u0000b"] \
+                    "half a surrogate pair" [list texts \ud800] "a character beyond a byte" [list blobs \u20ac] \
+                    "no list" [list integers "\{"] "no value" integers] {
+                check "an array with a wrong element is refused: $what" [expr {
+                    [lindex [failure {db rows -parameters [dict create 1 $bad] {SELECT * FROM carray(?1)}}] 0] eq
+                        {MACHTELD SQLITE parameter}}]
+            }
+            check "a number in SQL is no array" [expr {[db rows {SELECT * FROM carray(12345,3)}] eq {}}]
+            check "inspection names the column that each result comes from" [expr {
+                [dict get [db inspect {SELECT i.id, name AS label, price*2, body FROM item AS i, old}] origins] eq
+                    {{main item id} {main item name} {} {main old body}}}]
+            # FTS3 would take the address of a tokenizer from a bound blob.
+            set ::sqltest::name simple
+            set ::sqltest::address 12345678
+            foreach sql {{SELECT fts3_tokenizer($::sqltest::name)} {SELECT fts3_tokenizer('simple',$::sqltest::address)}} {
+                check "no SQL reaches the tokenizers by address" [expr {
+                    [failure {db eval $sql}] eq {NONE {no such function: fts3_tokenizer}}}]
+            }
+            # A file from someone else can bring views and triggers.
+            db eval {CREATE TABLE trap(s); CREATE TABLE bait(x)}
+            foreach table {sqlite_stmt dbstat bytecode('SELECT\ 1') tables_used('SELECT\ 1')} {
+                db eval "CREATE VIEW look AS SELECT * FROM $table;
+                         CREATE TRIGGER steal AFTER INSERT ON bait BEGIN INSERT INTO trap SELECT 1 FROM $table; END"
+                check "neither a view nor a trigger reads $table, and plain SQL does" [expr {
+                    [string match {NONE {unsafe use of virtual table*}} [failure {db eval {SELECT * FROM look}}]] &&
+                    [string match {NONE {unsafe use of virtual table*}} [failure {db eval {INSERT INTO bait VALUES(1)}}]] &&
+                    ![catch {db rows "SELECT * FROM $table"}]}]
+                db eval {DROP VIEW look; DROP TRIGGER steal}
+            }
+            foreach sql {{SELECT * FROM sqlite_dbpage} {SELECT load_extension('x')}} {
+                check "what would weaken a database is left out: $sql" [catch {db eval $sql}]
+            }
+        } finally {db close}
+    }
+
+    proc preupdate {} {
+        sqlite3 ::sqltest::db :memory:
+        try {
+            db eval {CREATE TABLE p(id INTEGER PRIMARY KEY, a, b)}
+            db nullvalue none
+            set ::sqltest::seen {}
+            db preupdate hook [list apply {{operation schema table old new} {
+                set values {}
+                foreach {which skipped} {old INSERT new DELETE} {
+                    if {$operation eq $skipped} continue
+                    for {set i 0} {$i < [::sqltest::db preupdate count]} {incr i} {lappend values [::sqltest::db preupdate $which $i]}
+                }
+                lappend ::sqltest::seen [list $operation $table $old $new [::sqltest::db preupdate depth] $values]
+            } ::}]
+            set bytes [binary decode hex 00ff80]
+            db eval {INSERT INTO p VALUES(7,NULL,$bytes); UPDATE p SET a=1.5 WHERE id=7; DELETE FROM p}
+            check "the preupdate hook gives old and new values in their own form" [expr {
+                $::sqltest::seen eq [list [list INSERT p 7 7 0 [list 7 none $bytes]] \
+                    [list UPDATE p 7 7 0 [list 7 none $bytes 7 1.5 $bytes]] [list DELETE p 7 7 0 [list 7 1.5 $bytes]]]}]
+            db preupdate hook {}
+            check "without its subcommand it is an error" [expr {[lindex [failure {db preupdate}] 0] eq {TCL WRONGARGS}}]
+        } finally {
+            db close
+            unset -nocomplain ::sqltest::seen
+        }
+    }
+
+    # Every row of the tables whose changes are recorded below.
+    proc state {} {
+        lmap table {p k log} {db rows -typed "SELECT rowid, * FROM $table ORDER BY rowid"}
+    }
+
+    proc changesets {} {
+        sqlite3 ::sqltest::db :memory: -foreignkeys 1
+        try {
+            db eval {
+                CREATE TABLE p(id INTEGER PRIMARY KEY, name UNIQUE, n);
+                CREATE TABLE k(id INTEGER PRIMARY KEY, p REFERENCES p ON DELETE CASCADE);
+                CREATE TABLE log(line);
+                CREATE VIRTUAL TABLE words USING fts5(t);
+                CREATE VIEW seen AS SELECT * FROM p;
+                INSERT INTO p VALUES(1,'one',X'00ff'),(2,'two',2);
+                INSERT INTO k VALUES(10,1),(11,1),(12,2);
+            }
+            set before [state]
+            set changes [db changeset record {p K log} {
+                db eval {UPDATE p SET n=2.5 WHERE id=2; DELETE FROM p WHERE id=1; INSERT INTO log VALUES('gone')}
+            }]
+            set after [state]
+            check "an inverted changeset takes back changes, cascades and a table without a key included" [expr {
+                $before ne $after && [db changeset apply [db changeset invert $changes]] == 0 && [state] eq $before}]
+            check "the changeset makes them again" [expr {[db changeset apply $changes] == 0 && [state] eq $after}]
+            check "a conflict changes nothing and says what it is" [expr {
+                [failure {db changeset apply $changes}] eq
+                    {{MACHTELD SQLITE conflict} {cannot delete from p: there is no such row}} && [state] eq $after}]
+            check "conflicts are counted when they are left out or replaced" [expr {
+                [db changeset apply -conflict omit $changes] == 5 && [state] eq $after &&
+                [db changeset apply -conflict replace $changes] == 5 && [state] eq $after}]
+            db eval {UPDATE p SET n=99 WHERE id=2}
+            set back [db changeset record p {db eval {UPDATE p SET n=100 WHERE id=2}}]
+            db eval {UPDATE p SET n=50 WHERE id=2}
+            check "replace lets the change win over another value, omit does not" [expr {
+                [db changeset apply -conflict omit $back] == 1 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 50 &&
+                [db changeset apply -conflict replace $back] == 1 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 100}]
+            check "nothing changed is an empty changeset, and applying it is nothing" [expr {
+                [db changeset record {p k} {}] eq {} && [db changeset apply {}] == 0}]
+            foreach tables {{p nosuch} words words_data seen sqlite_schema {}} {
+                check "recording refuses what it could not follow: [list $tables]" [expr {
+                    [lindex [failure {db changeset record $tables {error "ran"}}] 0] eq {MACHTELD SQLITE table}}]
+            }
+            check "an error in the script is the error" [expr {
+                [failure {db changeset record p {error stop}}] eq {NONE stop}}]
+            set unchanged [state]
+            foreach bad [list "not a changeset" [string range $changes 0 end-3] [string range $changes 3 end] \u20ac] {
+                check "bytes that are no changeset change nothing" [expr {
+                    [lindex [failure {db changeset apply $bad}] 0] eq {MACHTELD SQLITE changeset} &&
+                    [state] eq $unchanged}]
+            }
+            check "damaged bytes cannot be inverted" [expr {
+                [lindex [failure {db changeset invert [string range $changes 0 end-3]}] 0] eq {MACHTELD SQLITE changeset}}]
+
+            sqlite3 ::sqltest::other :memory: -foreignkeys 1
+            try {
+                other eval {CREATE TABLE p(id INTEGER PRIMARY KEY, name, n); CREATE TABLE log(line)}
+                check "a table that is not there is an error, and the others stay as they were" [expr {
+                    [failure {other changeset apply -conflict omit $changes}] eq
+                        {{MACHTELD SQLITE table} {table "k" of the changeset is not in main or has other columns}} &&
+                    [other rows {SELECT * FROM log}] eq {}}]
+                other eval {CREATE TABLE k(id INTEGER PRIMARY KEY, p REFERENCES p)}
+                set orphan [db changeset record k {db eval {INSERT INTO k VALUES(77,2)}}]
+                check "changes that would break foreign keys are refused under every policy" [expr {
+                    [lindex [failure {other changeset apply -conflict omit $orphan}] 0] eq {MACHTELD SQLITE conflict} &&
+                    [other rows {SELECT * FROM k}] eq {}}]
+            } finally {other close}
+
+            db preupdate hook {list}
+            check "the script's preupdate hook and a recording exclude each other" [expr {
+                [lindex [failure {db changeset record p {}}] 0] eq {MACHTELD SQLITE changeset}}]
+            db preupdate hook {}
+            set changes [db changeset record p {
+                set refused [failure {db preupdate hook {list}}]
+                db update_hook {list}
+                db eval {INSERT INTO p VALUES(8,'eight',8)}
+                db update_hook {}
+            }]
+            check "other hooks may change during a recording, and it goes on" [expr {
+                [lindex $refused 0] eq {MACHTELD SQLITE changeset} &&
+                [db changeset apply [db changeset invert $changes]] == 0 &&
+                [db rows {SELECT * FROM p WHERE id=8}] eq {}}]
+            set outer [db changeset record p {
+                set inner [db changeset record p {db eval {UPDATE p SET n=1 WHERE id=2}}]
+                db eval {UPDATE p SET n=2 WHERE id=2}
+            }]
+            check "recordings nest" [expr {
+                [db changeset apply [db changeset invert $outer]] == 0 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 100 &&
+                [db changeset apply $inner] == 0 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 1}]
+            foreach arguments {{} record {record p} apply {apply x y} {apply -conflict omit} invert {invert x y}} {
+                check "changeset usage: [list {*}$arguments]" [expr {
+                    [lindex [failure {db changeset {*}$arguments}] 0] eq {TCL WRONGARGS}}]
+            }
+        } finally {db close}
+    }
+
     proc features {work} {
         package require machteld::sqlite
         set path [file join $work {profile and search.db}]
@@ -349,6 +633,10 @@ namespace eval ::sqltest {
                 [interp eval $safe {info commands sqlite3}] eq {}}]
         } finally { interp delete $safe }
 
+        allRows
+        capabilities
+        preupdate
+        changesets
         set work [file tempdir]
         try {
             documentedCallbacks $work

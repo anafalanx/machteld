@@ -39,6 +39,7 @@ Admission policy, not additional bundled capabilities:
   replacements for those packages' APIs.
 
 The palette defines Machteld’s commands. The separate `sqlite3` package follows
-the upstream SQLite Tcl API. Archived applications use that same pinned runtime.
+the upstream SQLite Tcl API, with the additions that its page names. Archived
+applications use that same pinned runtime.
 The selected application may bring additional explicitly deployed dependencies;
 the [external libraries guide](extensions.md) separates those from the built-ins.

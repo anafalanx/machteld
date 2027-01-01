@@ -236,9 +236,14 @@ The embedded build disables run-time loading of SQLite extensions.
 See [background jobs](execution-model.md) and the
 [SQLite Tcl API](https://www.sqlite.org/tclsqlite.html).
 
-FTS5 and its trigram tokenizer are built into the same engine. External-content
-indexes may join the application's tables by rowid. The application creates,
-rebuilds and maintains those indexes.
+The engine has every capability of SQLite's amalgamation that a script can reach
+and that costs neither safety nor speed: full-text search, R*Tree and geopoly,
+mathematics, percentiles, JSON, `carray`, changesets, the preupdate hook and the
+tables that tell about pages and statements. The page
+`machteld/package/sqlite3` lists them and says what is left off and why.
+FTS5 has its trigram tokenizer. External-content indexes may join the
+application's tables by rowid. The application creates, rebuilds and maintains
+those indexes.
 
 `sqlite3 db $path -foreignkeys 1 -defensive 1` applies both settings and
 reads them back before creating the Tcl command. Either option accepts a Tcl
@@ -255,11 +260,23 @@ selects the slots while preparing each statement. A repeated `?3` uses slot 3
 each time. A lone `?3` needs no entries for 1 or 2. A missing numbered value
 or invalid type raises `{MACHTELD SQLITE parameter}`. Named variables keep
 their upstream meaning and unnumbered question marks are SQL NULL.
+`{integers LIST}`, `{reals LIST}`, `{texts LIST}` and `{blobs LIST}` bind an
+array that the query reads with `carray(?3)`.
 
 ```tcl
 set values [dict create 3 [list text $code] 8 [list blob $payload]]
 db eval -parameters $values {INSERT INTO readings(code,payload) VALUES(?3,?8)}
 ```
+
+`db rows ?-parameters $bindings? ?-typed? $sql` returns all rows of a query as a
+list of lists, with `-typed` as cells that carry their storage class. It gives
+every row or an error, never a part of them: an error in the middle, an
+interrupt and text that is no UTF-8 leave no result.
+
+`db changeset record $tables $script` returns what the script changed in these
+tables as a value. `db changeset invert` turns it around and `db changeset apply`
+makes the changes, all or none. A conflict raises `{MACHTELD SQLITE conflict}`
+unless `-conflict omit` or `-conflict replace` says what to do with it.
 
 `package require machteld::sqlite` provides `::machteld::sqlite::backup db destination`.
 It takes an online snapshot of the main database, converts the private copy
