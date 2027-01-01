@@ -213,6 +213,12 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
         /* DETACHED_PROCESS controls console attachment only. Explicit pipes and
          * the Job Objects still belong to the supervised launch. */
         flags |= DETACHED_PROCESS;
+    } else if (s->pseudoconsole == NULL && GetConsoleCP() == 0 && s->window != WJ_WINDOW_VISIBLE) {
+        /* We have no console that it could share. For a console program Windows
+         * would then open a new one with a window on the screen; this is one
+         * without, which the console programs it starts share in turn. Programs
+         * with windows of their own are not affected. */
+        flags |= CREATE_NO_WINDOW;
     }
     if (!CreateProcessW(wApp, wCmd, NULL, NULL, s->pseudoconsole == NULL, flags, s->env, wDir,
                         &six.StartupInfo, &pi)) {

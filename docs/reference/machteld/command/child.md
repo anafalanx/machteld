@@ -112,24 +112,26 @@ With captured output, cleanup waits for the last pipe writer to close. An
 independent process holding a writer can extend that wait beyond the supervised
 tree's lifetime. Keep capture handles within the tree when designing a helper.
 
-`-console default` (the default) uses ordinary Windows console attachment.
-`-console none` starts the target without attaching or allocating a console.
-Windows calls this creation mode `DETACHED_PROCESS`. Use it for a console
-helper started by a GUI. Input, captured output, channel
-mode, and ownership of the process tree work as usual. A program can still
-create its own windows or console and choose how it launches descendants.
+`-console default` (the default) lets a console program share the console of
+this one. Where this one has none, as a program that only has windows, the child
+gets a console without a window, which the console programs it starts share:
+nothing flashes on the screen. Windows runs a small process for that console. It
+belongs to the job and ends with the last program that uses it.
 
-On a desktop without an attached console, Windows can start a console host
-in the job. Completion waits for that host even after the target exits.
-For a background helper, use `-console none`. If the helper launches
-another console program, it must also choose that program's console mode
-and pass along the standard handles needed for capture.
+`-console none` starts the target without any console.
+Windows calls this creation mode `DETACHED_PROCESS`. It is the lighter choice
+for a helper that only uses its standard streams. Input, captured output, channel
+mode, and ownership of the process tree work as usual. A console program that
+such a helper starts itself can open a window, unless the helper is a Machteld
+program or asks Windows for none.
 
 `-window visible` requests a normal initial window and enables `child present`
 for this token. `normal` is an alias for `visible`. Use `-window hidden` for
 a helper that should start with its first window hidden. The default,
 `-window default`, leaves the initial show state to the application. All
-settings work with either console setting. Windows passes the request to the
+settings work with either console setting. Under a host without a console,
+`-window visible` also leaves a console program the window of its console.
+Windows passes the request to the
 launched process. The application controls later window changes and the
 initial state of processes it launches itself.
 

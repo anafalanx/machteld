@@ -227,6 +227,9 @@ puts $channel {
         set token [child start {*}$options -timeout 10s -- $fixture console-state]
         try { lappend states [child wait $token] } finally { child close $token }
     }
+    foreach options {{} {-console default} {-console none}} {
+        lappend states [run {*}$options -timeout 10s -- $fixture console-state]
+    }
     set ch [open "$report.tmp" w]
     try { puts $ch $states } finally { close $ch }
     file rename "$report.tmp" $report
@@ -235,7 +238,7 @@ close $channel
 set console_parent [pty spawn -- $MT $console_script $FIXTURE $report]
 try {
     if {![wait_for_file $report 15000]} { error "console attachment probe did not finish" }
-    lassign [slurp $report] omitted explicit quiet
+    lassign [slurp $report] omitted explicit quiet runOmitted runExplicit runQuiet
     set control [dict get $omitted out]
     set detached [dict get $quiet out]
     check "ordinary and explicit default children retain the parent's console" [expr {
@@ -245,7 +248,49 @@ try {
         [dict get $quiet status] eq "ok" && [dict get $detached codepage] == 0 &&
         ![dict get $detached window] && [dict get $detached job] &&
         [string trim [dict get $quiet err]] eq "console probe"}]
+    check "run treats the console as child start does" [expr {
+        [dict get $runOmitted out] eq $control && [dict get $runExplicit out] eq $control &&
+        [dict get $runQuiet out] eq $detached && [dict get $runQuiet status] eq "ok"}]
 } finally { pty close $console_parent }
+
+# A host without a console, such as a program with windows only. A console
+# program that it starts, and what that one starts in turn, gets a console but
+# no window: nothing may flash on the screen.
+set windowless [file join $WORK no-console-parent.tcl]
+set channel [open $windowless w]
+puts $channel {package require machteld
+    lassign $argv fixture
+    fconfigure stdout -translation lf -buffering none
+    foreach {name command} [list \
+        plain       [list run -- $fixture console-state] \
+        default     [list run -console default -- $fixture console-state] \
+        none        [list run -console none -- $fixture console-state] \
+        grandchild  [list run -- $::env(ComSpec) /d /c $fixture console-state] \
+        callback    [list run -onerr list -- $fixture console-state]] {
+        puts [list $name [string trim [dict get [{*}$command] out]]]
+    }
+    foreach {name options} {child {} hidden {-window hidden}} {
+        set token [child start {*}$options -- $fixture console-state]
+        puts [list $name [string trim [dict get [child wait $token] out]]]
+        child close $token
+    }
+    puts -nonewline "inherit "
+    run -inherit -- $fixture console-state
+}
+close $channel
+set token [child start -console none -timeout 60s -- $MT $windowless $FIXTURE]
+try { set result [child wait $token] } finally { child close $token }
+set states {}
+foreach line [split [string trim [dict get $result out]] \n] {
+    dict set states [lindex $line 0] [expr {[llength $line] == 2 ? [lindex $line 1] : [lrange $line 1 end]}]
+}
+foreach {name shared} {plain 1 default 1 callback 1 child 1 hidden 1 inherit 1 grandchild 2} {
+    set state [dict getdef $states $name {codepage 0 window 1 shared 0}]
+    check "under a host without a console a program has one without a window ($name)" [expr {
+        [dict get $state codepage] > 0 && ![dict get $state window] && [dict get $state shared] == $shared}]
+}
+check "-console none also means none under a host without a console" [expr {
+    [dict get [dict getdef $states none {codepage 1}] codepage] == 0}]
 
 # A caller's observation timeout is not a process deadline. A short wait must
 # return a running snapshot and leave the supervised job alive.
@@ -331,7 +376,7 @@ foreach {name script expected} {
 # not pretend to implement them.
 foreach {name script expected} [list \
     "child rejects unknown console policies" [list child start -console hidden -- $FIXTURE ok x] {MACHTELD CHILD badvalue} \
-    "run rejects child console policy" [list run -console none -- $FIXTURE ok x] {MACHTELD RUN usage} \
+    "run rejects unknown console policies" [list run -console hidden -- $FIXTURE ok x] {MACHTELD RUN badvalue} \
     "child rejects run-only callback" [list child start -onout puts -- $FIXTURE ok x] {MACHTELD CHILD usage} \
     "detach rejects run-only timeout" [list detach -timeout 1s -- $FIXTURE ok x] {MACHTELD DETACH usage} \
     "pty rejects run-only stdin" [list pty spawn -stdin x -- $FIXTURE ok x] {MACHTELD PTY usage}] {

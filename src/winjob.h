@@ -153,8 +153,10 @@ typedef struct {
  * caller's handles are never mutated. Batch targets (.bat/.cmd) are routed
  * through a defensively quoted cmd.exe.
  *
- * `window` selects the initial show request independently of console attachment.
- * WJ_WINDOW_VISIBLE grants foreground permission before the first thread runs.
+ * A console program shares our console. Where there is none it gets one without a
+ * window, which the console programs it starts share in turn; a window is left
+ * to it only when `window` asks for a visible one. WJ_WINDOW_VISIBLE also grants
+ * foreground permission before the first thread runs.
  *
  * Without jobs the process gets a console and a process group of its own and
  * leaves the job that we are in ourselves. When that job ends its members with

@@ -315,7 +315,7 @@ typedef struct {
     Tcl_Obj           *onerr;      /* -onerr prefix: each stderr line appended + evaluated (run only) */
     Tcl_Obj           *onexit;
     wj_window_mode     window;
-    int                no_console; /* -console none: start without a Windows console */
+    int                no_console; /* -console none: start without any console */
     int                breakaway;  /* -breakaway allow: it may start processes that leave our jobs */
     int                channels;   /* -channels: hand the pipes over as Tcl channels */
     int                inherit;    /* -inherit: the child gets OUR stdio, not pipes */
@@ -1386,7 +1386,8 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
     proc_ctx *ctx = (proc_ctx *)cd;
     run_opts o;
     unsigned allowed = OPT_TIMEOUT | OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 |
-                       OPT_STDIN | OPT_ENV | OPT_ONOUT | OPT_ONERR | OPT_INHERIT | OPT_BREAKAWAY;
+                       OPT_STDIN | OPT_ENV | OPT_ONOUT | OPT_ONERR | OPT_INHERIT | OPT_BREAKAWAY |
+                       OPT_CONSOLE;
     if (parse_opts(interp, "RUN", objc, objv, 1, allowed, &o) != TCL_OK) return TCL_ERROR;
     /* Inherit and capture are exclusive, for the reason channels and capture
      * are: there is no pipe of ours to read, so a callback could never fire and
