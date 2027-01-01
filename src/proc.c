@@ -955,7 +955,9 @@ static int child_reap(child_t *c, unsigned wait_ms, const char **err) {
     if (join_failed) io_error = "joining child I/O thread failed";
     else if (c->monitor_failed) io_error = "child monitor failed";
     else if (c->ro.error || c->re.error) io_error = "reading child output failed";
-    else if (c->wi.error && !c->killed) io_error = "writing child input failed";
+    /* A child need not read its input to the end, or at all. */
+    else if (c->wi.error && c->wi.error != ERROR_BROKEN_PIPE && c->wi.error != ERROR_NO_DATA && !c->killed)
+        io_error = "writing child input failed";
     if (c->proc) { wj_proc_close(c->proc); c->proc = NULL; }
     if (c->outR) { CloseHandle(c->outR); c->outR = NULL; }
     if (c->errR) { CloseHandle(c->errR); c->errR = NULL; }
@@ -1434,9 +1436,12 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
                 return mt_errorf(interp, "CHILD", "badvalue", "bad exit code \"%s\": expected an integer", Tcl_GetString(objv[3]));
             code = (unsigned)v;
         }
-        if (!c->reaped) {
-            wj_job_terminate(c->job, code);
+        /* What has ended by itself keeps its result. */
+        unsigned active = 0;
+        const char *ignored = NULL;
+        if (!c->reaped && wj_job_active(c->job, &active, &ignored) == 0 && active > 0) {
             InterlockedExchange(&c->killed, 1);
+            wj_job_terminate(c->job, code);
         }
         return TCL_OK;
     }

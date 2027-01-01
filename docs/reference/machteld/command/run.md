@@ -42,6 +42,8 @@ Use `--` when `command` or one of its arguments could be read as an option.
 - `-arg0 word` changes only argument zero after executable resolution.
 - `-stdin bytes` supplies the child's standard input and then closes it. A
   bytearray is written byte-for-byte; any other value is written as UTF-8.
+  The child need not read all of it: when it stops reading or ends, the rest is
+  dropped and its result is returned as usual.
   Without `-stdin`, captured mode connects standard input to `NUL`.
 - `-onout script` and `-onerr script` stream complete lines to callbacks. The
   line (without newline or a trailing carriage return) is appended as one

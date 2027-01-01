@@ -304,6 +304,43 @@ set result [run -stdin "a\0b" -- $FIXTURE stdin-echo]
 check "run -stdin writes a string's NUL as one byte" [expr {
     [binary encode hex [dict get $result out]] eq "610062"}]
 
+# A child may leave its input unread, or close it. That is no failure: its result
+# counts. Up to 4096 bytes fitted in the pipe, which hid this once.
+foreach size {4096 4097 70000 4194304} {
+    set failed [catch {run -timeout 20s -stdin [string repeat x $size] -- $FIXTURE exit 3} result]
+    check "a child that ignores $size bytes of input keeps its exit code" [expr {
+        !$failed && [dict get $result status] eq "error" && [dict get $result exit] == 3}]
+}
+set failed [catch {run -timeout 20s -stdin "first line\n[string repeat y 4194304]" -- $FIXTURE read-line} result]
+check "a child that reads one line of a large input keeps its answer" [expr {
+    !$failed && [dict get $result status] eq "ok" && [dict get $result out] eq "first line"}]
+set failed [catch {run -timeout 20s -stdin [string repeat x 4194304] -- $FIXTURE close-stdin} result]
+check "a child that closes its input may go on" [expr {
+    !$failed && [dict get $result status] eq "ok" && [dict get $result out] eq "went on"}]
+set token [child start -timeout 20s -stdin [string repeat x 4194304] -- $FIXTURE exit 3]
+set results [lmap round {1 2} {catch {child wait $token} result; dict getdef $result exit $result}]
+child close $token
+check "child start treats unread input in the same way" [expr {$results eq {3 3}}]
+
+# Killing what has already ended changes nothing: a Stop button that comes a
+# moment too late must not turn a finished build into a killed one.
+foreach {mode status exit} {ok ok 0 fail error 7} {
+    set token [child start -timeout 20s -- $FIXTURE $mode payload]
+    wait $token
+    child kill $token 99
+    set result [child wait $token]
+    child close $token
+    check "child kill after the end leaves the result alone ($mode)" [expr {
+        [dict get $result status] eq $status && [dict get $result exit] == $exit}]
+}
+set token [child start -timeout 20s -- $FIXTURE hang 20000]
+child kill $token 99
+child kill $token 98
+set result [child wait $token]
+child close $token
+check "child kill ends a running child with the given code" [expr {
+    [dict get $result status] eq "killed" && [dict get $result exit] == 99}]
+
 # Channel mode gives EOF ownership to the caller. Closing stdin after the last
 # request lets an EOF-driven child finish; wait itself deliberately does not
 # close a protocol channel behind the caller's back.

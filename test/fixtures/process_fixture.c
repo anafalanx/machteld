@@ -537,6 +537,21 @@ int wmain(int argc, wchar_t **argv) {
         return delay == UINT32_MAX ? EXIT_USAGE
                                    : daemon_marker(argv[2], delay);
     }
+    if (wcscmp(argv[1], L"exit") == 0 && argc == 3) return (int)milliseconds(argv[2]);
+    if (wcscmp(argv[1], L"read-line") == 0 && argc == 2) {
+        /* Answer the first line of the input and leave the rest of it unread. */
+        char byte;
+        DWORD got;
+        while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), &byte, 1, &got, NULL) && got == 1 && byte != '\n') {
+            if (!write_all(GetStdHandle(STD_OUTPUT_HANDLE), &byte, 1)) return EXIT_OUTPUT;
+        }
+        return 0;
+    }
+    if (wcscmp(argv[1], L"close-stdin") == 0 && argc == 2) {
+        CloseHandle(GetStdHandle(STD_INPUT_HANDLE));
+        Sleep(200);
+        return write_text(GetStdHandle(STD_OUTPUT_HANDLE), "went on") ? 0 : EXIT_OUTPUT;
+    }
     if (wcscmp(argv[1], L"self") == 0 && argc == 2) {
         wchar_t executable[2048];
         DWORD length = 0, size = GetModuleFileNameW(NULL, executable, 2048);

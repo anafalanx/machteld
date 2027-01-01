@@ -350,7 +350,8 @@ responsive while waiting.
 
 #### Results
 
-Returns empty after requesting termination of the complete job.
+Returns empty after requesting termination of the complete job. Where everything
+in the job has already ended, it does nothing: the result stays what it was.
 
 #### Errors
 
