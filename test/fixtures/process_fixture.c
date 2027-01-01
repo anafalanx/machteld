@@ -537,6 +537,14 @@ int wmain(int argc, wchar_t **argv) {
         return delay == UINT32_MAX ? EXIT_USAGE
                                    : daemon_marker(argv[2], delay);
     }
+    if (wcscmp(argv[1], L"self") == 0 && argc == 2) {
+        wchar_t executable[2048];
+        DWORD length = 0, size = GetModuleFileNameW(NULL, executable, 2048);
+        char *text = size > 0 && size < 2048 ? utf8_from_wide(executable, &length) : NULL;
+        int ok = text != NULL && write_all(GetStdHandle(STD_OUTPUT_HANDLE), text, length);
+        free(text);
+        return ok ? 0 : EXIT_OUTPUT;
+    }
     if (wcscmp(argv[1], L"leave-job") == 0 && argc == 4) {
         return leave_job(argv[2], argv[3], 0);
     }

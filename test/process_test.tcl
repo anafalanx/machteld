@@ -126,6 +126,81 @@ set result [run -- $FIXTURE fail payload]
 check "nonzero exit is preserved" [expr {[dict get $result exit] == 7 &&
                                            [dict get $result status] eq "error"}]
 
+# A program name is looked up as cmd does it: folder by folder in PATH, and in
+# one folder by the endings in the order of PATHEXT. Both are the child's. The
+# fixture prints its own path, and each script its own name.
+set LOOKUP [file join $WORK lookup]
+foreach folder {a/folder.exe b run/tools {with ; semicolon}} { file mkdir [file join $LOOKUP $folder] }
+foreach name {a/tool1.2.exe a/both.exe a/name.exe.exe b/zz.exe b/plain.exe b/folder.exe b/vb.exe b/data.2.exe
+        b/image.bin {with ; semicolon/quoted.exe} run/here.exe run/image.bin run/tools/gen.exe} {
+    file copy $FIXTURE [file join $LOOKUP $name]
+}
+foreach name {a/zz.cmd a/both.cmd a/both.bat a/plain a/vb.vbs a/data.2 run/tools/plain} {
+    set channel [open [file join $LOOKUP $name] w]
+    puts $channel "@echo $name"
+    close $channel
+}
+proc lookup_path {args} { join [lmap folder $args {file nativename [file join $::LOOKUP $folder]}] {;} }
+proc found {name args} {
+    if {[catch {run -timeout 20s {*}$args -- $name self} result options]} {
+        return [lrange [dict get $options -errorcode] 1 2]
+    }
+    set text [string trim [encoding convertfrom utf-8 [dict get $result out]]]
+    return [join [lrange [file split $text] end-1 end] /]
+}
+set path [lookup_path a b]
+foreach {label name environment expected} [list \
+    "the first folder with the program wins, script or not" zz {} a/zz.cmd \
+    "a name with a dot gets an ending too" tool1.2 {} a/tool1.2.exe \
+    "in one folder .exe comes before .cmd" both {} a/both.exe \
+    "a name with its ending is taken as it is" both.cmd {} a/both.cmd \
+    "a name with an ending can have another one" name.exe {} a/name.exe.exe \
+    "a file without an ending is no program" plain {} b/plain.exe \
+    "a file with another ending is no program" data.2 {} b/data.2.exe \
+    "a folder is no program" folder {} b/folder.exe \
+    "what needs another program to open it is passed over" vb {} b/vb.exe \
+    "a program image with another ending is not looked up" image.bin {} {RUN notfound} \
+    "an unknown program is not found" no-such-program {} {RUN notfound} \
+    "the order is that of PATHEXT" both {PATHEXT .CMD;.EXE} a/both.cmd \
+    "PATHEXT counts in any spelling" both {pathext {.Vbs;.bat;.cmd}} a/both.bat \
+    "an empty PATHEXT means the usual endings" both {PATHEXT {}} a/both.exe \
+    "an ending that PATHEXT leaves out is not tried" zz {PATHEXT .EXE} b/zz.exe] {
+    set answer [found $name -env [list Path $path {*}$environment]]
+    check "$label ($answer)" [expr {$answer eq $expected}]
+}
+set here [file join $LOOKUP run]
+set quoted "\"[lookup_path {with ; semicolon}]\""
+foreach {label name search expected} [list \
+    "empty and missing folders in PATH are passed over" zz ";;[lookup_path none b];" b/zz.exe \
+    "quotes keep a semicolon in a folder's name" quoted "[lookup_path b];$quoted" {with ; semicolon/quoted.exe} \
+    "a relative folder in PATH starts where the child runs" gen tools tools/gen.exe \
+    "the folder where the child runs is not searched" here $path {RUN notfound} \
+    "it is when PATH says so" here . run/here.exe \
+    "a path is relative to the folder where the child runs" tools/gen $path tools/gen.exe \
+    "a path may name any program image" ./image.bin $path run/image.bin \
+    "a path with a dot gets an ending too" ../a/tool1.2 $path a/tool1.2.exe \
+    "a path leads to a script" {..\a\zz} $path a/zz.cmd \
+    "a path with an ending is taken as it is" ../b/zz.exe $path b/zz.exe \
+    "a path is never searched for" tools/here $path {RUN notfound} \
+    "no PATH, no program" zz {} {RUN notfound}] {
+    set answer [found $name -dir $here -env [list PATH $search]]
+    check "$label ($answer)" [expr {$answer eq $expected}]
+}
+check "a file that is no program is a failed launch" [expr {
+    [found tools/plain -dir $here] eq {RUN launch}}]
+check "a relative path is not looked up in Windows' own folders" [expr {
+    [found WindowsPowerShell/v1.0/powershell.exe -dir $here] eq {RUN notfound}}]
+set missing [list PATH [file nativename $here]]
+check "every launcher searches the PATH of its child" [expr {
+    [errcode_of {child start -env $missing -- zz}] eq {MACHTELD CHILD notfound} &&
+    [errcode_of {detach -env $missing -- zz}] eq {MACHTELD DETACH notfound} &&
+    [errcode_of {pty spawn -env $missing -- zz}] eq {MACHTELD PTY notfound}}]
+catch {run -- no-such-program} message
+catch {run -- ./no-such-program} pathMessage
+check "the message names the program and where it was looked for" [expr {
+    $message eq {no program "no-such-program" in the folders of PATH} &&
+    $pathMessage eq {no program "./no-such-program"}}]
+
 # A caller-supplied Unicode environment block must preserve unrelated inherited
 # entries, replace names case-insensitively, and sort the complete merged block
 # in Windows' case-insensitive ordinal order. The fixture validates every entry

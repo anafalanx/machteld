@@ -24,9 +24,8 @@ Use `--` when `command` or one of its arguments could be read as an option.
 
 ## Arguments and options
 
-- `command ?arg ...?` is the executable and its argument vector. A bare command
-  is searched only in `PATH`; Machteld tries `.exe`, `.com`, `.bat`, and `.cmd`
-  when it has no extension. The current directory is not searched implicitly.
+- `command ?arg ...?` is the program and its argument vector. See
+  [Finding the program](#finding-the-program).
 - `-timeout duration` sets a lifetime deadline for the complete process tree.
   There is no default deadline. Durations require `ms`, `s`, `m`, or `h`.
 - `-mem size` sets the per-process Job Object committed-memory limit. `0` (the
@@ -63,6 +62,32 @@ Use `--` when `command` or one of its arguments could be read as an option.
   its server behind. Only a process that asks Windows for it leaves
   (`CREATE_BREAKAWAY_FROM_JOB`). It is no longer waited for, limited or ended
   here. The default, `deny`, keeps every process in the job.
+
+### Finding the program
+
+`run`, `child start`, `detach` and `pty spawn` find a program in the way `cmd`
+does.
+
+- **A name without a path**, such as `git` or `tool1.2`, is looked up in the
+  folders of `PATH`, one after the other. The first folder that has the program
+  wins. It is the `PATH` that the child gets: what `-env` sets counts. The folder
+  where the child runs is not searched, unless `PATH` names it, with `.` for
+  example. Empty entries are passed over. A relative entry starts at the folder
+  where the child will run. Quotes around an entry protect a semicolon in it.
+- **In one folder**, a name that ends in `.exe`, `.com`, `.bat` or `.cmd` is tried
+  as it is. Then these endings are appended, in the order of the child's
+  `PATHEXT`, and `.com`, `.exe`, `.bat`, `.cmd` when it has none. So `tool1.2`
+  finds `tool1.2.exe`, and of `tool.exe` and `tool.cmd` in the same folder the
+  first one runs. Other endings in `PATHEXT`, such as `.vbs`, are passed over:
+  Windows needs another program to open those. Start that program instead.
+- **A name with `/`, `\` or a drive** is a path. It is taken as given, relative to
+  the folder where the child will run: that of `-dir` if there is one. It is never
+  searched for. The endings are appended in the same way, and the file is
+  also tried without one.
+
+A `.bat` or `.cmd` file is run by `cmd.exe`, with every argument quoted so that
+its characters stay text. An argument with a line break cannot be passed to one
+and is refused.
 
 ## Results
 

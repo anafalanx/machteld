@@ -57,10 +57,11 @@ sets a working directory, not a filesystem boundary; `-env` overlays inherited
 variables and does not remove credentials from the environment. Use only trusted
 programs and explicitly authorized operations.
 
-A bare command is searched only in `PATH`, never in the current directory. If
-it has no extension, Machteld tries `.exe`, `.com`, `.bat`, then `.cmd`; it does
-not consult ambient `PATHEXT`. Use an explicit path for any other executable
-spelling.
+A program is found as `cmd` finds it: in the folders of `PATH` in order, and in one
+folder by the endings in the order of `PATHEXT`. Both are those of the child. The
+current directory is not searched. A name with a path is taken as given,
+relative to the folder where the child will run.
+[Finding the program](reference/machteld/command/run.md#finding-the-program)
 
 The two child timeouts deliberately mean different things. `child start
 -timeout` is a lifetime deadline: Machteld kills the process tree when it

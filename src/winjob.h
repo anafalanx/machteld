@@ -53,6 +53,26 @@ int wj_is_batch_target(const char *exe);
 int wj_make_batch_cmdline(const char *script, int argc, const char *const *args,
                           char **out, const char **err);
 
+/* ---- programs and paths (winjob_program.c) ------------------------------ */
+
+/* Find the program that `name` stands for, as cmd does, for a child that is to
+ * run in `dir` (NULL: our current directory) with the environment block `env`
+ * (NULL: ours). Returns its absolute path as malloc'd UTF-8, or NULL.
+ *
+ * A name with a path separator or a colon is a path: taken as given, relative
+ * to `dir`, and never searched for. Any other name is looked up in the folders
+ * of the PATH that the child gets, one folder after the other; the current
+ * directory counts only when PATH names it. In each folder a name that already
+ * ends in .com, .exe, .bat or .cmd is tried as it is; then these endings are
+ * appended, in the order of the child's PATHEXT. What PATHEXT lists beyond
+ * them (.vbs, .js ...) is no program that Windows can start by itself and is
+ * passed over. A path is tried without an ending last. */
+char *wj_find_program(const char *name, const char *dir, const wchar_t *env);
+
+/* The absolute form of a path, with the \\?\ prefix when Windows needs it
+ * because of its length. malloc'd; NULL when it cannot be made. */
+wchar_t *wj_long_path(const char *path);
+
 /* ---- Job Objects (winjob_job.c) ---------------------------------------- *
  *
  * A Job Object is the kernel container machteld supervises processes through:
@@ -134,7 +154,7 @@ typedef enum {
 } wj_window_mode;
 
 typedef struct {
-    const char *exe;            /* resolved: no PATH search; absolute when dir is set */
+    const char *exe;            /* absolute, from wj_find_program */
     int argc;
     const char *const *argv;    /* what the child sees */
     const char *dir;            /* NULL: our current directory */

@@ -128,7 +128,7 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
         if (cmdText == NULL) { *err = "out of memory"; goto done; }
     }
 
-    wApp = mt_utf8_to_wide(appExe);
+    wApp = wj_long_path(appExe);
     wCmd = mt_utf8_to_wide(cmdText); /* CreateProcessW may modify this buffer: it's our own copy */
     if (wApp == NULL || wCmd == NULL) { *err = "bad executable path or command line"; goto done; }
     if (s->dir != NULL && s->dir[0] != '\0') {

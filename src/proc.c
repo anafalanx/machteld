@@ -80,66 +80,6 @@ static long long parse_bytes(const char *s) {
     return (long long)(value * mul);
 }
 
-/* ---- deterministic program resolution --------------------------------- */
-
-static int has_extension(const char *prog) {
-    const char *base = prog;
-    for (const char *c = prog; *c; c++) {
-        if (*c == '/' || *c == '\\') base = c + 1;
-    }
-    return strchr(base, '.') != NULL;
-}
-
-static char *resolve_exe(const char *prog) {
-    wchar_t *wp = mt_utf8_to_wide(prog);
-    if (wp == NULL) return NULL;
-
-    /* A bare command name (no path separator) resolves from PATH ONLY -- not the
-     * current directory -- so a cwd-local "cmd.exe" can't hijack a bare name. A
-     * name containing a separator (absolute, or .\relative) is searched as given.
-     * Extension-less names resolve against the executable extensions
-     * (cmd -> cmd.exe); the bare name itself is never matched (it could hit a
-     * non-executable in the search path). */
-    int bare = (wcschr(wp, L'\\') == NULL && wcschr(wp, L'/') == NULL);
-    wchar_t *pathEnv = NULL;
-    if (bare) {
-        DWORD need = GetEnvironmentVariableW(L"PATH", NULL, 0);
-        if (need == 0) { free(wp); return NULL; }
-        pathEnv = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
-        if (pathEnv == NULL || GetEnvironmentVariableW(L"PATH", pathEnv, need) == 0) {
-            free(pathEnv); free(wp); return NULL;
-        }
-    }
-
-    wchar_t buf[MAX_PATH * 2];
-    wchar_t *fpart = NULL;
-    char *result = NULL;
-    const wchar_t *exts[4];
-    int ne = 0;
-    if (has_extension(prog)) {
-        exts[ne++] = NULL;
-    } else {
-        exts[ne++] = L".exe";
-        exts[ne++] = L".com";
-        exts[ne++] = L".bat";
-        exts[ne++] = L".cmd";
-    }
-    for (int e = 0; e < ne; e++) {
-        DWORD n = SearchPathW(bare ? pathEnv : NULL, wp, exts[e],
-                              (DWORD)(sizeof(buf) / sizeof(buf[0])), buf, &fpart);
-        if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) {
-            DWORD attr = GetFileAttributesW(buf);
-            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                result = mt_wide_to_utf8(buf, -1);
-                break;
-            }
-        }
-    }
-    free(pathEnv);
-    free(wp);
-    return result;
-}
-
 /* ---- pipe reader thread (drains fully; stores up to cap) --------------- */
 
 typedef struct {
@@ -346,6 +286,20 @@ static int mt_error(Tcl_Interp *interp, const char *domain, const char *code, co
     Tcl_SetObjResult(interp, Tcl_NewStringObj(msg ? msg : "command failed", -1));
     Tcl_SetErrorCode(interp, "MACHTELD", domain, code, (char *)NULL);
     return TCL_ERROR;
+}
+
+static int mt_error_obj(Tcl_Interp *interp, const char *domain, const char *code, Tcl_Obj *message) {
+    Tcl_SetObjResult(interp, message);
+    Tcl_SetErrorCode(interp, "MACHTELD", domain, code, (char *)NULL);
+    return TCL_ERROR;
+}
+#define mt_errorf(interp, domain, code, ...) mt_error_obj(interp, domain, code, Tcl_ObjPrintf(__VA_ARGS__))
+
+/* wj_find_program did not find it; say where it looked. */
+static int no_program(Tcl_Interp *interp, const char *domain, const char *name) {
+    return strpbrk(name, "/\\:") != NULL
+               ? mt_errorf(interp, domain, "notfound", "no program \"%s\"", name)
+               : mt_errorf(interp, domain, "notfound", "no program \"%s\" in the folders of PATH", name);
 }
 
 /* Build a UTF-16 environment block into buf (cap wchars): the inherited
@@ -706,11 +660,10 @@ static int launch_env(Tcl_Interp *interp, const char *dom, run_opts *o,
 
 /* Launch cargv born-in-job with captured stdout/stderr. On success returns the
  * child (reader threads running unless `stream`, not yet reaped); on failure
- * returns NULL and sets *err. `track` registers it under a token; otherwise it
+ * returns NULL with the error in the interpreter: `notfound` when there is no such
+ * program, `launch` for what comes after. `track` registers it under a token; otherwise it
  * is a transient run. `stream` suppresses the reader threads so the caller can
- * pump the pipes itself (run -onout/-onerr).
- *
- * *code distinguishes resolution (`notfound`) from later launch failures. */
+ * pump the pipes itself (run -onout/-onerr). */
 /* Apply -arg0 only after executable resolution. */
 static const char **argv_with_arg0(run_opts *o, int cargc, const char **cargv,
                                    const char **err) {
@@ -805,13 +758,14 @@ static wj_job *command_job(proc_ctx *ctx, run_opts *o, void *list[2], int *count
     return job;
 }
 
-static child_t *child_launch(proc_ctx *ctx, run_opts *o, int cargc, const char **cargv,
-                             int track, int stream, const char **err, const char **code) {
-    char *exe = resolve_exe(cargv[0]);
-    if (exe == NULL) { *err = "command not found on PATH"; *code = "notfound"; return NULL; }
+static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx, run_opts *o,
+                             int cargc, const char **cargv, int track, int stream) {
+    const char *reason = NULL, **err = &reason;
+    char *exe = wj_find_program(cargv[0], o->dir, o->env_block);
+    if (exe == NULL) { no_program(interp, dom, cargv[0]); return NULL; }
 
     child_t *c = (child_t *)calloc(1, sizeof(*c));
-    if (c == NULL) { free(exe); *err = "out of memory"; return NULL; }
+    if (c == NULL) { free(exe); mt_error(interp, dom, "oserror", "out of memory"); return NULL; }
     HANDLE outW = NULL, errW = NULL, nul = NULL, stdinR = NULL, stdinW = NULL;
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
@@ -978,6 +932,7 @@ fail:
     free(c->re.buf);
     free(exe);
     free(c);
+    mt_error(interp, dom, "launch", reason);
     return NULL;
 }
 
@@ -1412,11 +1367,11 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
         return TCL_ERROR;
     }
 
-    const char *err = NULL, *code = "launch";
+    const char *err = NULL;
     int stream = (o.onout != NULL || o.onerr != NULL);
-    child_t *c = child_launch(ctx, &o, cargc, cargv, 0, stream, &err, &code);
+    child_t *c = child_launch(interp, "RUN", ctx, &o, cargc, cargv, 0, stream);
     free(cargv);
-    if (c == NULL) return mt_error(interp, "RUN", code, err);
+    if (c == NULL) return TCL_ERROR;
 
     if (stream) {
         /* live path: pump the pipes on this thread, emitting lines to the
@@ -1467,10 +1422,9 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
             free(cargv);
             return TCL_ERROR;
         }
-        const char *err = NULL, *code = "launch";
-        child_t *c = child_launch(ctx, &o, cargc, cargv, 1, 0, &err, &code);
+        child_t *c = child_launch(interp, "CHILD", ctx, &o, cargc, cargv, 1, 0);
         free(cargv);
-        if (c == NULL) return mt_error(interp, "CHILD", code, err);
+        if (c == NULL) return TCL_ERROR;
         if (o.channels && child_channels(interp, c) != 0) {
             Tcl_Obj *detail = Tcl_DuplicateObj(Tcl_GetObjResult(interp));
             Tcl_IncrRefCount(detail);
@@ -1741,9 +1695,7 @@ static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
         return mt_error(interp, "DETACH", "usage", "detach ?-opt val ...? ?--? command ?arg ...?");
     const char **cargv = build_argv(interp, "DETACH", objc, objv, o.cmd_index, &cargc);
     if (cargv == NULL) return TCL_ERROR;
-    char *exe = resolve_exe(cargv[0]);
-    if (exe == NULL) { free(cargv); return mt_error(interp, "DETACH", "notfound", "command not found on PATH"); }
-
+    char       *exe = NULL;
     int         result = TCL_ERROR;
     const char *err = NULL;
     HANDLE      nul = NULL;
@@ -1752,6 +1704,8 @@ static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
 
     wchar_t envbuf[LAUNCH_ENV_CHARS];
     if (launch_env(interp, "DETACH", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) goto cleanup;
+    exe = wj_find_program(cargv[0], o.dir, o.env_block);
+    if (exe == NULL) { no_program(interp, "DETACH", cargv[0]); goto cleanup; }
 
     nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                       NULL, OPEN_EXISTING, 0, NULL);
@@ -1949,15 +1903,15 @@ static int pty_free(proc_ctx *ctx, pty_t *p) {
     return 0;
 }
 
-/* *code as in child_launch: `notfound` for an unresolvable program, `launch`
- * for anything that fails once the program has been found. */
-static pty_t *pty_spawn(proc_ctx *ctx, run_opts *o, int cargc, const char **cargv,
-                        int cols, int rows, const char **err, const char **code) {
-    char *exe = resolve_exe(cargv[0]);
-    if (exe == NULL) { *err = "command not found on PATH"; *code = "notfound"; return NULL; }
+/* Errors as in child_launch. */
+static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int cargc, const char **cargv,
+                        int cols, int rows) {
+    const char *reason = NULL, **err = &reason;
+    char *exe = wj_find_program(cargv[0], o->dir, o->env_block);
+    if (exe == NULL) { no_program(interp, "PTY", cargv[0]); return NULL; }
     const int owns_argv = o->arg0 != NULL;
     const char **pargv = argv_with_arg0(o, cargc, cargv, err);
-    if (pargv == NULL) { free(exe); return NULL; }
+    if (pargv == NULL) { free(exe); mt_error(interp, "PTY", "launch", reason); return NULL; }
 
     HANDLE   inR = NULL, inW = NULL, outR = NULL, outW = NULL;
     HPCON    hpc = NULL;
@@ -2018,6 +1972,7 @@ done:
         if (hpc) ClosePseudoConsole(hpc);
         if (job) wj_job_free(job);
     }
+    if (result == NULL) mt_error(interp, "PTY", "launch", reason);
     return result;
 }
 
@@ -2044,10 +1999,9 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
             free(cargv);
             return TCL_ERROR;
         }
-        const char *err = NULL, *code = "launch";
-        pty_t *p = pty_spawn(ctx, &o, cargc, cargv, 80, 25, &err, &code);
+        pty_t *p = pty_spawn(interp, ctx, &o, cargc, cargv, 80, 25);
         free(cargv);
-        if (p == NULL) return mt_error(interp, "PTY", code, err);
+        if (p == NULL) return TCL_ERROR;
         Tcl_SetObjResult(interp, Tcl_NewStringObj(p->token, -1));
         return TCL_OK;
     }
