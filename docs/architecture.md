@@ -42,7 +42,9 @@ entry, assets and their integrity inventory. The executable supplies the
 runtime libraries, static packages, reference and license notices.
 
 Tcl and Tk are built from upstream's 9.0.5 archives without a patch.
-`tcl::build-info` names the check-in.
+`tcl::build-info` names the check-in. `tools/upstream-tests.tcl` runs the test
+suites that come with them on the libraries the host links. See
+[native validation](native-validation.md).
 
 ## Self-description
 

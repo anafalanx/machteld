@@ -471,6 +471,24 @@ proc ::boot::mixedPath {msys path} {
     firstLine [run -- [file join $msys usr bin cygpath.exe] -m [file nativename $path]]
 }
 
+# How Tcl and Tk are configured and compiled. tools/upstream-tests.tcl makes
+# upstream's test shells with the same words.
+proc ::boot::configureTcl {msys home sourceRoot prefix version} {
+    # Tcl 9 is always threaded; its configure no longer knows --enable-threads.
+    msysRun $msys $home [file join $sourceRoot tcl$version win] \
+        "./configure --enable-64bit --disable-shared --prefix=[shq [unixPath $msys $prefix]]"
+}
+
+proc ::boot::configureTk {msys home sourceRoot prefix version} {
+    msysRun $msys $home [file join $sourceRoot tk$version win] "./configure --enable-64bit --disable-shared\
+        --with-tcl=[shq [unixPath $msys [file join $sourceRoot tcl$version win]]] --prefix=[shq [unixPath $msys $prefix]]"
+}
+
+proc ::boot::optimizeTclTk {msys sourceRoot version} {
+    set map "-ffile-prefix-map=[string map {{ } {\ }} [mixedPath $msys $sourceRoot]]=tcltk-$version"
+    return [shq "CFLAGS_OPTIMIZE=-O2 -fomit-frame-pointer $map"]
+}
+
 # Static Tcl and Tk into the prefix, as tools/bootstrap-deps.sh built them.
 proc ::boot::buildTclTk {msys home sourceRoot prefix jobs version} {
     set tclWin [file join $sourceRoot tcl$version win]
@@ -479,14 +497,12 @@ proc ::boot::buildTclTk {msys home sourceRoot prefix jobs version} {
         fail "Tcl/Tk $version source directories are incomplete under [file nativename $sourceRoot]"
     }
     file mkdir $prefix
-    set prefixUnix [unixPath $msys $prefix]
     # The static runtime has no physical installation after packaging. Tcl's
     # public ::tcl::pkgconfig values therefore describe the paths that really
     # exist in every full and wrapped zipfs, rather than this machine's
     # dependency cache. The source-prefix map keeps __FILE__ reproducible.
     set runtimeRoot //zipfs:/app
-    set map "-ffile-prefix-map=[string map {{ } {\ }} [mixedPath $msys $sourceRoot]]=tcltk-$version"
-    set optimize [shq "CFLAGS_OPTIMIZE=-O2 -fomit-frame-pointer $map"]
+    set optimize [optimizeTclTk $msys $sourceRoot $version]
     set pkgconfig {}
     foreach {name value} [list \
             LIB_INSTALL_DIR_NATIVE $runtimeRoot BIN_INSTALL_DIR_NATIVE $runtimeRoot \
@@ -496,9 +512,8 @@ proc ::boot::buildTclTk {msys home sourceRoot prefix jobs version} {
             mandir_native $runtimeRoot/reference] {
         lappend pkgconfig [shq $name=$value]
     }
-    # Tcl 9 is always threaded; its configure no longer knows --enable-threads.
     if {![file isfile [file join $tclWin Makefile]]} {
-        msysRun $msys $home $tclWin "./configure --enable-64bit --disable-shared --prefix=[shq $prefixUnix]"
+        configureTcl $msys $home $sourceRoot $prefix $version
     }
     # Only the core static runtime, headers, stubs and script libraries are
     # build inputs; upstream's all/install also build bundled extensions and
@@ -512,7 +527,7 @@ proc ::boot::buildTclTk {msys home sourceRoot prefix jobs version} {
         msysRun $msys $home $tclWin "mingw32-make $target"
     }
     if {![file isfile [file join $tkWin Makefile]]} {
-        msysRun $msys $home $tkWin "./configure --enable-64bit --disable-shared --with-tcl=[shq [unixPath $msys $tclWin]] --prefix=[shq $prefixUnix]"
+        configureTk $msys $home $sourceRoot $prefix $version
     }
     msysRun $msys $home $tkWin "mingw32-make -j $jobs binaries $optimize"
     foreach target {install-binaries install-libraries} {
