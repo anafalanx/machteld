@@ -156,6 +156,12 @@ try {
 ```
 
 The current domains are `ENTRY`, `RUN`, `CHILD`, `WAIT`, `DETACH`, `PTY`,
+`publish`, `dirs`, `links`, `canon`, `store`, `log` and the files package use the
+same words for the same answers of Windows. `notfound` says that a name does not
+exist, `denied` that there is no access to it, and `busy` that another program
+keeps the file to itself. A server that does not answer is `oserror`. So only
+`notfound` tells a program that something is gone.
+
 `WATCH`, `MTPS`, `DIRS`, `HTTP`, `HASH`, `JSON`, `STORE`, `CLI`, `LOG`,
 `WORKER`, `POOL`, `PMAP`, `DOCS`, `HELP`, and `PACK`. Common codes include `usage`,
 `badvalue`, `notfound`, `nohandle`, `timeout`, `launch`, and `oserror`; each

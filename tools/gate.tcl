@@ -239,6 +239,7 @@ proc ::gate::plan {settings} {
                 addLane steps $runtime fast "Tcl scripts and app archives" archive_test.tcl
                 addLane steps $runtime fast "same-application workers and archive replacement" app_launch_test.tcl
                 addLane steps $runtime fast "atomic file publication" publish_test.tcl
+                addLane steps $runtime fast "log files with several writers" log_test.tcl
                 addLane steps $runtime fast "loopback HTTP server" httpd_test.tcl
                 addLane steps $runtime fast "cross-process file locks" lock_test.tcl
                 addLane steps $runtime fast "clipboard ownership query" clipboard_test.tcl

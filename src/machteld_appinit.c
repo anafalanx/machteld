@@ -41,6 +41,7 @@ extern int Machteldaudio_Init(Tcl_Interp *interp);
 extern int Machteldsurface_Init(Tcl_Interp *interp);
 extern int Machteldpublish_Init(Tcl_Interp *interp); /* src/publish.c */
 extern int Machteldlock_Init(Tcl_Interp *interp); /* src/lock.c */
+extern int Machteldlog_Init(Tcl_Interp *interp); /* src/log.c */
 extern int Machteldclipboard_Init(Tcl_Interp *interp); /* src/clipboard.c */
 extern int Machtelddesktop_Init(Tcl_Interp *interp); /* src/desktop.c */
 extern int Machteldbrowser_Init(Tcl_Interp *interp); /* src/browser.c */
@@ -341,6 +342,7 @@ Machteld_RegisterLibs(Tcl_Interp *interp)
         return TCL_ERROR;
     }
     Tcl_StaticLibrary(interp, "machteldpublish", Machteldpublish_Init, NULL);
+    if (Machteldlog_Init(interp) != TCL_OK) return TCL_ERROR;
     if (Machteldlock_Init(interp) == TCL_ERROR) {
         return TCL_ERROR;
     }

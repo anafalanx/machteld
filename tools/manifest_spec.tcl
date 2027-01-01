@@ -8,7 +8,7 @@ namespace eval ::machteld::manifest {}
 
 # Internal commands are registered for cooperation with the Tcl prelude, but
 # are intentionally absent from the public manifest.
-set ::machteld::manifest::private {AppDataRoot BrowserPeer BrowserStart BrowserStartupOwner DirectoryStage EntryCheck PayloadRoot Publish PublishBytes StampIdentity ValidateIdentity WrapTemplate}
+set ::machteld::manifest::private {AppDataRoot BrowserPeer BrowserStart BrowserStartupOwner DirectoryStage EntryCheck LogFile PayloadRoot Publish PublishBytes StampIdentity ValidateIdentity WrapTemplate}
 
 set ::machteld::manifest::native {
     surface {

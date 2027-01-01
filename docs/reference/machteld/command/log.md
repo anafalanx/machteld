@@ -22,8 +22,8 @@ log error message ?key value ...?
 
 Levels in increasing severity are `debug`, `info`, `warn`, and `error`; `off`
 disables all records. Default threshold is `info`. The default sink resolves to
-`stderr` at write time. `-channel` selects an existing open channel;
-`-file` opens a path append-only with LF translation and line buffering. The
+`stderr` at write time. `-channel` selects an existing open channel. `-file`
+appends to a file, in UTF-8 with LF line ends, and creates it when needed. The
 last sink option in one call wins.
 
 ## Results
@@ -35,9 +35,12 @@ uppercase level, message, and quoted `key=value` fields.
 
 ## Errors
 
-Configuration raises `LOG badvalue`, `LOG oserror`, or `LOG usage`. A write
-failure deliberately never raises; it increments `dropped`. An odd trailing
-nonempty field is rendered as `key=?` rather than losing the diagnostic.
+Configuration raises `LOG usage`, `LOG badvalue`, `LOG notfound` for a file in a
+missing folder, `LOG denied` without access to it, `LOG busy` for one that another
+program keeps to itself, and `LOG oserror`. A write failure deliberately never
+raises; it increments `dropped`. An odd trailing nonempty field is rendered as
+`key=?` rather than losing the diagnostic. A character that UTF-8 cannot hold is
+written to a file as U+FFFD.
 
 ## Lifetime and timeouts
 
@@ -54,6 +57,12 @@ if {[dict get [log configure] dropped]} { puts stderr "logs were lost" }
 ```
 
 ## Constraints
+
+Several programs can log to one file with `-file`. Each record goes to the end of
+the file in one write, however long it is. None is lost or broken by another, and
+the records of one program keep their order. A program that writes to the same
+file by other means, through a channel of its own for instance, does not have
+that promise.
 
 Logging is best-effort diagnostics, not a durable transaction journal. File or
 channel blockage can block the caller. An application launched from Explorer may
@@ -82,8 +91,11 @@ No options returns the settings dict; options return empty.
 
 #### Errors
 
-An unknown channel reports `badvalue`; file-open failure is `oserror`. A known
-but non-writable channel is accepted and its later writes increment `dropped`.
+An unknown channel, a folder and a path that is no Windows file report
+`badvalue`. A file that cannot be opened reports `notfound`, `denied`, `busy` or
+`oserror`, and the message gives Windows' own reason. The sink of before stays. A
+known but non-writable channel is accepted and its later writes increment
+`dropped`.
 
 #### Lifetime and timeouts
 
