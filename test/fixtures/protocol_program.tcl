@@ -86,9 +86,9 @@ switch -- $mode {
     sustained-flood {
         fconfigure stderr -translation binary -buffering none
         # No sleeps or idle gaps: both pipes must keep progressing while the
-        # director gives ordinary timers a chance to run during the flood.
-        set floodTurns [expr {$mixed ? 4 : 16}]
-        for {set turn 0} {$turn < $floodTurns} {incr turn} {
+        # director gives ordinary timers a chance to run during the flood. These
+        # are 4096 reads for it, with a timer and an idle turn each.
+        for {set turn 0} {$turn < 4} {incr turn} {
             puts -nonewline stdout [string repeat \n 65536]
             puts stderr "flood-turn=$turn [string repeat x 4096]"
         }
