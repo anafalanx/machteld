@@ -104,6 +104,16 @@ try {
     check "streams: a failed start shows nothing and leaves no log" [expr {
         ![llength [dict get $seen windows]] && [dict get $seen exit] == 1 && [dict get $seen log] eq ""}] $seen
 
+    # A program in between, such as cmd.exe with a batch job, hands on the
+    # streams that were chosen for it, but not the flag that says so.
+    set cmd [file nativename [file join $env(SystemRoot) System32 cmd.exe]]
+    foreach how {null output} {
+        set seen [started $how $cmd /d /c $exe missing.tcl]
+        check "$how, behind cmd.exe: a failed start shows nothing and writes the log" [expr {
+            ![llength [dict get $seen windows]] && [dict get $seen exit] == 1 &&
+            [string match "*\n$missing\n*" [dict get $seen log]]}] $seen
+    }
+
     # Other failures, started as from a shortcut.
     foreach {arguments message code} {
         {} {no program to run: } 2
@@ -146,6 +156,7 @@ foreach script {missing.tcl fails.tcl} {
     }
     catch {exec $exe $script}
     catch {exec $exe $script 2>NUL}
+    catch {exec cmd.exe /d /c [file nativename $exe] $script <NUL >NUL 2>NUL}
     set background [exec $exe $script &]
     while {![catch {mtps info $background}]} {after 20}
 }
@@ -240,6 +251,14 @@ RaiseException 0xC0000005 1 0 NULL}
     set seen [started streams [file nativename $wrapped]]
     check "a wrapped program with an error stream shows none" [expr {
         ![llength [dict get $seen windows]] && [dict get $seen exit] == 1 && [dict get $seen log] eq ""}] $seen
+    # Windows gives a windowed program no part of its parent's console. In the
+    # hidden one of an unattended script it has no streams, like from Explorer.
+    foreach how {null hidden} {
+        set seen [started $how $cmd /d /c [file nativename $wrapped]]
+        check "$how, behind cmd.exe: a wrapped windowed program shows nothing and writes the log" [expr {
+            ![llength [dict get $seen windows]] && [dict get $seen exit] == 1 &&
+            [string match "*\nthe plan is not there\n*" [dict get $seen log]]}] $seen
+    }
 } finally {
     file delete -force -- $work
 }

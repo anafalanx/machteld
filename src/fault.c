@@ -142,15 +142,31 @@ write_log(const char *message)
 }
 
 /* A box waits for a person, so it is shown only where one started the program
- * and would otherwise see nothing: not when the starter chose the streams, as
- * every program does that runs another, not when it gave a console, and not on
- * a window station without a screen, where services run. */
+ * and would otherwise see nothing.
+ *
+ * Explorer gives a program no stream at all, and neither does a prompt give one
+ * to a windowed program. Where there is a stream, some program chose it. It need
+ * not have been the last one: cmd.exe and scripts hand theirs on, but without
+ * the flag that says so.
+ *
+ * Many unattended scripts run in a console without a window. What they start
+ * through the shell gets neither that console nor a stream, and the same goes
+ * for a windowed program. Then the console of the parent tells.
+ *
+ * Services run on a window station without a screen. */
 static int
 person_is_waiting(void)
 {
     STARTUPINFOW start;
     GetStartupInfoW(&start);
-    if ((start.dwFlags & STARTF_USESTDHANDLES) != 0 || GetConsoleCP() != 0) return 0;
+    if ((start.dwFlags & STARTF_USESTDHANDLES) != 0 || GetConsoleCP() != 0 ||
+            GetStdHandle(STD_INPUT_HANDLE) != NULL || GetStdHandle(STD_OUTPUT_HANDLE) != NULL ||
+            GetStdHandle(STD_ERROR_HANDLE) != NULL) return 0;
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HWND window = GetConsoleWindow();
+        FreeConsole();
+        if (window == NULL) return 0;
+    }
     USEROBJECTFLAGS station;
     return GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS,
             &station, sizeof station, NULL) && (station.dwFlags & WSF_VISIBLE) != 0;

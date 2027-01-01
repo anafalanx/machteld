@@ -56,12 +56,23 @@ Messages go to the error stream. They name the program and the reason.
 When nobody can read that stream, the message goes to
 `%LOCALAPPDATA%\Machteld\errors.log` instead. That is so for a program started
 from Explorer or a shortcut, whose error stream does not exist, and for one that
-writes to the null device. When a person started it, a message box shows the
-beginning of the message and the place of the log for at most five minutes.
-Machteld shows no box when another program chose the streams, as `run`,
-`child`, `exec` and `pool` always do, when there is a console, or where Windows
-has no screen, as for services. Use one of these for an unattended start. A log
-of more than 1 MiB is kept as `errors.log.old` and a new one begins.
+writes to the null device. A log of more than 1 MiB is kept as `errors.log.old`
+and a new one begins.
+
+When a person started the program, a message box shows the beginning of the
+message and the place of the log for at most five minutes. There is no box:
+
+- when another program chose the streams, also when it chose the null device.
+  `run`, `child`, `exec` and `pool` always choose them. `cmd.exe` and scripts
+  hand their own on to what they start in turn;
+- when there is a console, or when the program that started this one has a
+  console without a window;
+- where Windows has no screen, as for services.
+
+Use one of these for an unattended start. Without them it looks as if a person
+had started the program. `start` in `cmd.exe` and `Start-Process` in PowerShell
+start a program as Explorer does, without streams. With `/b` and `-NoNewWindow`
+they hand their own on.
 
 When Tcl itself cannot go on it calls this a panic. So does Machteld when a C
 library gives up with a failed assertion or `abort()`. The host then writes the

@@ -1,5 +1,7 @@
 /* Start a program the way different parents do, on a private, never-switched
- * desktop, and tell what it shows there. No window reaches the screen.
+ * desktop, and tell what it shows there. No window reaches the screen, unless a
+ * program without a console asks for one: Windows may open that as a terminal
+ * on the person's desktop. So never start cmd.exe as shortcut or service.
  *
  *     start_fixture.exe start HOW EXE ?ARG ...?
  *     start_fixture.exe error-mode
@@ -7,7 +9,7 @@
  *
  * HOW is shortcut (like Explorer: the parent has no console and no streams and
  * says nothing about either), service (the same on a window station without a
- * screen), detached (DETACHED_PROCESS, no streams), hidden (CREATE_NO_WINDOW,
+ * screen), detached (the same with DETACHED_PROCESS), hidden (CREATE_NO_WINDOW,
  * no streams), null (the null device for all three streams), output (only
  * standard output) or streams (three pipes that are read). "screen" tells
  * whether the window station of this process has one.
@@ -122,16 +124,18 @@ start(const wchar_t *how, int argc, wchar_t **argv)
     SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
     DWORD flags = CREATE_SUSPENDED;
     HANDLE end = NULL, mine = NULL;
-    if (wcscmp(how, L"shortcut") == 0 || wcscmp(how, L"service") == 0) {
+    int detached = wcscmp(how, L"detached") == 0;
+    if (detached || wcscmp(how, L"shortcut") == 0 || wcscmp(how, L"service") == 0) {
         FreeConsole();
         SetStdHandle(STD_INPUT_HANDLE, NULL);
         SetStdHandle(STD_OUTPUT_HANDLE, NULL);
         SetStdHandle(STD_ERROR_HANDLE, NULL);
+        if (detached) flags |= DETACHED_PROCESS;
     } else if (wcscmp(how, L"hidden") == 0) {
         flags |= CREATE_NO_WINDOW;
     } else {
         flags |= DETACHED_PROCESS;
-        if (wcscmp(how, L"detached") != 0) info.dwFlags |= STARTF_USESTDHANDLES;
+        info.dwFlags |= STARTF_USESTDHANDLES;
         if (wcscmp(how, L"null") == 0) {
             info.hStdInput = info.hStdOutput = info.hStdError = stream(L"NUL", &inherit);
         } else if (wcscmp(how, L"output") == 0) {
@@ -141,7 +145,7 @@ start(const wchar_t *how, int argc, wchar_t **argv)
             SetHandleInformation(mine, HANDLE_FLAG_INHERIT, 0);
             info.hStdInput = stream(L"NUL", &inherit);
             info.hStdOutput = info.hStdError = end;
-        } else if (wcscmp(how, L"detached") != 0) return 2;
+        } else return 2;
     }
 
     HANDLE job = CreateJobObjectW(NULL, NULL);
