@@ -140,7 +140,7 @@ initial state of processes it launches itself.
 
 `-desktop private` puts the windows of the program, and of what it starts, on a
 desktop that is on no screen: nobody sees them, and they never take the
-keyboard. See [A private desktop](run.md#a-private-desktop) for what it does and
+keyboard. The page of `run` tells, under "A private desktop", what this does and
 does not keep from the user. It cannot be combined with `-window visible`.
 
 `-breakaway allow` lets the program, and what it starts, start processes that

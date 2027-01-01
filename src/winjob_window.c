@@ -272,15 +272,6 @@ static BOOL CALLBACK photo_consider(HWND hwnd, LPARAM data) {
         if (!GetClassNameW(hwnd, name, 256) ||
             CompareStringOrdinal(name, -1, search->window_class, -1, TRUE) != CSTR_EQUAL) return TRUE;
     }
-    if (search->title != NULL) {
-        /* This does not ask the program, which may hang. */
-        wchar_t text[1024] = L"";
-        GetWindowTextW(hwnd, text, 1024);
-        char *title = mt_wide_to_utf8(text, -1);
-        int fits = title != NULL && Tcl_StringMatch(title, search->title);
-        free(title);
-        if (!fits) return TRUE;
-    }
     /* Tooltips and the like are meant only when they are asked for. */
     if (search->window_class == NULL && search->title == NULL &&
         (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return TRUE;
@@ -288,10 +279,19 @@ static BOOL CALLBACK photo_consider(HWND hwnd, LPARAM data) {
     HANDLE process = GetWindowThreadProcessId(hwnd, &pid)
                          ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
     if (process == NULL) return TRUE;
-    int ours = wj_job_contains(search->job, process);
+    int fits = wj_job_contains(search->job, process);
     CloseHandle(process);
-    if (ours) search->found = hwnd;
-    return !ours;
+    if (fits && search->title != NULL) {
+        /* For a window of another process Windows answers this itself, so it
+         * does not matter whether that process hangs. */
+        wchar_t text[1024] = L"";
+        GetWindowTextW(hwnd, text, 1024);
+        char *title = mt_wide_to_utf8(text, -1);
+        fits = title != NULL && Tcl_StringMatch(title, search->title);
+        free(title);
+    }
+    if (fits) search->found = hwnd;
+    return !fits;
 }
 
 /* The part of a window that can be seen, in the units of its own pixels. Around

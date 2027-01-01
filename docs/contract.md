@@ -173,8 +173,9 @@ the default is one attempt, with no automatic replay. Manifest
 ## Handles and lifetime
 
 `child`, `pty`, `watch`, `hash start`, and `pool create` return opaque tokens.
-Only their owning command accepts them; stale or foreign tokens fail instead of
-being guessed. `info` observes a handle without consuming it. `close` is the
+Only their owning command accepts them, in the interpreter that got them; stale or
+foreign tokens fail instead of being guessed. No token is given twice in a
+process. `info` observes a handle without consuming it. `close` is the
 explicit release operation except for incremental hashes, where `hash final`
 returns the digest and consumes the token.
 

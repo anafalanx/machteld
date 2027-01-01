@@ -188,6 +188,9 @@ user-mode CPU time, not wall time or CPU utilization. See the
 
 ## Process I/O
 
+`run` ends when a program and everything it started have ended. With `-wait root`
+it ends with the program itself, and ends what that left running.
+
 Capture is the default for automation. `run` returns stdout and stderr in its
 result dict; `child start -channels` exposes pipes for protocols, so its caller
 drains output and closes stdin to signal EOF before an EOF-driven worker can

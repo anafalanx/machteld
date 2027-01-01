@@ -111,6 +111,21 @@ try {
     check "callback failure survives cleanup unchanged" [expr {
         $caught && $message eq "callback sentinel" &&
         [dict get $options -errorcode] eq {TEST ORIGINAL callback}}]
+    # A deadline holds while a callback keeps this interpreter busy.
+    file delete $rootfile
+    proc busy_line {line} {
+        if {[incr ::busy] > 1} return
+        set ch [open $::rootfile r]
+        try {set childpid [read $ch]} finally {close $ch}
+        set limit [expr {[clock milliseconds] + 20000}]
+        while {![catch {mtps info $childpid}] && [clock milliseconds] < $limit} {after 20}
+        set ::ended [catch {mtps info $childpid}]
+    }
+    set busy 0
+    set result [run -timeout 500ms -env [list MACHTELD_TEST_PIDFILE $rootfile] -onout busy_line -- \
+        $fixture stream-flushed 100000000]
+    check "a deadline holds while a callback works ($busy lines)" [expr {
+        [dict get $result status] eq "timeout" && $ended && $busy >= 1}]
 } finally {
     file delete -force $work
 }

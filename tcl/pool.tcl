@@ -607,10 +607,8 @@ proc ::machteld::PoolStop {tok} {
             foreach k {stdout stderr} {
                 if {[dict exists $ci $k]} { chan event [dict get $ci $k] readable {} }
             }
-            # Closing stdin is what gives a well-behaved worker its EOF, so it
-            # exits on its own and `child close` has nothing to kill.
-            if {[dict exists $ci stdin]} { chan close [dict get $ci stdin] }
         }
+        # This ends the worker at once, whatever it is doing.
         catch {child close $c}
     }
     dict set POOL $tok workers {}

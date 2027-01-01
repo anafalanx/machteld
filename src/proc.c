@@ -4,16 +4,17 @@
  * Machteldproc_Init establishes the host-owned root KILL_ON_JOB_CLOSE job for
  * every supervised launch and registers the execution-core verbs:
  *
- *   ::machteld::run   ?-timeout t -mem b -cpu t -dir d? ?--? cmd ?arg...?
- *       blocking one-shot -> dict {exit status out err pid truncated}
- *   ::machteld::child start|wait|kill|info|list|close|present ...
- *       async supervised children, addressed by an opaque token
- *   ::machteld::wait  ?-any? token ...
- *       block until all (or any) of the given children exit
+ *   ::machteld::run    blocking one-shot -> dict {exit status out err pid truncated}
+ *   ::machteld::child  async supervised children, addressed by an opaque token
+ *   ::machteld::detach a program that outlives this one
+ *   ::machteld::pty    a child on a terminal of its own
+ *   ::machteld::watch  the changes in a directory
+ *   ::machteld::wait   block until all (or any) of some children and watches are ready
  *
  * A child is launched born-in-job into the root and a per-command job (tree-kill
- * + limits); the host owns but never joins the root. stdout/stderr are captured
- * on drain threads (no pipe-buffer deadlock). `run` and `child start` share one
+ * + limits); the host owns but never joins the root. One thread per child takes
+ * its output, gives it its input and waits for its end (no pipe-buffer deadlock).
+ * `run` and `child start` share one
  * launch/reap core -- run just reaps immediately. Native failures use
  * -errorcode {MACHTELD <DOMAIN> <code>}; a nonzero child exit remains a normal
  * result.
@@ -1604,12 +1605,12 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         /* Tcl channel transforms can evaluate script while unregistering. A
          * reentrant close must not find and free this same child a second time. */
         registry_remove(ctx, c);
-        /* Channels first: closing the stdin channel is what gives the worker its
-         * EOF, so a well-behaved worker exits on its own and child_free has
-         * nothing to kill. Doing it the other way round would terminate every
-         * worker by force and call that normal. */
+        /* Channels first: that flushes what the script has written, and the
+         * child sees the end of its input. It gets no time to act on it. What
+         * still runs is ended now; child shutdown and child wait are for a
+         * program that is to finish by itself. */
         child_channels_free(interp, c);
-        child_free(c); /* kills first if still running */
+        child_free(c);
         return TCL_OK;
     }
     return TCL_OK;
