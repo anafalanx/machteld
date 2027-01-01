@@ -184,7 +184,7 @@ set ::machteld::manifest::native {
         doc machteld/command/run
         options {-arg0 -breakaway -console -cpu -dir -env -inherit -mem -onerr -onout -stdin -timeout}
         returns {err exit out pid status truncated}
-        limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 8192}
+        limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 65536}
     }
     store {
         kind c domain STORE codes {badvalue notfound notopen sqlite} options {}

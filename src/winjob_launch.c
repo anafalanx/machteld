@@ -104,7 +104,6 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
 
     int      rc = -1;
     char    *cmdText = NULL;
-    char    *comspec = NULL;
     wchar_t *wApp = NULL, *wCmd = NULL, *wDir = NULL;
     LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
     HANDLE   dups[3] = { NULL, NULL, NULL };
@@ -117,18 +116,17 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
 
     /* Batch targets go through cmd.exe with a defensively quoted line; PE targets
      * use the CommandLineToArgvW convention. */
-    const char *appExe = s->exe;
     if (wj_is_batch_target(s->exe)) {
-        comspec = comspec_path(err);
-        if (comspec == NULL) goto done;
+        char *comspec = comspec_path(err);
+        if (comspec == NULL) return -1;
+        wApp = wj_long_path(comspec);
+        free(comspec);
         if (wj_make_batch_cmdline(s->exe, s->argc - 1, s->argv + 1, &cmdText, err) != 0) goto done;
-        appExe = comspec;
     } else {
+        wApp = wj_long_path(s->exe);
         cmdText = wj_make_cmdline(s->argc, s->argv);
         if (cmdText == NULL) { *err = "out of memory"; goto done; }
     }
-
-    wApp = wj_long_path(appExe);
     wCmd = mt_utf8_to_wide(cmdText); /* CreateProcessW may modify this buffer: it's our own copy */
     if (wApp == NULL || wCmd == NULL) { *err = "bad executable path or command line"; goto done; }
     if (s->dir != NULL && s->dir[0] != '\0') {
@@ -253,7 +251,6 @@ done:
     free(wCmd);
     free(wDir);
     free(cmdText);
-    free(comspec);
     return rc;
 }
 

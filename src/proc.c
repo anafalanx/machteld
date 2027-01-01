@@ -80,73 +80,123 @@ static long long parse_bytes(const char *s) {
     return (long long)(value * mul);
 }
 
-/* ---- pipe reader thread (drains fully; stores up to cap) --------------- */
+/* ---- pipes to a child --------------------------------------------------- *
+ *
+ * Our end of such a pipe is overlapped. So one thread can wait for its data, for
+ * the end of the child and for a deadline, all at once. And it can stop
+ * waiting: that matters when everything of the child is gone but some other
+ * program still holds the far end. The child gets an ordinary handle. */
+
+enum { PIPE_CHUNK = 64 * 1024 };
 
 typedef struct {
-    HANDLE read;
-    char  *buf;
-    size_t cap;
-    size_t len;
-    int    truncated;
-    DWORD  error;
-} reader_t;
+    HANDLE     h;     /* our end; NULL when there is none, or none any more */
+    OVERLAPPED ov;    /* hEvent is signaled when the operation under way is done */
+    int        busy;  /* an operation is under way, or done and not looked at yet */
+    DWORD      error; /* what broke the pipe, unless the other side closed its end */
+} pipe_end;
 
-static DWORD WINAPI reader_thread(LPVOID arg) {
-    reader_t *r = (reader_t *)arg;
-    char tmp[8192];
-    DWORD got = 0;
-    for (;;) {
-        if (!ReadFile(r->read, tmp, sizeof(tmp), &got, NULL)) {
-            DWORD e = GetLastError();
-            if (e != ERROR_BROKEN_PIPE && e != ERROR_PIPE_NOT_CONNECTED) r->error = e;
-            break;
-        }
-        if (got == 0) break;
-        if (r->len < r->cap) {
-            size_t space = r->cap - r->len;
-            size_t take = ((size_t)got < space) ? (size_t)got : space;
-            memcpy(r->buf + r->len, tmp, take);
-            r->len += take;
-            if (take < (size_t)got) r->truncated = 1;
-        } else {
-            r->truncated = 1;
-        }
+/* Cancels what is under way. Its buffer is ours again only when Windows has let
+ * go of it, hence the wait, which cannot be long. */
+static void pipe_close(pipe_end *p) {
+    DWORD moved;
+    if (p->busy) {
+        CancelIoEx(p->h, &p->ov);
+        (void)GetOverlappedResult(p->h, &p->ov, &moved, TRUE);
+        p->busy = 0;
     }
-    return 0;
+    if (p->h != NULL) CloseHandle(p->h);
+    if (p->ov.hEvent != NULL) CloseHandle(p->ov.hEvent);
+    p->h = p->ov.hEvent = NULL;
 }
 
-typedef struct {
-    HANDLE write;
-    char  *buf;
-    size_t len;
-    volatile LONG stop;
-    DWORD  error;
-} writer_t;
+static void pipe_ended(pipe_end *p, DWORD reason) {
+    if (reason != ERROR_BROKEN_PIPE && reason != ERROR_NO_DATA && reason != ERROR_PIPE_NOT_CONNECTED)
+        p->error = reason;
+    p->busy = 0;
+    pipe_close(p);
+}
 
-static DWORD WINAPI writer_thread(LPVOID arg) {
-    writer_t *w = (writer_t *)arg;
-    size_t off = 0;
-    while (off < w->len) {
-        if (InterlockedCompareExchange(&w->stop, 0, 0) != 0) {
-            w->error = ERROR_OPERATION_ABORTED;
-            break;
-        }
-        size_t left = w->len - off;
-        DWORD want = left > (size_t)(64 * 1024) ? (64 * 1024) : (DWORD)left;
-        DWORD wrote = 0;
-        BOOL ok = WriteFile(w->write, w->buf + off, want, &wrote, NULL);
-        if (!ok || wrote == 0) {
-            w->error = ok ? ERROR_WRITE_FAULT : GetLastError();
-            break;
-        }
-        off += wrote;
+/* An anonymous pipe cannot be overlapped, so this one has a name. It is used
+ * once: only the first instance is accepted, from this computer only, and both
+ * ends are open before the name means anything to anybody. The handles are not
+ * inheritable; the launcher makes the copies that the child gets. */
+static int pipe_open(pipe_end *p, HANDLE *theirs, int reading) {
+    static LONG64 serial;
+    wchar_t name[96];
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    swprintf(name, sizeof(name) / sizeof(name[0]), L"\\\\.\\pipe\\machteld-%lu-%lld-%llx",
+             (unsigned long)GetCurrentProcessId(), (long long)InterlockedIncrement64(&serial),
+             (unsigned long long)now.QuadPart);
+    p->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ours = p->ov.hEvent == NULL ? INVALID_HANDLE_VALUE
+        : CreateNamedPipeW(name, (reading ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) |
+                                 FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                           PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                           1, PIPE_CHUNK, PIPE_CHUNK, 0, NULL);
+    if (ours == INVALID_HANDLE_VALUE) return 0;
+    p->h = ours;
+    /* The same rights that CreatePipe gives: a program may change the mode of the
+     * end it reads from. */
+    HANDLE other = CreateFileW(name, reading ? GENERIC_WRITE : GENERIC_READ | FILE_WRITE_ATTRIBUTES,
+                             0, NULL, OPEN_EXISTING, 0, NULL);
+    if (other == INVALID_HANDLE_VALUE) return 0;
+    *theirs = other;
+    return 1;
+}
+
+/* Start an operation. Its event is signaled when it is done, which may be at once. */
+static void pipe_start(pipe_end *p, BOOL done) {
+    if (done || GetLastError() == ERROR_IO_PENDING) p->busy = 1;
+    else pipe_ended(p, GetLastError());
+}
+
+static void pipe_read(pipe_end *p, void *buf, DWORD size) {
+    ResetEvent(p->ov.hEvent);
+    pipe_start(p, ReadFile(p->h, buf, size, NULL, &p->ov));
+}
+
+static void pipe_write(pipe_end *p, const void *buf, DWORD size) {
+    ResetEvent(p->ov.hEvent);
+    pipe_start(p, WriteFile(p->h, buf, size, NULL, &p->ov));
+}
+
+static int pipe_ready(const pipe_end *p, DWORD patience) {
+    return p->busy && WaitForSingleObject(p->ov.hEvent, patience) == WAIT_OBJECT_0;
+}
+
+/* The bytes that the finished operation moved. At the end of the pipe that is 0,
+ * and p->h is NULL. */
+static DWORD pipe_result(pipe_end *p) {
+    DWORD moved = 0;
+    p->busy = 0;
+    if (!GetOverlappedResult(p->h, &p->ov, &moved, FALSE)) {
+        pipe_ended(p, GetLastError());
+        return 0;
     }
-    CloseHandle(w->write);
-    w->write = NULL;
-    return 0;
+    return moved;
 }
 
 /* ---- a supervised child ------------------------------------------------ */
+
+/* Of each captured stream the first MiB is kept. */
+enum { CAPTURE_BYTES = 1024 * 1024 };
+
+/* When the tree has ended, its pipes end too, within a moment. One that does not
+ * is held by a program outside the tree, which may go on writing for ever. What
+ * the tree itself wrote is at most the chunk that has arrived and the one in the
+ * pipe, so this many more chunks, and this many milliseconds on an empty pipe,
+ * lose nothing of it. */
+enum { LAST_CHUNKS = 4, LAST_WAIT = 250 };
+
+typedef struct {
+    pipe_end pipe;
+    char    *buf;        /* the captured bytes, and room for one chunk beyond the limit */
+    size_t   len;
+    int      truncated;
+    int      by_line;    /* a callback takes it, on the interpreter's thread; buf is one chunk */
+} stream_t;
 
 typedef struct {
     Tcl_Event header;
@@ -160,26 +210,25 @@ typedef struct child_s {
     wj_job         *job;         /* per-command job (tree-kill + limits) */
     void           *proc;        /* process handle; NULL once reaped */
     int             pid;
-    HANDLE          outR, errR;  /* pipe read ends */
-    HANDLE          tOut, tErr;  /* reader threads */
-    reader_t        ro, re;      /* captured stdout/stderr */
-    HANDLE          tIn;         /* finite -stdin writer */
-    writer_t        wi;
+    stream_t        out, err;    /* unless its stdio is inherited or handed to Tcl */
+    struct {                     /* -stdin, which the supervisor writes */
+        pipe_end pipe;
+        char    *buf;
+        size_t   len, sent;
+    } in;
+    SRWLOCK         lock;        /* for what the supervisor adds to out and err */
     HANDLE          doneEv;      /* whole job exited and owned I/O drained */
-    HANDLE          monitor;     /* enforces deadline without Tcl observation */
+    HANDLE          supervisor;  /* the thread that sees to it, and to the deadline */
     Tcl_ThreadId    owner;
     Tcl_Interp     *interp;      /* accessed on the owner thread only */
     Tcl_Obj        *onexit;      /* retained callback prefix */
-    completion_event *notification; /* queued once by the monitor */
+    completion_event *notification; /* queued once by the supervisor */
     const char     *reap_error;  /* static message, also returned on subsequent waits */
-    int             stream;      /* callbacks pump output on interpreter thread */
-    volatile LONG   monitor_failed;
+    volatile LONG   failed;      /* the supervision itself broke down */
+    int             channels;    /* -channels was given */
+    HANDLE          chan[3];     /* then our ends of stdin, stdout and stderr, until Tcl has them */
     /* Names alone are not identities: Tcl can recycle a closed channel's name.
      * Close handlers clear the corresponding pointer before Tcl frees it. */
-    int             channels;    /* -channels was given */
-    int             inherit;     /* -inherit: stdio is the parent's, not pipes */
-    HANDLE          inherit_in, inherit_out, inherit_err;  /* BORROWED: ours, never closed here */
-    HANDLE          inW;         /* stdin write end, kept open (channel mode) */
     char            chIn[24], chOut[24], chErr[24];
     Tcl_Channel     owned_channels[3]; /* live only until its close handler fires */
     ULONGLONG       deadline;    /* GetTickCount64() by which it must be done */
@@ -194,7 +243,6 @@ typedef struct child_s {
     long long       exit_code;
     struct child_s *next;        /* registry chain */
 } child_t;
-
 /* Client data shared by the verbs: the root job and live resource registries.
  * The supervisor owns the root job but is deliberately not a member: closing a
  * KILL_ON_JOB_CLOSE job containing the host would replace its intended process
@@ -580,14 +628,8 @@ static const char **launch_words(Tcl_Interp *interp, const char *dom, int objc, 
     return words;
 }
 
-/* ---- launch / reap / dict / free (shared core) ------------------------- */
+/* ---- launch / supervise / reap / dict / free (shared core) -------------- */
 
-/* Launch cargv born-in-job with captured stdout/stderr. On success returns the
- * child (reader threads running unless `stream`, not yet reaped); on failure
- * returns NULL with the error in the interpreter: `notfound` when there is no such
- * program, `launch` for what comes after. `track` registers it under a token; otherwise it
- * is a transient run. `stream` suppresses the reader threads so the caller can
- * pump the pipes itself (run -onout/-onerr). */
 /* Apply -arg0 only after executable resolution. */
 static const char **argv_with_arg0(run_opts *o, int cargc, const char **cargv,
                                    const char **err) {
@@ -599,63 +641,105 @@ static const char **argv_with_arg0(run_opts *o, int cargc, const char **cargv,
     return a;
 }
 
-static int handle_signaled(HANDLE h) {
-    if (h == NULL) return 1;
-    return WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+/* Ask for the next bytes of a captured stream. They land behind those there are,
+ * and beyond the limit in the room that is never looked at. */
+static void stream_read(stream_t *s) {
+    if (s->pipe.h != NULL) pipe_read(&s->pipe, s->buf + s->len, PIPE_CHUNK);
 }
 
-/* A child is complete only when its entire job is empty. The direct process can
- * exit first while a descendant remains alive and holds capture pipes open.
- * This monitor also owns the start-time deadline, so expiry does not depend on
- * a later Tcl command observing the child. */
-static DWORD WINAPI child_monitor_thread(LPVOID arg) {
-    child_t *c = (child_t *)arg;
-    int direct_done = 0;
-    int query_failed = 0;
-    for (;;) {
-        if (!direct_done) {
-            DWORD wr = WaitForSingleObject((HANDLE)c->proc, 0);
-            if (wr == WAIT_OBJECT_0) {
-                DWORD code = 0;
-                if (GetExitCodeProcess((HANDLE)c->proc, &code)) {
-                    c->exit_code = (long long)(unsigned long long)code;
-                    direct_done = 1;
-                } else {
-                    InterlockedExchange(&c->monitor_failed, 1);
-                    query_failed = 1;
-                }
-            } else if (wr == WAIT_FAILED) {
-                InterlockedExchange(&c->monitor_failed, 1);
-                query_failed = 1;
-                direct_done = 1;
-                InterlockedExchange(&c->killed, 1);
-                wj_job_terminate(c->job, 1);
-            }
-        }
+static void stream_take(child_t *c, stream_t *s) {
+    DWORD got = pipe_result(&s->pipe);
+    AcquireSRWLockExclusive(&c->lock);
+    s->len += got;
+    if (s->len > CAPTURE_BYTES) {
+        s->len = CAPTURE_BYTES;
+        s->truncated = 1;
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    stream_read(s);
+}
 
-        unsigned active = 0;
-        const char *ignore = NULL;
-        if (!query_failed && wj_job_active(c->job, &active, &ignore) != 0) {
-            InterlockedExchange(&c->monitor_failed, 1);
-            query_failed = 1;
+/* Give the child the next part of its input, and after the last one the end. */
+static void input_write(child_t *c) {
+    size_t left = c->in.len - c->in.sent;
+    if (c->in.pipe.h == NULL) return; /* the child stopped reading */
+    if (left == 0) pipe_close(&c->in.pipe);
+    else pipe_write(&c->in.pipe, c->in.buf + c->in.sent, left < PIPE_CHUNK ? (DWORD)left : PIPE_CHUNK);
+}
+
+/* Supervise one child: take its output, give it its input, keep its deadline,
+ * and notice its end. A child has ended when its whole job is empty. The program
+ * itself can exit first while something that it started works on.
+ *
+ * The thread sleeps until something happens. For the end of the tree it waits
+ * for one process after the other, first the program and then whatever the job
+ * still holds. It does not depend on a Tcl command observing the child, so a
+ * deadline holds while the interpreter does something else. */
+static DWORD WINAPI child_supervisor(LPVOID arg) {
+    child_t *c = (child_t *)arg;
+    stream_t *const streams[2] = { &c->out, &c->err };
+    HANDLE member = (HANDLE)c->proc; /* whose end is waited for; NULL: one that we cannot open */
+    int program_ended = 0;
+    for (int k = 0; k < 2; k++) if (!streams[k]->by_line) stream_read(streams[k]);
+    input_write(c);
+
+    for (int ended = 0; !ended;) {
+        HANDLE waits[4];
+        DWORD n = 0, patience = member != NULL ? INFINITE : 10;
+        if (member != NULL) waits[n++] = member;
+        for (int k = 0; k < 2; k++) {
+            if (!streams[k]->by_line && streams[k]->pipe.busy) waits[n++] = streams[k]->pipe.ov.hEvent;
+        }
+        if (c->in.pipe.busy) waits[n++] = c->in.pipe.ov.hEvent;
+        if (c->deadline != 0) {
+            ULONGLONG now = GetTickCount64(), left = c->deadline > now ? c->deadline - now : 0;
+            if (left < patience) patience = (DWORD)left;
+        }
+        if (n == 0) Sleep(patience);
+        else if (WaitForMultipleObjects(n, waits, FALSE, patience) == WAIT_FAILED) {
+            /* Cannot happen with handles of our own. Do not leave a tree unwatched. */
+            InterlockedExchange(&c->failed, 1);
             InterlockedExchange(&c->killed, 1);
             wj_job_terminate(c->job, 1);
+            break;
         }
 
-        int io_done = handle_signaled(c->tIn);
-        if (!c->stream && !c->channels && !c->inherit) {
-            io_done = io_done && handle_signaled(c->tOut) && handle_signaled(c->tErr);
+        /* Everything gets its turn each time round, so that a flood on one
+         * stream holds up neither the other one nor the deadline. */
+        for (int k = 0; k < 2; k++) {
+            if (!streams[k]->by_line && pipe_ready(&streams[k]->pipe, 0)) stream_take(c, streams[k]);
         }
-        if (direct_done && io_done && (query_failed || active == 0)) break;
-        ULONGLONG now = GetTickCount64();
-        if (c->deadline != 0 && now >= c->deadline) {
+        if (pipe_ready(&c->in.pipe, 0)) {
+            c->in.sent += pipe_result(&c->in.pipe);
+            input_write(c);
+        }
+        if (member == NULL || WaitForSingleObject(member, 0) == WAIT_OBJECT_0) {
+            if (!program_ended) {
+                DWORD code = 0;
+                if (!GetExitCodeProcess(member, &code)) InterlockedExchange(&c->failed, 1);
+                c->exit_code = (long long)(unsigned long long)code;
+                program_ended = 1;
+            } else if (member != NULL) {
+                CloseHandle(member);
+            }
+            void *next = NULL;
+            ended = wj_job_member(c->job, &next) == 0;
+            member = (HANDLE)next;
+        }
+        if (!ended && c->deadline != 0 && GetTickCount64() >= c->deadline) {
             InterlockedExchange(&c->timeout, 1);
             InterlockedExchange(&c->killed, 1);
-            wj_job_terminate(c->job, 1);
             c->deadline = 0;
+            wj_job_terminate(c->job, 1);
         }
-        Sleep(5);
     }
+
+    for (int k = 0; k < 2; k++) {
+        if (streams[k]->by_line) continue;
+        for (int i = 0; i < LAST_CHUNKS && pipe_ready(&streams[k]->pipe, LAST_WAIT); i++) stream_take(c, streams[k]);
+        pipe_close(&streams[k]->pipe);
+    }
+    pipe_close(&c->in.pipe);
     SetEvent(c->doneEv);
     if (c->notification != NULL) {
         Tcl_ThreadQueueEvent(c->owner, &c->notification->header, TCL_QUEUE_TAIL);
@@ -682,19 +766,53 @@ static wj_job *command_job(proc_ctx *ctx, run_opts *o, void *list[2], int *count
     return job;
 }
 
+/* A private copy of -stdin for the supervisor. The byte rule (machteld.h): a
+ * byte array is written exactly, any other value as UTF-8. */
+static int input_copy(child_t *c, Tcl_Obj *value) {
+    Tcl_Size n = 0;
+    Tcl_DString scratch;
+    const unsigned char *bytes = Machteld_ValueBytes(value, &n, &scratch);
+    c->in.buf = (char *)malloc((size_t)n + 1);
+    if (c->in.buf != NULL) memcpy(c->in.buf, bytes, (size_t)n);
+    c->in.len = (size_t)n;
+    Tcl_DStringFree(&scratch);
+    return c->in.buf != NULL;
+}
+
+/* Release a child of which nothing runs any more. */
+static void child_discard(child_t *c) {
+    pipe_close(&c->in.pipe);
+    pipe_close(&c->out.pipe);
+    pipe_close(&c->err.pipe);
+    for (int k = 0; k < 3; k++) if (c->chan[k] != NULL) CloseHandle(c->chan[k]);
+    if (c->doneEv != NULL) CloseHandle(c->doneEv);
+    wj_proc_close(c->proc);
+    wj_job_free(c->job);
+    free(c->in.buf);
+    free(c->out.buf);
+    free(c->err.buf);
+    free(c);
+}
+
+/* Launch cargv born-in-job. On success returns the child, supervised and not yet
+ * reaped; on failure returns NULL with the error in the interpreter: `notfound`
+ * when there is no such program, `launch` for what comes after. `track`
+ * registers it under a token; otherwise it is a transient run. A stream with a
+ * callback (run -onout/-onerr) is left to the caller. */
 static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx, run_opts *o,
-                             int cargc, const char **cargv, int track, int stream) {
-    const char *reason = NULL, **err = &reason;
+                             int cargc, const char **cargv, int track) {
+    const char *reason = "out of memory", **err = &reason;
     char *exe = wj_find_program(cargv[0], o->dir, o->env_block);
     if (exe == NULL) { no_program(interp, dom, cargv[0]); return NULL; }
 
+    HANDLE theirs[3] = { NULL, NULL, NULL }, nul = NULL; /* the child's ends: ours to close after the launch */
+    wj_stdio io = { NULL, NULL, NULL };
+    const char **argv = NULL;
     child_t *c = (child_t *)calloc(1, sizeof(*c));
-    if (c == NULL) { free(exe); mt_error(interp, dom, "oserror", "out of memory"); return NULL; }
-    HANDLE outW = NULL, errW = NULL, nul = NULL, stdinR = NULL, stdinW = NULL;
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = NULL;
-    sa.bInheritHandle = FALSE;
+    if (c == NULL) goto fail;
+    InitializeSRWLock(&c->lock);
+    c->channels = o->channels;
+    c->window = o->window;
 
     /* INHERIT MODE: the child gets OUR stdio, so it writes to the terminal the
      * user is looking at -- colours, progress bars, a pager, Ctrl-C. Nothing is
@@ -710,106 +828,54 @@ static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx,
      * NULL handle cannot be duplicated, so each stream falls back to NUL
      * independently rather than the whole launch failing. */
     if (o->inherit) {
-        HANDLE si = GetStdHandle(STD_INPUT_HANDLE);
-        HANDLE so = GetStdHandle(STD_OUTPUT_HANDLE);
-        HANDLE se = GetStdHandle(STD_ERROR_HANDLE);
-        if (si == INVALID_HANDLE_VALUE) si = NULL;
-        if (so == INVALID_HANDLE_VALUE) so = NULL;
-        if (se == INVALID_HANDLE_VALUE) se = NULL;
-        if (si == NULL || so == NULL || se == NULL) {
-            nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-            if (nul == INVALID_HANDLE_VALUE) { nul = NULL; *err = "open NUL failed"; goto fail; }
-        }
-        c->inherit_in  = (si != NULL) ? si : nul;
-        c->inherit_out = (so != NULL) ? so : nul;
-        c->inherit_err = (se != NULL) ? se : nul;
-    } else {
-        if (!CreatePipe(&c->outR, &outW, &sa, 0) || !CreatePipe(&c->errR, &errW, &sa, 0)) {
-            *err = "CreatePipe failed";
+        io = (wj_stdio){ GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE),
+                         GetStdHandle(STD_ERROR_HANDLE) };
+    } else if (o->channels) {
+        /* Tcl reads and writes these itself, and wants ordinary pipes. */
+        if (!CreatePipe(&theirs[0], &c->chan[0], NULL, 0) || !CreatePipe(&c->chan[1], &theirs[1], NULL, 0) ||
+            !CreatePipe(&c->chan[2], &theirs[2], NULL, 0)) {
+            reason = "cannot create the pipes to the child";
             goto fail;
         }
-        if (o->stdin_obj != NULL || o->channels) {
-            if (!CreatePipe(&stdinR, &stdinW, &sa, 0)) { *err = "CreatePipe(stdin) failed"; goto fail; }
-        } else {
-            nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              NULL, OPEN_EXISTING, 0, NULL);
-            if (nul == INVALID_HANDLE_VALUE) { nul = NULL; *err = "open NUL failed"; goto fail; }
-        }
-    }
-
-    wj_start start = { .exe = exe, .argc = cargc, .dir = o->dir, .env = o->env_block,
-                       .no_console = o->no_console, .window = o->window };
-    void *jobs[2];
-    c->job = command_job(ctx, o, jobs, &start.njobs, err);
-    if (c->job == NULL) goto fail;
-    start.jobs = jobs;
-    wj_stdio io;
-    if (o->inherit) {
-        io = (wj_stdio){ c->inherit_in, c->inherit_out, c->inherit_err };
     } else {
-        io = (wj_stdio){ (o->stdin_obj != NULL || o->channels) ? stdinR : nul, outW, errW };
-    }
-    c->inherit = o->inherit;
-    c->channels = o->channels;
-    c->stream = stream;
-    const int owns_argv = o->arg0 != NULL;
-    const char **largv = argv_with_arg0(o, cargc, cargv, err);
-    if (largv == NULL) goto fail;
-    c->window = o->window;
-    start.argv = largv;
-    start.io = &io;
-    int lrc = wj_launch(&start, &c->pid, &c->proc, err);
-    if (owns_argv) free((void *)largv);
-    if (lrc != 0) goto fail;
-    if (o->timeout_ms >= 0) c->deadline = GetTickCount64() + (ULONGLONG)o->timeout_ms;
-
-    if (outW) { CloseHandle(outW); outW = NULL; }
-    if (errW) { CloseHandle(errW); errW = NULL; }
-    if (nul) { CloseHandle(nul); nul = NULL; }
-    if (stdinR) { CloseHandle(stdinR); stdinR = NULL; }
-
-    /* Start output drains before feeding stdin. A child that writes enough
-     * output before reading its input would otherwise deadlock two full pipes. */
-    if (!o->channels && !o->inherit) {
-        size_t cap = 1u << 20;
-        c->ro.read = c->outR; c->ro.cap = cap; c->ro.buf = (char *)malloc(cap);
-        c->re.read = c->errR; c->re.cap = cap; c->re.buf = (char *)malloc(cap);
-        if (c->ro.buf == NULL || c->re.buf == NULL) { *err = "out of memory"; goto fail; }
-        if (!stream) {
-            c->tOut = CreateThread(NULL, 0, reader_thread, &c->ro, 0, NULL);
-            if (c->tOut == NULL) { *err = "cannot start stdout reader thread"; goto fail; }
-            c->tErr = CreateThread(NULL, 0, reader_thread, &c->re, 0, NULL);
-            if (c->tErr == NULL) { *err = "cannot start stderr reader thread"; goto fail; }
+        stream_t *const streams[2] = { &c->out, &c->err };
+        for (int k = 0; k < 2; k++) {
+            streams[k]->by_line = (k == 0 ? o->onout : o->onerr) != NULL;
+            streams[k]->buf = (char *)malloc((streams[k]->by_line ? 0 : CAPTURE_BYTES) + PIPE_CHUNK);
+            if (streams[k]->buf == NULL) goto fail;
+        }
+        if (o->stdin_obj != NULL && !input_copy(c, o->stdin_obj)) goto fail;
+        if (!pipe_open(&c->out.pipe, &theirs[1], 1) || !pipe_open(&c->err.pipe, &theirs[2], 1) ||
+            (o->stdin_obj != NULL && !pipe_open(&c->in.pipe, &theirs[0], 0))) {
+            reason = "cannot create the pipes to the child";
+            goto fail;
         }
     }
-
-    if (o->channels) {
-        c->inW = stdinW; stdinW = NULL;
-    } else if (o->stdin_obj != NULL) {
-        /* The byte rule (machteld.h): a byte array is written exactly, any
-         * other value as UTF-8. Converted here, where the writer's private
-         * copy is made, so the encoded bytes have one owner and one lifetime. */
-        Tcl_Size n = 0;
-        Tcl_DString ds;
-        const unsigned char *bytes = Machteld_ValueBytes(o->stdin_obj, &n, &ds);
-        if (n > 0) {
-            c->wi.buf = (char *)malloc((size_t)n);
-            if (c->wi.buf == NULL) { Tcl_DStringFree(&ds); *err = "out of memory"; goto fail; }
-            memcpy(c->wi.buf, bytes, (size_t)n);
-            c->wi.len = (size_t)n;
-            Tcl_DStringFree(&ds);
-            c->wi.write = stdinW; stdinW = NULL;
-            c->tIn = CreateThread(NULL, 0, writer_thread, &c->wi, 0, NULL);
-            if (c->tIn == NULL) { *err = "cannot start stdin writer thread"; goto fail; }
-        } else {
-            Tcl_DStringFree(&ds);
-            CloseHandle(stdinW); stdinW = NULL;
+    if (!o->inherit) io = (wj_stdio){ theirs[0], theirs[1], theirs[2] };
+    void **const ends[3] = { &io.in, &io.out, &io.err };
+    for (int k = 0; k < 3; k++) {
+        if (*ends[k] != NULL && *ends[k] != INVALID_HANDLE_VALUE) continue;
+        if (nul == NULL) {
+            nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+            if (nul == INVALID_HANDLE_VALUE) { nul = NULL; reason = "cannot open NUL"; goto fail; }
         }
+        *ends[k] = nul;
     }
 
     c->doneEv = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (c->doneEv == NULL) { *err = "cannot create child completion event"; goto fail; }
+    if (c->doneEv == NULL) goto fail;
+    void *jobs[2];
+    wj_start start = { .exe = exe, .argc = cargc, .dir = o->dir, .env = o->env_block, .jobs = jobs,
+                       .io = &io, .no_console = o->no_console, .window = o->window };
+    c->job = command_job(ctx, o, jobs, &start.njobs, err);
+    if (c->job == NULL) goto fail;
+    argv = argv_with_arg0(o, cargc, cargv, err);
+    if (argv == NULL) goto fail;
+    start.argv = argv;
+    if (wj_launch(&start, &c->pid, &c->proc, err) != 0) goto fail;
+    if (o->timeout_ms >= 0) c->deadline = GetTickCount64() + (ULONGLONG)o->timeout_ms;
+
     if (o->onexit != NULL) {
         c->owner = Tcl_GetCurrentThread();
         c->interp = ctx->interp;
@@ -819,52 +885,39 @@ static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx,
         c->notification->header.proc = child_completed;
         c->notification->child = c;
     }
-    c->monitor = CreateThread(NULL, 0, child_monitor_thread, c, 0, NULL);
-    if (c->monitor == NULL) { *err = "cannot start child monitor thread"; goto fail; }
-
-    free(exe);
+    c->supervisor = CreateThread(NULL, 0, child_supervisor, c, 0, NULL);
+    if (c->supervisor == NULL) {
+        reason = "cannot start the thread that supervises the child";
+        if (c->notification != NULL) Tcl_Free(c->notification);
+        if (c->onexit != NULL) Tcl_DecrRefCount(c->onexit);
+        wj_job_terminate(c->job, 1);
+        goto fail;
+    }
+    /* No failure path follows: the supervisor uses c from here on. */
     if (track) {
         snprintf(c->token, sizeof c->token, "child#%d", ++ctx->counter);
         c->next = ctx->children;
         ctx->children = c;
     }
-    return c;
+    goto done;
 
 fail:
-    /* No failure path follows a successful CreateThread for the monitor. */
-    if (c->notification != NULL) Tcl_Free(c->notification);
-    if (c->onexit != NULL) Tcl_DecrRefCount(c->onexit);
-    if (c->proc && c->job) wj_job_terminate(c->job, 1);
-    if (outW) CloseHandle(outW);
-    if (errW) CloseHandle(errW);
-    if (nul) CloseHandle(nul);
-    if (stdinR) CloseHandle(stdinR);
-    if (stdinW) CloseHandle(stdinW);
-    if (c->inW) CloseHandle(c->inW);
-    if (c->wi.write && c->tIn == NULL) { CloseHandle(c->wi.write); c->wi.write = NULL; }
-    if (c->tIn) { WaitForSingleObject(c->tIn, INFINITE); CloseHandle(c->tIn); }
-    if (c->tOut) { WaitForSingleObject(c->tOut, INFINITE); CloseHandle(c->tOut); }
-    if (c->tErr) { WaitForSingleObject(c->tErr, INFINITE); CloseHandle(c->tErr); }
-    if (c->monitor) { WaitForSingleObject(c->monitor, INFINITE); CloseHandle(c->monitor); }
-    if (c->proc) wj_proc_close(c->proc);
-    if (c->doneEv) CloseHandle(c->doneEv);
-    if (c->outR) CloseHandle(c->outR);
-    if (c->errR) CloseHandle(c->errR);
-    if (c->job) wj_job_free(c->job);
-    free(c->wi.buf);
-    free(c->ro.buf);
-    free(c->re.buf);
-    free(exe);
-    free(c);
     mt_error(interp, dom, "launch", reason);
-    return NULL;
+    if (c != NULL) child_discard(c);
+    c = NULL;
+done:
+    for (int k = 0; k < 3; k++) if (theirs[k] != NULL) CloseHandle(theirs[k]);
+    if (nul != NULL) CloseHandle(nul);
+    if (argv != cargv) free((void *)argv);
+    free(exe);
+    return c;
 }
 
 /* Hand a child's pipes to Tcl as channels, and record their NAMES.
  *
  * THE DOUBLE-CLOSE THIS AVOIDS: Tcl_MakeFileChannel takes ownership of the OS
- * handle, so closing the channel closes the handle. child_reap closes outR/errR
- * unconditionally, and wj teardown would close them again -- on Windows a
+ * handle, so closing the channel closes the handle. child_discard would
+ * close it again -- on Windows a
  * double CloseHandle is not an error you catch, it is a process that stops. So
  * the handles are nulled here the moment Tcl owns them, and every later cleanup
  * path skips what it no longer holds.
@@ -882,28 +935,28 @@ static void child_channel_track(child_t *c, int index, Tcl_Channel channel) {
 }
 
 static int child_channels(Tcl_Interp *interp, child_t *c) {
-    Tcl_Channel ci = Tcl_MakeFileChannel((void *)c->inW,  TCL_WRITABLE);
+    Tcl_Channel ci = Tcl_MakeFileChannel((void *)c->chan[0], TCL_WRITABLE);
     if (ci == NULL) return -1;
-    c->inW = NULL;
+    c->chan[0] = NULL;
     Tcl_RegisterChannel(interp, ci);
     child_channel_track(c, 0, ci);
     snprintf(c->chIn, sizeof c->chIn, "%s", Tcl_GetChannelName(ci));
 
-    Tcl_Channel co = Tcl_MakeFileChannel((void *)c->outR, TCL_READABLE);
+    Tcl_Channel co = Tcl_MakeFileChannel((void *)c->chan[1], TCL_READABLE);
     if (co == NULL) { Tcl_UnregisterChannel(interp, ci); c->chIn[0] = '\0'; return -1; }
-    c->outR = NULL;
+    c->chan[1] = NULL;
     Tcl_RegisterChannel(interp, co);
     child_channel_track(c, 1, co);
     snprintf(c->chOut, sizeof c->chOut, "%s", Tcl_GetChannelName(co));
 
-    Tcl_Channel ce = Tcl_MakeFileChannel((void *)c->errR, TCL_READABLE);
+    Tcl_Channel ce = Tcl_MakeFileChannel((void *)c->chan[2], TCL_READABLE);
     if (ce == NULL) {
         Tcl_UnregisterChannel(interp, ci);
         Tcl_UnregisterChannel(interp, co);
         c->chIn[0] = c->chOut[0] = '\0';
         return -1;
     }
-    c->errR = NULL;
+    c->chan[2] = NULL;
     Tcl_RegisterChannel(interp, ce);
     child_channel_track(c, 2, ce);
     snprintf(c->chErr, sizeof c->chErr, "%s", Tcl_GetChannelName(ce));
@@ -935,39 +988,29 @@ static void child_channels_free(Tcl_Interp *interp, child_t *c) {
     c->chIn[0] = c->chOut[0] = c->chErr[0] = '\0';
 }
 
-/* Wait for whole-job completion, then join and close all owned I/O. */
+/* Wait for the end of the whole tree, and for the supervisor, which then leaves
+ * the child to us. 0: it has ended. 1: not yet. -1: the supervision failed; *err
+ * says how, now and whenever it is asked again. */
 static int child_reap(child_t *c, unsigned wait_ms, const char **err) {
     if (c->reaped) { *err = c->reap_error; return c->reap_error ? -1 : 0; }
     DWORD w = WaitForSingleObject(c->doneEv, wait_ms);
     if (w == WAIT_TIMEOUT) return 1;
-    if (w != WAIT_OBJECT_0) { *err = "waiting for child completion failed"; return -1; }
-    HANDLE threads[4] = { c->monitor, c->tIn, c->tOut, c->tErr };
-    int join_failed = 0;
-    for (int i = 0; i < 4; i++) {
-        if (threads[i] == NULL) continue;
-        if (WaitForSingleObject(threads[i], INFINITE) != WAIT_OBJECT_0) {
-            join_failed = 1;
-        }
-        CloseHandle(threads[i]);
+    if (w != WAIT_OBJECT_0 || WaitForSingleObject(c->supervisor, INFINITE) != WAIT_OBJECT_0) {
+        *err = "waiting for the child failed";
+        return -1;
     }
-    c->monitor = c->tIn = c->tOut = c->tErr = NULL;
-    const char *io_error = NULL;
-    if (join_failed) io_error = "joining child I/O thread failed";
-    else if (c->monitor_failed) io_error = "child monitor failed";
-    else if (c->ro.error || c->re.error) io_error = "reading child output failed";
-    /* A child need not read its input to the end, or at all. */
-    else if (c->wi.error && c->wi.error != ERROR_BROKEN_PIPE && c->wi.error != ERROR_NO_DATA && !c->killed)
-        io_error = "writing child input failed";
-    if (c->proc) { wj_proc_close(c->proc); c->proc = NULL; }
-    if (c->outR) { CloseHandle(c->outR); c->outR = NULL; }
-    if (c->errR) { CloseHandle(c->errR); c->errR = NULL; }
-    if (c->doneEv) { CloseHandle(c->doneEv); c->doneEv = NULL; }
+    CloseHandle(c->supervisor);
+    c->supervisor = NULL;
+    wj_proc_close(c->proc);
+    c->proc = NULL;
     c->reaped = 1;
-    c->reap_error = io_error;
-    if (io_error != NULL) { *err = io_error; return -1; }
-    return 0;
+    /* A child need not read its input to the end, or at all: that is no error. */
+    if (c->failed) c->reap_error = "the supervision of the child failed";
+    else if (c->out.pipe.error || c->err.pipe.error) c->reap_error = "reading the output of the child failed";
+    else if (c->in.pipe.error && !c->killed) c->reap_error = "writing the input of the child failed";
+    *err = c->reap_error;
+    return c->reap_error ? -1 : 0;
 }
-
 /* The one result shape, shared by `run` and `child wait`. `alive` says the child
  * is STILL RUNNING -- only `child wait` can produce that, when the caller's own
  * -timeout bound expired without the child finishing. The shape does not fork
@@ -981,16 +1024,20 @@ static Tcl_Obj *child_dict_ex(Tcl_Interp *interp, child_t *c, int alive) {
     const char *st = alive ? "running"
                    : c->timeout ? "timeout" : c->killed ? "killed" : (c->exit_code == 0 ? "ok" : "error");
     Tcl_DictObjPut(interp, d, Tcl_NewStringObj("status", -1), Tcl_NewStringObj(st, -1));
-    Tcl_DictObjPut(interp, d, Tcl_NewStringObj("out", -1),
-                   Tcl_NewByteArrayObj((const unsigned char *)(c->ro.buf ? c->ro.buf : ""),
-                                       (Tcl_Size)c->ro.len));
-    Tcl_DictObjPut(interp, d, Tcl_NewStringObj("err", -1),
-                   Tcl_NewByteArrayObj((const unsigned char *)(c->re.buf ? c->re.buf : ""),
-                                       (Tcl_Size)c->re.len));
-    Tcl_DictObjPut(interp, d, Tcl_NewStringObj("pid", -1), Tcl_NewIntObj(c->pid));
     Tcl_Obj *trunc = Tcl_NewListObj(0, NULL);
-    if (c->ro.truncated) Tcl_ListObjAppendElement(interp, trunc, Tcl_NewStringObj("out", -1));
-    if (c->re.truncated) Tcl_ListObjAppendElement(interp, trunc, Tcl_NewStringObj("err", -1));
+    const stream_t *const streams[2] = { &c->out, &c->err };
+    for (int k = 0; k < 2; k++) {
+        const char *name = k == 0 ? "out" : "err";
+        /* While the child runs, the supervisor adds to these. */
+        AcquireSRWLockShared(&c->lock);
+        Tcl_Size kept = (Tcl_Size)streams[k]->len;
+        int cut = streams[k]->truncated;
+        ReleaseSRWLockShared(&c->lock);
+        Tcl_DictObjPut(interp, d, Tcl_NewStringObj(name, -1),
+                       Tcl_NewByteArrayObj((const unsigned char *)(kept > 0 ? streams[k]->buf : ""), kept));
+        if (cut) Tcl_ListObjAppendElement(interp, trunc, Tcl_NewStringObj(name, -1));
+    }
+    Tcl_DictObjPut(interp, d, Tcl_NewStringObj("pid", -1), Tcl_NewIntObj(c->pid));
     Tcl_DictObjPut(interp, d, Tcl_NewStringObj("truncated", -1), trunc);
     return d;
 }
@@ -1045,44 +1092,33 @@ static void child_free(child_t *c) {
         }
     }
     if (!c->reaped) {
-        if (c->job) wj_job_terminate(c->job, 1);
-        const char *e = NULL;
-        if (child_reap(c, WJ_INFINITE, &e) != 0 && !c->reaped) {
-            /* A live monitor or I/O thread still owns c. Leak on this exceptional
-             * cleanup path rather than freeing memory another thread may touch. */
-            return;
-        }
+        const char *ignored = NULL;
+        wj_job_terminate(c->job, 1);
+        (void)child_reap(c, 10000, &ignored);
+        /* A process that Windows cannot end, one stuck in a driver perhaps, must
+         * not keep us here for good. Its supervisor still uses c: leave both. */
+        if (!c->reaped) return;
     }
-    /* After the monitor joins it can no longer queue a notification. */
+    /* After the supervisor joins it can no longer queue a notification. */
     if (c->onexit != NULL) {
         Tcl_DeleteEvents(match_child_event, c);
         Tcl_DecrRefCount(c->onexit);
     }
-    free(c->ro.buf);
-    free(c->re.buf);
-    free(c->wi.buf);
-    /* Still ours only when channel setup failed before Tcl took the handle. */
-    if (c->inW) CloseHandle(c->inW);
-    if (c->doneEv) CloseHandle(c->doneEv);
-    if (c->job) wj_job_free(c->job);
-    free(c);
+    child_discard(c);
 }
-
 /* ---- live line streaming (run -onout / -onerr) ------------------------- *
  *
- * When a callback is supplied, run does NOT drain the pipe on a reader thread;
- * it pumps both pipes on the interpreter's own thread and evaluates the callback
- * per line -- so the Tcl callback is called from the interp's thread, never a
- * worker (no cross-thread interp access). A pipe with no callback is buffered
- * into its reader_t exactly as the thread would have. */
+ * A stream with a callback is not for the supervisor: run reads it on the
+ * interpreter's own thread and evaluates the callback per line -- so the Tcl
+ * callback is called from the interp's thread, never a worker (no cross-thread
+ * interp access). The thread sleeps until a pipe has something or the tree has
+ * ended; a child writes as fast as its lines are consumed. */
 
 typedef struct {
-    HANDLE    h;        /* pipe read end (borrowed) */
-    Tcl_Obj  *cb;       /* callback prefix; NULL => buffer into rd instead */
-    reader_t *rd;       /* capture buffer, used when cb == NULL */
-    char     *line;     /* partial-line accumulator (cb != NULL) */
+    stream_t *stream;
+    Tcl_Obj  *callback; /* prefix; NULL: the supervisor captures this stream */
+    char     *line;     /* a line whose end has not come yet */
     size_t    len, cap;
-    int       eof;
 } pump_t;
 
 /* Byte bound before UTF-8 decoding or callback allocation. LF is the record
@@ -1090,151 +1126,120 @@ typedef struct {
  * sync with run's explicit manifest limits and boundary regressions. */
 #define RUN_LINE_BYTES (16u * 1024u * 1024u)
 
-static int valid_utf8(const unsigned char *s, size_t n) {
-    size_t i = 0;
-    while (i < n) {
-        unsigned c = s[i++];
-        if (c < 0x80) continue;
-        unsigned need, min, value;
-        if (c >= 0xC2 && c <= 0xDF) { need = 1; min = 0x80; value = c & 0x1F; }
-        else if (c >= 0xE0 && c <= 0xEF) { need = 2; min = 0x800; value = c & 0x0F; }
-        else if (c >= 0xF0 && c <= 0xF4) { need = 3; min = 0x10000; value = c & 0x07; }
-        else return 0;
-        if (n - i < need) return 0;
-        for (unsigned k = 0; k < need; k++) {
-            unsigned d = s[i++];
-            if ((d & 0xC0) != 0x80) return 0;
-            value = (value << 6) | (d & 0x3F);
+/* Evaluate `callback line` at global scope: the line is one appended argument,
+ * without its newline or a carriage return before it. */
+static int pump_emit(Tcl_Interp *interp, pump_t *p, const char *line, size_t len) {
+    if (len > 0 && line[len - 1] == '\r') len--;
+    Tcl_Obj *text;
+    size_t plain = 0;
+    while (plain < len && line[plain] > 0) plain++;
+    if (plain == len) {
+        text = Tcl_NewStringObj(line, (Tcl_Size)len); /* ASCII needs no decoding */
+    } else {
+        Tcl_DString decoded;
+        Tcl_Encoding utf8 = Tcl_GetEncoding(NULL, "utf-8");
+        int bad = Tcl_ExternalToUtfDStringEx(NULL, utf8, line, (Tcl_Size)len, TCL_ENCODING_PROFILE_STRICT,
+                                             &decoded, NULL) != TCL_OK;
+        Tcl_FreeEncoding(utf8);
+        if (bad) {
+            Tcl_DStringFree(&decoded);
+            return mt_error(interp, "RUN", "badvalue",
+                            "a line of output is not valid UTF-8; for bytes, use captured output or child start -channels");
         }
-        if (value < min || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) return 0;
+        text = Tcl_DStringToObj(&decoded);
     }
-    return 1;
-}
-
-/* Evaluate `cb line` at global scope (the line is one appended argument, no
- * trailing newline). Returns TCL_OK or the callback's error code. */
-static int pump_emit(Tcl_Interp *interp, Tcl_Obj *cb, const char *line, size_t len) {
-    if (!valid_utf8((const unsigned char *)line, len)) {
-        return mt_error(interp, "RUN", "badvalue",
-                        "callback output is not valid UTF-8; use captured bytearrays or child -channels for bytes");
-    }
-    Tcl_Obj *cmd = Tcl_DuplicateObj(cb);
-    Tcl_IncrRefCount(cmd);
-    int rc = Tcl_ListObjAppendElement(interp, cmd, Tcl_NewStringObj(line, (Tcl_Size)len));
-    if (rc == TCL_OK) rc = Tcl_EvalObjEx(interp, cmd, TCL_EVAL_GLOBAL);
-    Tcl_DecrRefCount(cmd);
+    Tcl_Obj *command = Tcl_DuplicateObj(p->callback);
+    Tcl_IncrRefCount(command);
+    int rc = Tcl_ListObjAppendElement(interp, command, text);
+    if (rc == TCL_OK) rc = Tcl_EvalObjEx(interp, command, TCL_EVAL_GLOBAL);
+    else Tcl_BounceRefCount(text);
+    Tcl_DecrRefCount(command);
     return rc;
 }
 
-/* Append n bytes to a callback pump's line accumulator, emitting each complete
- * line (split on \n; a trailing \r is dropped). Returns TCL_OK or a cb error. */
+/* Keep the start of a line until its end arrives. */
+static int pump_keep(Tcl_Interp *interp, pump_t *p, const char *data, size_t n) {
+    if (n > RUN_LINE_BYTES - p->len) {
+        return mt_error(interp, "RUN", "limit",
+                        "a line of output exceeds 16777216 bytes; use child start -channels for other records than lines");
+    }
+    if (p->len + n > p->cap) {
+        size_t cap = p->cap ? p->cap : PIPE_CHUNK;
+        while (cap < p->len + n) cap *= 2;
+        char *line = (char *)realloc(p->line, cap);
+        if (line == NULL) return mt_error(interp, "RUN", "oserror", "out of memory for a line of output");
+        p->line = line;
+        p->cap = cap;
+    }
+    memcpy(p->line + p->len, data, n);
+    p->len += n;
+    return TCL_OK;
+}
+
+/* Hand on the lines that end in these bytes. Returns TCL_OK or a callback's code. */
 static int pump_feed(Tcl_Interp *interp, pump_t *p, const char *data, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        char ch = data[i];
-        if (ch == '\n') {
-            size_t l = p->len;
-            if (l > 0 && p->line[l - 1] == '\r') l--;
-            int rc = pump_emit(interp, p->cb, p->line ? p->line : "", l);
-            p->len = 0;
-            if (rc != TCL_OK) return rc;
-        } else {
-            if (p->len >= RUN_LINE_BYTES) {
-                return mt_error(interp, "RUN", "limit",
-                                "callback line exceeds 16777216 bytes; use child -channels for custom framing");
-            }
-            if (p->len + 1 > p->cap) {
-                size_t cap = p->cap ? p->cap * 2 : 256;
-                if (cap > RUN_LINE_BYTES) cap = RUN_LINE_BYTES;
-                char *line = (char *)realloc(p->line, cap);
-                if (line == NULL) {
-                    return mt_error(interp, "RUN", "oserror", "out of memory while buffering callback line");
-                }
-                p->line = line;
-                p->cap = cap;
-            }
-            p->line[p->len++] = ch;
-        }
-    }
-    return TCL_OK;
-}
-
-/* Read whatever is available on p->h once. Sets *progressed if bytes moved and
- * p->eof at end of pipe. Returns TCL_OK or a callback error. */
-static int pump_once(Tcl_Interp *interp, pump_t *p, int *progressed) {
-    if (p->eof) return TCL_OK;
-    DWORD avail = 0;
-    if (!PeekNamedPipe(p->h, NULL, 0, NULL, &avail, NULL)) { p->eof = 1; return TCL_OK; }
-    if (avail == 0) return TCL_OK;
-    char tmp[8192];
-    DWORD want = avail < sizeof(tmp) ? avail : (DWORD)sizeof(tmp);
-    DWORD got = 0;
-    if (!ReadFile(p->h, tmp, want, &got, NULL) || got == 0) { p->eof = 1; return TCL_OK; }
-    *progressed = 1;
-    if (p->cb) return pump_feed(interp, p, tmp, (size_t)got);
-    reader_t *r = p->rd; /* no callback: buffer like reader_thread, with truncation */
-    if (r->len < r->cap) {
-        size_t space = r->cap - r->len;
-        size_t take = ((size_t)got < space) ? (size_t)got : space;
-        memcpy(r->buf + r->len, tmp, take);
-        r->len += take;
-        if (take < (size_t)got) r->truncated = 1;
-    } else {
-        r->truncated = 1;
-    }
-    return TCL_OK;
-}
-
-/* Emit a callback pump's trailing partial line (output with no final newline). */
-static int pump_flush(Tcl_Interp *interp, pump_t *p) {
-    if (p->cb && p->len > 0) {
-        size_t l = p->len;
-        if (p->line[l - 1] == '\r') l--;
-        int rc = pump_emit(interp, p->cb, p->line, l);
-        p->len = 0;
-        return rc;
-    }
-    return TCL_OK;
-}
-
-/* Pump the child's stdout/stderr on THIS (interp) thread until it exits,
- * streaming lines to -onout/-onerr and/or buffering, honoring -timeout
- * (tree-kill). Sets c->exit_code/killed/timeout and reaps. Returns TCL_OK, or a
- * callback's error code (the child is tree-killed first). */
-static int child_pump(Tcl_Interp *interp, child_t *c, run_opts *o) {
-    pump_t po = { c->outR, o->onout, &c->ro, NULL, 0, 0, 0 };
-    pump_t pe = { c->errR, o->onerr, &c->re, NULL, 0, 0, 0 };
     int rc = TCL_OK;
+    while (rc == TCL_OK && n > 0) {
+        const char *newline = (const char *)memchr(data, '\n', n);
+        size_t part = newline != NULL ? (size_t)(newline - data) : n;
+        if (newline != NULL && p->len == 0) {
+            rc = pump_emit(interp, p, data, part);
+        } else {
+            rc = pump_keep(interp, p, data, part);
+            if (rc == TCL_OK && newline != NULL) {
+                rc = pump_emit(interp, p, p->line, p->len);
+                p->len = 0;
+            }
+        }
+        part += newline != NULL;
+        data += part;
+        n -= part;
+    }
+    return rc;
+}
 
-    for (;;) {
-        int progressed = 0;
-        rc = pump_once(interp, &po, &progressed);
-        if (rc == TCL_OK) rc = pump_once(interp, &pe, &progressed);
-        if (rc != TCL_OK) break;
-
-        DWORD w = WaitForSingleObject(c->doneEv, 0);
-        if (w == WAIT_OBJECT_0) {
-            if (po.eof && pe.eof) break;
-        } else if (w != WAIT_TIMEOUT) {
-            rc = mt_error(interp, "RUN", "oserror", "waiting for child completion failed");
+/* Run the callbacks until the child's tree has ended and its output is used up.
+ * Returns TCL_OK, or a callback's completion code after ending the tree. */
+static int child_pump(Tcl_Interp *interp, child_t *c, run_opts *o) {
+    pump_t pumps[2] = { { .stream = &c->out, .callback = o->onout }, { .stream = &c->err, .callback = o->onerr } };
+    int rc = TCL_OK;
+    for (int k = 0; k < 2; k++) {
+        if (pumps[k].callback != NULL) pipe_read(&pumps[k].stream->pipe, pumps[k].stream->buf, PIPE_CHUNK);
+    }
+    for (int ended = 0; rc == TCL_OK && !ended;) {
+        HANDLE waits[3];
+        DWORD n = 0;
+        for (int k = 0; k < 2; k++) {
+            if (pumps[k].callback != NULL && pumps[k].stream->pipe.busy) waits[n++] = pumps[k].stream->pipe.ov.hEvent;
+        }
+        waits[n++] = c->doneEv;
+        if (WaitForMultipleObjects(n, waits, FALSE, INFINITE) == WAIT_FAILED) {
+            rc = mt_error(interp, "RUN", "oserror", "waiting for the output of the child failed");
             break;
         }
-        if (!progressed) Sleep(5);
+        /* One chunk of each stream in turn, so that a flood on one does not hold
+         * up the other. */
+        ended = WaitForSingleObject(c->doneEv, 0) == WAIT_OBJECT_0;
+        for (int k = 0; k < 2; k++) {
+            pump_t *p = &pumps[k];
+            pipe_end *pipe = &p->stream->pipe;
+            int chunks = p->callback == NULL ? 0 : ended ? LAST_CHUNKS : 1;
+            while (rc == TCL_OK && chunks-- > 0 && pipe_ready(pipe, ended ? LAST_WAIT : 0)) {
+                rc = pump_feed(interp, p, p->stream->buf, pipe_result(pipe));
+                if (rc == TCL_OK && pipe->h != NULL) pipe_read(pipe, p->stream->buf, PIPE_CHUNK);
+            }
+        }
     }
-
     if (rc != TCL_OK) {
-        wj_job_terminate(c->job, 1);
         InterlockedExchange(&c->killed, 1);
+        wj_job_terminate(c->job, 1);
     }
-    if (rc == TCL_OK) {
-        rc = pump_flush(interp, &po);
-        if (rc == TCL_OK) rc = pump_flush(interp, &pe);
+    for (int k = 0; k < 2; k++) {
+        /* A last line without a newline is a line too. */
+        if (rc == TCL_OK && pumps[k].len > 0) rc = pump_emit(interp, &pumps[k], pumps[k].line, pumps[k].len);
+        free(pumps[k].line);
+        if (pumps[k].callback != NULL) pipe_close(&pumps[k].stream->pipe);
     }
-
-    free(po.line);
-    free(pe.line);
-    const char *e = NULL;
-    if (child_reap(c, WJ_INFINITE, &e) < 0 && rc == TCL_OK)
-        rc = mt_error(interp, "RUN", "oserror", e);
     return rc;
 }
 
@@ -1262,29 +1267,20 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
     const char **cargv = launch_words(interp, "RUN", objc, objv, &o, "run ?option value ...?", &cargc);
     if (cargv == NULL) return TCL_ERROR;
 
-    const char *err = NULL;
-    int stream = (o.onout != NULL || o.onerr != NULL);
-    child_t *c = child_launch(interp, "RUN", ctx, &o, cargc, cargv, 0, stream);
+    child_t *c = child_launch(interp, "RUN", ctx, &o, cargc, cargv, 0);
     free(o.env_block);
     free(cargv);
     if (c == NULL) return TCL_ERROR;
 
-    if (stream) {
-        /* live path: pump the pipes on this thread, emitting lines to the
-         * callbacks, until the child exits (or -timeout tree-kills it). A
-         * callback error aborts the run -- child_pump kills the child first, and
-         * the callback's error is already in the interp result. */
-        if (child_pump(interp, c, &o) != TCL_OK) { child_free(c); return TCL_ERROR; }
-    } else {
-        int w = child_reap(c, WJ_INFINITE, &err);
-        if (w < 0) { child_free(c); return mt_error(interp, "RUN", "oserror", err); }
-    }
-
-    Tcl_SetObjResult(interp, child_dict(interp, c));
+    /* Streams with a callback are read here, line by line, until the tree has
+     * ended. An error in a callback ends the tree first and is the result. */
+    int rc = o.onout != NULL || o.onerr != NULL ? child_pump(interp, c, &o) : TCL_OK;
+    const char *err = NULL;
+    if (rc == TCL_OK && child_reap(c, WJ_INFINITE, &err) < 0) rc = mt_error(interp, "RUN", "oserror", err);
+    if (rc == TCL_OK) Tcl_SetObjResult(interp, child_dict(interp, c));
     child_free(c);
-    return TCL_OK;
+    return rc == TCL_OK ? TCL_OK : TCL_ERROR;
 }
-
 /* ---- ::machteld::child ------------------------------------------------- */
 
 static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
@@ -1311,7 +1307,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         int cargc = 0;
         const char **cargv = launch_words(interp, "CHILD", objc, objv, &o, "child start ?option value ...?", &cargc);
         if (cargv == NULL) return TCL_ERROR;
-        child_t *c = child_launch(interp, "CHILD", ctx, &o, cargc, cargv, 1, 0);
+        child_t *c = child_launch(interp, "CHILD", ctx, &o, cargc, cargv, 1);
         free(o.env_block);
         free(cargv);
         if (c == NULL) return TCL_ERROR;
@@ -1372,7 +1368,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     case SHUTDOWN: {
         if (objc != 3) return mt_error(interp, "CHILD", "usage", "child shutdown token");
         Tcl_Channel input = NULL;
-        if (!c->shutdown_requested && !c->reaped && WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT) {
+        if (!c->shutdown_requested && WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT) {
             if (wj_request_close(c->job, &c->shutdown_windows) < 0)
                 return mt_error(interp, "CHILD", "oserror", "could not request child window closure");
             if (c->owned_channels[0] != NULL &&
@@ -1437,6 +1433,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
             code = (unsigned)v;
         }
         /* What has ended by itself keeps its result. */
+
         unsigned active = 0;
         const char *ignored = NULL;
         if (!c->reaped && wj_job_active(c->job, &active, &ignored) == 0 && active > 0) {
@@ -1450,12 +1447,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         Tcl_Obj *d = Tcl_NewDictObj();
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("token", -1), Tcl_NewStringObj(c->token, -1));
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("pid", -1), Tcl_NewIntObj(c->pid));
-        int running = 0;
-        if (c->reaped) {
-            running = 0;
-        } else {
-            running = WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT;
-        }
+        int running = WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT;
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("running", -1), Tcl_NewIntObj(running));
         if (c->reaped) {
             Tcl_DictObjPut(interp, d, Tcl_NewStringObj("exit", -1), Tcl_NewWideIntObj((Tcl_WideInt)c->exit_code));
@@ -1521,7 +1513,7 @@ static int WaitCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
             if (c != NULL) {
                 w.token = c->token;
                 w.h     = c->doneEv;
-                w.ready = c->reaped || WaitForSingleObject(c->doneEv, 0) == WAIT_OBJECT_0;
+                w.ready = WaitForSingleObject(c->doneEv, 0) == WAIT_OBJECT_0;
             } else if (!watch_waitable(ctx, tok, &w)) {
                 Tcl_DecrRefCount(done);
                 return mt_errorf(interp, "WAIT", "nohandle", "no child or watch \"%s\" in this interpreter", tok);
@@ -1657,7 +1649,39 @@ typedef struct pty_s {
     struct pty_s *next;
 } pty_t;
 
+typedef struct {
+    HANDLE write;
+    char  *buf;
+    size_t len;
+    volatile LONG stop;
+    DWORD  error;
+} writer_t;
+
+static DWORD WINAPI writer_thread(LPVOID arg) {
+    writer_t *w = (writer_t *)arg;
+    size_t off = 0;
+    while (off < w->len) {
+        if (InterlockedCompareExchange(&w->stop, 0, 0) != 0) {
+            w->error = ERROR_OPERATION_ABORTED;
+            break;
+        }
+        size_t left = w->len - off;
+        DWORD want = left > (size_t)(64 * 1024) ? (64 * 1024) : (DWORD)left;
+        DWORD wrote = 0;
+        BOOL ok = WriteFile(w->write, w->buf + off, want, &wrote, NULL);
+        if (!ok || wrote == 0) {
+            w->error = ok ? ERROR_WRITE_FAULT : GetLastError();
+            break;
+        }
+        off += wrote;
+    }
+    CloseHandle(w->write);
+    w->write = NULL;
+    return 0;
+}
+
 static pty_t *pty_find(proc_ctx *ctx, const char *token) {
+
     for (pty_t *p = ctx->ptys; p; p = p->next) {
         if (strcmp(p->token, token) == 0) return p;
     }

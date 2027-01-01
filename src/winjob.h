@@ -106,6 +106,12 @@ void wj_job_terminate(wj_job *j, unsigned int exit_code);
  * its descendants remains alive and keeps stdout/stderr pipes open. */
 int wj_job_active(wj_job *j, unsigned int *active, const char **err);
 
+/* One process that still runs in the job, to wait for its end: 1 and a handle in
+ * *process that the caller closes. 0 when nothing of the job is left, also none
+ * that wj_job_terminate ended and that is still closing its files. -1 when there
+ * is something in it, but nothing that we may open: look again in a while. */
+int wj_job_member(wj_job *j, void **process);
+
 /* Release machteld's handle (triggers die-with-parent for a kill_on_close job).
  * Idempotent. wj_job_free also frees the struct. */
 void wj_job_close(wj_job *j);

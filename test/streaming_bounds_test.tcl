@@ -46,6 +46,40 @@ set caught [catch {run -onout {lappend ::lines} -- $fixture stream-invalid} mess
 check "incomplete UTF-8 at EOF is explicit failure" [expr {
     $caught && [dict get $options -errorcode] eq {MACHTELD RUN badvalue}}]
 
+set lines {}
+run -onout {lappend ::lines} -- $fixture stream-empty-writes
+set captured [dict get [run -- $fixture stream-empty-writes] out]
+check "a write of no bytes does not end a stream" [expr {
+    $lines eq {part part part} && $captured eq "part\npart\npart\n"}]
+set lines {}
+run -onout {lappend ::lines} -- $fixture stream-nul
+check "a NUL in a line arrives as that character" [expr {$lines eq [list a\0b] && [string length [lindex $lines 0]] == 3}]
+
+# Lines are handed on when they arrive, not when a clock ticks. The child writes
+# a line only after the one before it has been read, so a reader that sleeps for
+# the shortest time Windows knows needs more than twenty seconds for these.
+set lines {}
+set started [clock milliseconds]
+set result [run -timeout 60s -onout {lappend ::lines} -- $fixture stream-flushed 4000]
+set elapsed [expr {[clock milliseconds] - $started}]
+check "4000 single lines are handed on as they come ($elapsed ms)" [expr {
+    [dict get $result status] eq "ok" && $lines eq [lseq 4000] && $elapsed < 12000}]
+
+# A quarter of a gigabyte on both streams: nothing lost, nothing out of order.
+proc numbered_line {stream line} {
+    if {[string length $line] == 65535 && [scan $line %d] == $::expected($stream)} {
+        incr ::expected($stream) 2
+    } else { incr ::disorder }
+}
+array set expected {out 0 err 1}
+set disorder 0
+set started [clock milliseconds]
+set result [run -timeout 60s -onout {numbered_line out} -onerr {numbered_line err} -- \
+    $fixture stream-numbers 4096 65536 both]
+set elapsed [expr {[clock milliseconds] - $started}]
+check "256 MiB of lines arrive complete and in order on both streams ($elapsed ms)" [expr {
+    [dict get $result status] eq "ok" && $disorder == 0 && $expected(out) == 4096 && $expected(err) == 4097}]
+
 # Intentionally slow callbacks exercise pipe backpressure on both streams.
 proc slow_line {stream line} {count_line $stream $line; after 1}
 set counts(out) 0
@@ -82,7 +116,7 @@ try {
 }
 check "runtime metadata advertises exact stream bounds" [expr {
     [dict get [manifest] run limits callback_line_bytes] == 16777216 &&
-    [dict get [manifest] run limits pump_bytes_per_stream] == 8192 &&
+    [dict get [manifest] run limits pump_bytes_per_stream] == 65536 &&
     "limit" in [dict get [manifest] run codes]}]
 puts "streaming bounds: $checks checks, $failures failures"
 exit [expr {$failures != 0}]

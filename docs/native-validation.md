@@ -104,18 +104,20 @@ were corrected to describe the actual bytes being parsed.
 ## Measurements and decisions
 
 The bounded baseline on this Windows host showed that channel-mode children
-cost roughly four host threads each (a native monitor plus Tcl pipe helpers),
-and capture-mode children roughly three. At 32 idle children, host thread
-counts were about 135 and 103 respectively; private bytes were roughly 8.6 MiB
-and 72 MiB. These are whole-host snapshots, not per-worker allocation promises.
-Idle cycle counts increased with width; CPU-time counters sometimes rounded to
-zero or a single 15.6 ms tick, so zero observed CPU time is not zero overhead.
+cost roughly four host threads each (one that supervises the child plus Tcl pipe
+helpers), and capture-mode children one. At 32 idle children, host thread
+counts were about 135 and 39 respectively; private bytes were roughly 10 MiB
+and 78 MiB. These are whole-host snapshots, not per-worker allocation promises.
+CPU-time counters sometimes rounded to
+zero or a single 15.6 ms tick, so zero observed CPU time is not zero overhead;
+the cycle counts are more telling.
 The runner records fresh values on each invocation rather than enforcing a
 machine-dependent timing threshold.
 
-The current monitor design remains in place. The measurements make its thread
-and capture-buffer cost explicit; a completion-port or other monitor redesign
-requires a workload that justifies the added complexity and its own tests.
+One thread supervises each child. It sleeps until the child writes, reads, or
+ends, or its deadline comes. So 32 idle children cost the host as many cycles as
+none. An earlier design with a monitor that looked every few milliseconds and
+two reader threads took about two hundred times as many.
 
 Two earlier toolchain observations now have direct checks in the full
 analysis. The real linked Tk `TkTextPrintIndex` formats positions through

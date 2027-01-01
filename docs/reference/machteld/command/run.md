@@ -119,18 +119,21 @@ value-conversion errors.
 
 The call blocks until the whole Job Object is empty, including descendants, or
 until its lifetime deadline kills that tree. Capture drains concurrently to
-avoid pipe deadlock. Callback mode pumps output on the calling thread; it does
-not promise to service unrelated Tcl events. It alternates reads of at most
-8192 bytes from each stream so a continuous stdout burst cannot prevent stderr
-draining. Callback code itself must return promptly. For a responsive Tk window,
+avoid pipe deadlock. Callback mode reads output on the calling thread; it does
+not promise to service unrelated Tcl events. A line is handed on as soon as it
+arrives. Reads of at most 65536 bytes from each stream take turns, so a
+continuous stdout burst cannot prevent stderr
+draining. The lines of one stream keep their order; between the two streams
+there is none to rely on. Callback code itself must return promptly. For a
+responsive Tk window,
 use `child start -channels` and bounded channel-event callbacks instead of `run`.
 The deadline can terminate the tree while a callback is running, but it cannot
 interrupt that Tcl callback or bound cleanup time.
 
-Captured output finishes when the last writer closes the pipe. Keep its writers
-inside the supervised tree. If an independent process holds one open after the
-tree exits, the call can still be waiting for the end of the stream. Use
-`run -inherit` when the caller has no need to collect the output.
+The output is that of the tree. When its last process has ended, what it wrote is
+complete and the call returns, even if a program outside the tree, one that was
+allowed to leave for example, still holds the pipe. What such a program writes
+later is not collected.
 
 ## Examples
 

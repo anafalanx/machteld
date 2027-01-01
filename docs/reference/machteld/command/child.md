@@ -108,9 +108,9 @@ no deadline or resource cap, captured output, and stdin connected to `NUL`.
 `-channels` creates binary Tcl channels; otherwise output capture is bounded to
 1 MiB per stream.
 
-With captured output, cleanup waits for the last pipe writer to close. An
-independent process holding a writer can extend that wait beyond the supervised
-tree's lifetime. Keep capture handles within the tree when designing a helper.
+The captured output is that of the tree: it is complete when the last process of
+the tree has ended. A program outside it that still holds the pipe is not waited
+for.
 
 `-console default` (the default) lets a console program share the console of
 this one. Where this one has none, as a program that only has windows, the child

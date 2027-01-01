@@ -357,6 +357,33 @@ static int stream_bursts(void) {
     return 0;
 }
 
+/* Numbered lines of a given length, in writes of 64 KiB, to one stream or to
+ * both in turn. */
+static int stream_numbers(DWORD lines, DWORD length, int both) {
+    enum { CHUNK = 65536 };
+    if (length < 12 || length > CHUNK) return EXIT_USAGE;
+    char *chunk = (char *)malloc(CHUNK);
+    if (chunk == NULL) return EXIT_OUTPUT;
+    DWORD per_chunk = CHUNK / length, number = 0;
+    memset(chunk, 'x', CHUNK);
+    while (number < lines) {
+        DWORD first = number, used = 0;
+        for (; used + length <= per_chunk * length && number < lines; number++, used += length) {
+            char digits[12];
+            snprintf(digits, sizeof(digits), "%010lu ", (unsigned long)number);
+            memcpy(chunk + used, digits, 11);
+            chunk[used + length - 1] = '\n';
+        }
+        HANDLE stream = GetStdHandle(both && (first / per_chunk) % 2 ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+        if (!write_all(stream, chunk, used)) {
+            free(chunk);
+            return EXIT_OUTPUT;
+        }
+    }
+    free(chunk);
+    return 0;
+}
+
 /* Environment entries normally split at their first '='. The hidden per-drive
  * current-directory entries use =C:=C:\path, whose name is =C:. */
 static size_t environment_name_length(const wchar_t *entry) {
@@ -526,8 +553,44 @@ int wmain(int argc, wchar_t **argv) {
         Sleep(10000);
         return result;
     }
+    if (wcscmp(argv[1], L"stream-numbers") == 0 && argc == 5) {
+        return stream_numbers(milliseconds(argv[2]), milliseconds(argv[3]), wcscmp(argv[4], L"both") == 0);
+    }
+    if (wcscmp(argv[1], L"stream-flushed") == 0 && argc == 3) {
+        /* Each line only after the one before has been read: FlushFileBuffers
+         * waits until a pipe is empty. So this measures how fast a reader wakes. */
+        HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD lines = milliseconds(argv[2]);
+        for (DWORD i = 0; i < lines; i++) {
+            char text[16];
+            snprintf(text, sizeof(text), "%lu\n", (unsigned long)i);
+            if (!write_text(output, text) || !FlushFileBuffers(output)) return EXIT_OUTPUT;
+            /* Long enough for a reader to find the pipe empty, and far shorter
+             * than a sleep. */
+            LARGE_INTEGER tick, now, second;
+            QueryPerformanceFrequency(&second);
+            QueryPerformanceCounter(&tick);
+            do QueryPerformanceCounter(&now);
+            while ((now.QuadPart - tick.QuadPart) * 5000 < second.QuadPart);
+        }
+        return 0;
+    }
+    if (wcscmp(argv[1], L"stream-empty-writes") == 0 && argc == 2) {
+        /* A write of no bytes says nothing, and is not the end. */
+        for (int i = 0; i < 3; i++) {
+            DWORD written;
+            Sleep(20);
+            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "", 0, &written, NULL);
+            Sleep(20);
+            if (!write_text(GetStdHandle(STD_OUTPUT_HANDLE), "part\n")) return EXIT_OUTPUT;
+        }
+        return 0;
+    }
     if (wcscmp(argv[1], L"stream-split") == 0 && argc == 2) return stream_split();
     if (wcscmp(argv[1], L"stream-bursts") == 0 && argc == 2) return stream_bursts();
+    if (wcscmp(argv[1], L"stream-nul") == 0 && argc == 2) {
+        return write_all(GetStdHandle(STD_OUTPUT_HANDLE), "a\0b\n", 4) ? 0 : EXIT_OUTPUT;
+    }
     if (wcscmp(argv[1], L"stream-invalid") == 0 && argc == 2) {
         const unsigned char bytes[] = {0xe4, 0xb8};
         return write_all(GetStdHandle(STD_OUTPUT_HANDLE), bytes, sizeof(bytes)) ? 0 : EXIT_OUTPUT;
@@ -562,6 +625,9 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (wcscmp(argv[1], L"leave-job") == 0 && argc == 4) {
         return leave_job(argv[2], argv[3], 0);
+    }
+    if (wcscmp(argv[1], L"leave-holding") == 0 && argc == 4) {
+        return leave_job(argv[2], argv[3], 1);
     }
     if (wcscmp(argv[1], L"await-marker") == 0 && argc == 4) {
         return await_file(argv[3]) && write_pid_path(argv[2], GetCurrentProcessId()) ? 0 : EXIT_PIDFILE;

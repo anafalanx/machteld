@@ -566,6 +566,36 @@ foreach {name launch} [list \
         [dict get $result status] eq "ok" && $left ne {} && ![catch {mtps info $left}]}]
     check "what left works on after its job is gone ($name)" [marked_by $name $left]
 }
+# A program that left can still hold the pipes it inherited. Its output is not the
+# child's any more: neither run nor child close waits for it.
+set result [run -timeout 20s -breakaway allow -- $FIXTURE leave-holding [file join $WORK holder] [go_path holder]]
+set left {}
+regexp {^LEFT:([0-9]+)} [dict get $result out] -> left
+check "run does not wait for a pipe that a program outside the job holds" [expr {
+    [dict get $result status] eq "ok" && $left ne {} && [marked_by holder $left]}]
+set token [child start -timeout 20s -breakaway allow -- $FIXTURE leave-holding [file join $WORK holder2] [go_path holder2]]
+set result [child wait $token]
+child close $token
+set left {}
+regexp {^LEFT:([0-9]+)} [dict get $result out] -> left
+check "neither does child start" [expr {$left ne {} && [marked_by holder2 $left]}]
+
+# What a child has written so far can be looked at while it writes on. Every look
+# has to be a beginning of the next one.
+set token [child start -timeout 20s -- $FIXTURE flood-capture]
+set seen {}
+set grows 1
+for {set look 0} {$look < 200} {incr look} {
+    set result [child wait $token -timeout 0ms]
+    set out [dict get $result out]
+    if {![string equal -length [string length $seen] $seen $out] || [string length $out] < [string length $seen]} { set grows 0 }
+    set seen $out
+    if {[dict get $result status] ne "running"} break
+}
+set result [child wait $token]
+child close $token
+check "looking at a running child never shows torn output" [expr {
+    $grows && [string length [dict get $result out]] == 1048576}]
 check "-breakaway takes deny or allow" [expr {
     [errcode_of {run -breakaway yes -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue} &&
     [errcode_of {child start -breakaway 1 -- $FIXTURE ok x}] eq {MACHTELD CHILD badvalue} &&
