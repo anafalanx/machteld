@@ -17,7 +17,8 @@ Machteld's root Job Object and its own kill-on-close job before user code runs.
 run ?-timeout duration? ?-mem size? ?-cpu duration? ?-dir path? \
     ?-env dict? ?-arg0 word? ?-stdin bytes? ?-onout script? \
     ?-onerr script? ?-inherit? ?-console default|none? \
-    ?-breakaway deny|allow? ?--? command ?arg ...?
+    ?-breakaway deny|allow? ?-wait tree|root? ?-truncate keep|error? \
+    ?--? command ?arg ...?
 ```
 
 Use `--` when `command` or one of its arguments could be read as an option.
@@ -66,6 +67,14 @@ Use `--` when `command` or one of its arguments could be read as an option.
   its server behind. Only a process that asks Windows for it leaves
   (`CREATE_BREAKAWAY_FROM_JOB`). It is no longer waited for, limited or ended
   here. The default, `deny`, keeps every process in the job.
+- `-wait tree` (the default) returns when the program and everything it started
+  have ended. `-wait root` returns when the program itself has ended, and ends
+  what it left behind. Use it for a tool that leaves a server running, which
+  `run` would otherwise wait for: compilers, build tools and `gpg` do that.
+- `-truncate keep` (the default) keeps the first MiB of a captured stream and
+  lists a stream that had more in `truncated`. With `-truncate error` such a
+  stream makes the call fail with `{MACHTELD RUN limit}`, after the program has
+  ended. Streams with a callback have no such limit.
 
 ### Finding the program
 
@@ -109,7 +118,8 @@ root can exit before a descendant, so `exit 0` and `status timeout` can coexist.
 ## Errors
 
 Raised Machteld codes are `RUN badvalue`, `RUN launch`, `RUN notfound`,
-`RUN limit`, `RUN oserror`, and `RUN usage`. An oversized callback line raises
+`RUN limit`, `RUN oserror`, and `RUN usage`. `RUN limit` is also the code of
+cut-off output under `-truncate error`. An oversized callback line raises
 `{MACHTELD RUN limit}` after terminating the supervised tree; the partial line
 is not delivered. A callback failure is re-raised unchanged after
 the supervised tree has been terminated. Tcl may also report wrong arity or
@@ -118,7 +128,8 @@ value-conversion errors.
 ## Lifetime and timeouts
 
 The call blocks until the whole Job Object is empty, including descendants, or
-until its lifetime deadline kills that tree. Capture drains concurrently to
+until its lifetime deadline kills that tree. With `-wait root` it blocks until
+the program itself has ended. Capture drains concurrently to
 avoid pipe deadlock. Callback mode reads output on the calling thread; it does
 not promise to service unrelated Tcl events. A line is handed on as soon as it
 arrives. Reads of at most 65536 bytes from each stream take turns, so a

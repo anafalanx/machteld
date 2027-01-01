@@ -488,6 +488,47 @@ check "timed descendant PID was reported" [wait_for_file $descendant_pidfile]
 set descendant_pid [expr {[file exists $descendant_pidfile] ? [string trim [slurp $descendant_pidfile]] : ""}]
 check "run timeout kills the descendant" [expr {$descendant_pid ne "" && [wait_for_dead $descendant_pid]}]
 
+# Tools such as compilers leave a server behind. With -wait root the call ends
+# with the program itself, and the server with the call. The descendant here
+# would live for a minute.
+foreach {label options} {
+    "run -wait root" {} "run -wait root with a callback" {-onout {lappend ::callback_lines}}
+} {
+    set descendant_pidfile [file join $WORK "wait-root-[string length $label].pid"]
+    set callback_lines {}
+    set result [run -timeout 50s -wait root {*}$options -- $FIXTURE descendant-parent 60000 $descendant_pidfile]
+    set descendant_pid [string trim [slurp $descendant_pidfile]]
+    check "$label returns with the program itself" [expr {
+        [dict get $result status] eq "ok" && [dict get $result exit] == 0 &&
+        "PARENT-OUT\n" eq [expr {$callback_lines eq {} ? [dict get $result out] : "[join $callback_lines \n]\n"}] &&
+        [dict get $result err] eq "PARENT-ERR\n"}]
+    check "$label ends what the program left behind" [wait_for_dead $descendant_pid]
+}
+check "run -wait root keeps the exit code" [expr {
+    [dict get [run -wait root -- $FIXTURE fail x] exit] == 7}]
+check "the deadline also holds for the program itself" [expr {
+    [dict get [run -timeout 300ms -wait root -- $FIXTURE hang 20000] status] eq "timeout"}]
+check "-wait takes tree or root, and is for run" [expr {
+    [dict get [run -wait tree -- $FIXTURE ok x] status] eq "ok" &&
+    [errcode_of {run -wait all -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue} &&
+    [errcode_of {child start -wait root -- $FIXTURE ok x}] eq {MACHTELD CHILD usage}}]
+
+# Output that does not fit is cut off and listed in `truncated`, or an error for
+# a caller that needs all of it.
+foreach {label options stream} {
+    "both streams" {} "standard output"
+    "the stream without a callback" {-onout {string length}} "standard error"
+} {
+    set failed [catch {run {*}$options -truncate error -- $FIXTURE flood-capture} message opts]
+    check "cut-off output can be an error: $label" [expr {
+        $failed && [dict get $opts -errorcode] eq {MACHTELD RUN limit} &&
+        [string match "$stream of \"$FIXTURE\" exceeds the 1048576 bytes*" $message]}]
+}
+check "output that fits is no error, and keeping the first part is the default" [expr {
+    [dict get [run -truncate error -- $FIXTURE ok x] out] eq "x" &&
+    [dict get [run -truncate keep -- $FIXTURE flood-capture] truncated] eq {out err} &&
+    [errcode_of {run -truncate never -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue}}]
+
 # A child-start deadline is autonomous. Deliberately do not call child list,
 # info, wait, or the generic wait command until well after the deadline.
 set child_pidfile [file join $WORK autonomous-child.pid]

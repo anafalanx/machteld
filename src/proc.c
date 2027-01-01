@@ -225,6 +225,7 @@ typedef struct child_s {
     completion_event *notification; /* queued once by the supervisor */
     const char     *reap_error;  /* static message, also returned on subsequent waits */
     volatile LONG   failed;      /* the supervision itself broke down */
+    int             root_only;   /* the end of the program itself ends the tree */
     int             channels;    /* -channels was given */
     HANDLE          chan[3];     /* then our ends of stdin, stdout and stderr, until Tcl has them */
     /* Names alone are not identities: Tcl can recycle a closed channel's name.
@@ -305,6 +306,8 @@ typedef struct {
     wj_window_mode     window;
     int                no_console; /* -console none: start without any console */
     int                breakaway;  /* -breakaway allow: it may start processes that leave our jobs */
+    int                root_only;  /* -wait root: the end of the program itself ends the whole tree */
+    int                all_output; /* -truncate error: output that does not fit is an error */
     int                channels;   /* -channels: hand the pipes over as Tcl channels */
     int                inherit;    /* -inherit: the child gets OUR stdio, not pipes */
     const char        *arg0;       /* -arg0: what the child reads as argv[0], if not its own path */
@@ -326,7 +329,9 @@ enum {
     OPT_CONSOLE  = 1u << 11,
     OPT_WINDOW   = 1u << 12,
     OPT_ONEXIT   = 1u << 13,
-    OPT_BREAKAWAY = 1u << 14
+    OPT_BREAKAWAY = 1u << 14,
+    OPT_WAIT     = 1u << 15,
+    OPT_TRUNCATE = 1u << 16
 };
 
 /* The domain names the public command, not the internal helper. */
@@ -471,7 +476,8 @@ static const struct { const char *name; unsigned bit; } option_names[] = {
     { "-console", OPT_CONSOLE },   { "-cpu", OPT_CPU },             { "-dir", OPT_DIR },
     { "-env", OPT_ENV },           { "-inherit", OPT_INHERIT },     { "-mem", OPT_MEM },
     { "-onerr", OPT_ONERR },       { "-onexit", OPT_ONEXIT },       { "-onout", OPT_ONOUT },
-    { "-stdin", OPT_STDIN },       { "-timeout", OPT_TIMEOUT },     { "-window", OPT_WINDOW }
+    { "-stdin", OPT_STDIN },       { "-timeout", OPT_TIMEOUT },     { "-truncate", OPT_TRUNCATE },
+    { "-wait", OPT_WAIT },         { "-window", OPT_WINDOW }
 };
 enum { OPTION_COUNT = sizeof(option_names) / sizeof(option_names[0]) };
 
@@ -546,19 +552,20 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
             o->onexit = value;
             break;
         }
-        case OPT_CONSOLE: {
-            int word = word_of(interp, dom, name, value, (const char *const[]){ "default", "none", NULL });
+        case OPT_CONSOLE: case OPT_BREAKAWAY: case OPT_WAIT: case OPT_TRUNCATE: {
+            static const struct { unsigned bit; const char *words[3]; size_t field; } choices[] = {
+                { OPT_CONSOLE,   { "default", "none" }, offsetof(run_opts, no_console) },
+                { OPT_BREAKAWAY, { "deny", "allow" },   offsetof(run_opts, breakaway) },
+                { OPT_WAIT,      { "tree", "root" },    offsetof(run_opts, root_only) },
+                { OPT_TRUNCATE,  { "keep", "error" },   offsetof(run_opts, all_output) }
+            };
+            int which = 0;
+            while (choices[which].bit != option) which++;
+            int word = word_of(interp, dom, name, value, choices[which].words);
             if (word < 0) return TCL_ERROR;
-            o->no_console = word;
+            *(int *)((char *)o + choices[which].field) = word;
             break;
-        }
-        case OPT_BREAKAWAY: {
-            int word = word_of(interp, dom, name, value, (const char *const[]){ "deny", "allow", NULL });
-            if (word < 0) return TCL_ERROR;
-            o->breakaway = word;
-            break;
-        }
-        case OPT_WINDOW: {
+        }        case OPT_WINDOW: {
             static const wj_window_mode modes[] = { WJ_WINDOW_DEFAULT, WJ_WINDOW_VISIBLE, WJ_WINDOW_HIDDEN,
                                                     WJ_WINDOW_VISIBLE };
             int word = word_of(interp, dom, name, value,
@@ -719,6 +726,7 @@ static DWORD WINAPI child_supervisor(LPVOID arg) {
                 if (!GetExitCodeProcess(member, &code)) InterlockedExchange(&c->failed, 1);
                 c->exit_code = (long long)(unsigned long long)code;
                 program_ended = 1;
+                if (c->root_only) wj_job_terminate(c->job, 1);
             } else if (member != NULL) {
                 CloseHandle(member);
             }
@@ -811,6 +819,7 @@ static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx,
     child_t *c = (child_t *)calloc(1, sizeof(*c));
     if (c == NULL) goto fail;
     InitializeSRWLock(&c->lock);
+    c->root_only = o->root_only;
     c->channels = o->channels;
     c->window = o->window;
 
@@ -1250,7 +1259,7 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
     run_opts o;
     unsigned allowed = OPT_TIMEOUT | OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 |
                        OPT_STDIN | OPT_ENV | OPT_ONOUT | OPT_ONERR | OPT_INHERIT | OPT_BREAKAWAY |
-                       OPT_CONSOLE;
+                       OPT_CONSOLE | OPT_WAIT | OPT_TRUNCATE;
     if (parse_opts(interp, "RUN", objc, objv, 1, allowed, &o) != TCL_OK) return TCL_ERROR;
     /* Inherit and capture are exclusive, for the reason channels and capture
      * are: there is no pipe of ours to read, so a callback could never fire and
@@ -1269,16 +1278,22 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 
     child_t *c = child_launch(interp, "RUN", ctx, &o, cargc, cargv, 0);
     free(o.env_block);
-    free(cargv);
-    if (c == NULL) return TCL_ERROR;
+    if (c == NULL) { free(cargv); return TCL_ERROR; }
 
     /* Streams with a callback are read here, line by line, until the tree has
      * ended. An error in a callback ends the tree first and is the result. */
     int rc = o.onout != NULL || o.onerr != NULL ? child_pump(interp, c, &o) : TCL_OK;
     const char *err = NULL;
     if (rc == TCL_OK && child_reap(c, WJ_INFINITE, &err) < 0) rc = mt_error(interp, "RUN", "oserror", err);
+    if (rc == TCL_OK && o.all_output && (c->out.truncated || c->err.truncated)) {
+        rc = mt_errorf(interp, "RUN", "limit", "%s of \"%s\" exceeds the %d bytes that run keeps; "
+                       "take it line by line with %s, or with child start -channels",
+                       c->out.truncated ? "standard output" : "standard error", cargv[0], CAPTURE_BYTES,
+                       c->out.truncated ? "-onout" : "-onerr");
+    }
     if (rc == TCL_OK) Tcl_SetObjResult(interp, child_dict(interp, c));
     child_free(c);
+    free(cargv);
     return rc == TCL_OK ? TCL_OK : TCL_ERROR;
 }
 /* ---- ::machteld::child ------------------------------------------------- */

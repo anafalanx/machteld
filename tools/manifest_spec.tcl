@@ -182,7 +182,7 @@ set ::machteld::manifest::native {
     run {
         kind c domain RUN codes {badvalue launch limit notfound oserror usage}
         doc machteld/command/run
-        options {-arg0 -breakaway -console -cpu -dir -env -inherit -mem -onerr -onout -stdin -timeout}
+        options {-arg0 -breakaway -console -cpu -dir -env -inherit -mem -onerr -onout -stdin -timeout -truncate -wait}
         returns {err exit out pid status truncated}
         limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 65536}
     }
