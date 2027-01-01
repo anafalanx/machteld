@@ -1223,7 +1223,7 @@ The recipe, from machteld's C:
 - **Escape is a decision, never a default** (machteld `winjob_launch.c`):
   a child meant to outlive the app breaks away explicitly —
   `JOB_OBJECT_LIMIT_BREAKAWAY_OK` on the job,
-  `CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED` at launch — and machteld
+  `CREATE_BREAKAWAY_FROM_JOB` at launch — and machteld
   preserves `KILL_ON_JOB_CLOSE` for everything that did not break away.
 
 **The trap, paid live on 2026-08-16:** spac's `workspace run` task launched its

@@ -180,12 +180,15 @@ returns the digest and consumes the token.
 
 The host owns, but does not belong to, its root kill-on-close Job Object. All
 supervised child and PTY trees are born into that root job and a per-command job.
-`scope` closes children born inside its body on every exit path. `detach` joins
-neither job: success means the new process has been verified outside every
-Windows job. Within Machteld's process palette, it is the explicit route outside
+`scope` closes children born inside its body on every exit path. Nothing leaves
+these jobs by itself. `run`, `child start` and `pty spawn` with `-breakaway allow`
+start a program that may start others outside them; such a program is in its own
+job only. `detach` joins no job: the new process outlives its caller.
+Within Machteld's process palette, it is the explicit route outside
 that lifetime. Ordinary Tcl `exec` and pipe channels remain available, but are
-not covered by Machteld's supervision contract. If an enclosing Windows job forbids breakaway, `detach` fails
-with `{MACHTELD DETACH launch}` rather than return a still-attached PID.
+not covered by Machteld's supervision contract. If the Windows job around the
+caller ends its members and lets none leave, `detach` starts nothing and fails
+with `{MACHTELD DETACH launch}`.
 
 Supervision is lifetime ownership, not an authority sandbox. Children run with
 the launching user's access token and permissions. `-dir` sets a working

@@ -39,9 +39,9 @@ set ::machteld::manifest::native {
         kind c domain CHILD
         doc machteld/command/child
         codes {badvalue launch nohandle notfound oserror usage}
-        options {-arg0 -channels -class -console -cpu -dir -env -mem -onexit -stdin -timeout -window}
+        options {-arg0 -breakaway -channels -class -console -cpu -dir -env -mem -onexit -stdin -timeout -window}
         subcommands {
-            start {options {-arg0 -channels -console -cpu -dir -env -mem -onexit -stdin -timeout -window} doc machteld/command/child#start}
+            start {options {-arg0 -breakaway -channels -console -cpu -dir -env -mem -onexit -stdin -timeout -window} doc machteld/command/child#start}
             present {options {-class} returns {cloaked foreground iconic onScreen status visible} doc machteld/command/child#present}
             wait  {options -timeout returns {err exit out pid status truncated} doc machteld/command/child#wait}
             shutdown {options {} returns {stdin windows} doc machteld/command/child#shutdown}
@@ -169,9 +169,9 @@ set ::machteld::manifest::native {
         kind c domain PTY
         doc machteld/command/pty
         codes {badvalue launch limit nohandle notfound oserror usage}
-        options {-arg0 -cpu -dir -env -mem -timeout}
+        options {-arg0 -breakaway -cpu -dir -env -mem -timeout}
         subcommands {
-            spawn {options {-arg0 -cpu -dir -env -mem} doc machteld/command/pty#spawn}
+            spawn {options {-arg0 -breakaway -cpu -dir -env -mem} doc machteld/command/pty#spawn}
             send  {options {} doc machteld/command/pty#send}
             read  {options -timeout doc machteld/command/pty#read}
             close {options {} doc machteld/command/pty#close}
@@ -182,7 +182,7 @@ set ::machteld::manifest::native {
     run {
         kind c domain RUN codes {badvalue launch limit notfound oserror usage}
         doc machteld/command/run
-        options {-arg0 -cpu -dir -env -inherit -mem -onerr -onout -stdin -timeout}
+        options {-arg0 -breakaway -cpu -dir -env -inherit -mem -onerr -onout -stdin -timeout}
         returns {err exit out pid status truncated}
         limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 8192}
     }

@@ -16,7 +16,7 @@ Machteld's root Job Object and its own kill-on-close job before user code runs.
 ```tcl
 run ?-timeout duration? ?-mem size? ?-cpu duration? ?-dir path? \
     ?-env dict? ?-arg0 word? ?-stdin bytes? ?-onout script? \
-    ?-onerr script? ?-inherit? ?--? command ?arg ...?
+    ?-onerr script? ?-inherit? ?-breakaway deny|allow? ?--? command ?arg ...?
 ```
 
 Use `--` when `command` or one of its arguments could be read as an option.
@@ -50,6 +50,11 @@ Use `--` when `command` or one of its arguments could be read as an option.
   at EOF is delivered once, with the same validation and limit.
 - `-inherit` connects the child directly to the host's standard handles and
   disables captured output. It cannot be combined with callbacks or `-stdin`.
+- `-breakaway allow` lets the program, and what it starts, start processes that
+  leave the job: a Machteld program can then `detach`, and a build tool can leave
+  its server behind. Only a process that asks Windows for it leaves
+  (`CREATE_BREAKAWAY_FROM_JOB`). It is no longer waited for, limited or ended
+  here. The default, `deny`, keeps every process in the job.
 
 ## Results
 

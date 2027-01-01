@@ -23,7 +23,7 @@ pty close token
 
 ## Arguments and options
 
-`spawn` accepts `-arg0`, `-cpu`, `-dir`, `-env`, and `-mem`. `read` polls by
+`spawn` accepts `-arg0`, `-breakaway`, `-cpu`, `-dir`, `-env`, and `-mem`. `read` polls by
 default and accepts `-timeout`. `expect` defaults to `10s` and accepts
 `-timeout`. The pseudoconsole size is currently fixed at 80 by 25 cells.
 
@@ -80,8 +80,8 @@ Use `child start -channels` for binary data or a strictly decoded protocol.
 
 #### Synopsis
 
-`pty spawn ?-arg0 word? ?-cpu d? ?-dir path? ?-env dict? ?-mem size? ?--?
-command ?arg ...?`
+`pty spawn ?-arg0 word? ?-breakaway deny|allow? ?-cpu d? ?-dir path? ?-env dict?
+?-mem size? ?--? command ?arg ...?`
 
 #### Arguments and options
 

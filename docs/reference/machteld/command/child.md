@@ -28,7 +28,8 @@ child close token
 
 Launch options are `-timeout`, `-mem`, `-cpu`, `-dir`, `-env`, `-arg0`,
 `-stdin`, `-channels`, `-onexit commandPrefix`, `-console default|none`,
-and `-window default|visible|hidden|normal`. The start-time `-timeout` is an
+`-window default|visible|hidden|normal`, and `-breakaway deny|allow`. The
+start-time `-timeout` is an
 autonomous lifetime deadline. `-channels` exposes all three pipes. `-channels`
 and `-stdin` are mutually exclusive. Observation timeout belongs only to
 `child wait`.
@@ -97,7 +98,8 @@ timeout, and close do not roll back side effects.
 
 `child start ?-timeout d? ?-mem size? ?-cpu d? ?-dir path? ?-env dict?
 ?-arg0 word? ?-stdin bytes? ?-channels? ?-console default|none?
-?-window default|visible|hidden|normal? ?-onexit commandPrefix? ?--? command ?arg ...?`
+?-window default|visible|hidden|normal? ?-breakaway deny|allow? ?-onexit commandPrefix?
+?--? command ?arg ...?`
 
 #### Arguments and options
 
@@ -130,6 +132,10 @@ a helper that should start with its first window hidden. The default,
 settings work with either console setting. Windows passes the request to the
 launched process. The application controls later window changes and the
 initial state of processes it launches itself.
+
+`-breakaway allow` lets the program, and what it starts, start processes that
+leave the job, as for `run`. Such a process no longer belongs to this child:
+`wait`, `kill` and `close` do not see it. The default is `deny`.
 
 With `-onexit`, the owning interpreter's event loop invokes
 `{*}$commandPrefix $token $result` once when the whole job exits and native

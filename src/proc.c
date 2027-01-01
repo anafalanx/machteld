@@ -310,12 +310,13 @@ typedef struct {
     const char        *dir;
     Tcl_Obj           *stdin_obj;  /* the -stdin value; NULL => child stdin is the null device */
     Tcl_Obj           *env_obj;    /* the -env {K V ...} list, or NULL to inherit */
-    void              *env_block;  /* built UTF-16 env block (borrowed; the command owns the buffer) */
+    wchar_t           *env_block;  /* built UTF-16 env block (borrowed; the command owns the buffer) */
     Tcl_Obj           *onout;      /* -onout prefix: each stdout line appended + evaluated (run only) */
     Tcl_Obj           *onerr;      /* -onerr prefix: each stderr line appended + evaluated (run only) */
     Tcl_Obj           *onexit;
     wj_window_mode     window;
     int                no_console; /* -console none: start without a Windows console */
+    int                breakaway;  /* -breakaway allow: it may start processes that leave our jobs */
     int                channels;   /* -channels: hand the pipes over as Tcl channels */
     int                inherit;    /* -inherit: the child gets OUR stdio, not pipes */
     const char        *arg0;       /* -arg0: what the child reads as argv[0], if not its own path */
@@ -336,7 +337,8 @@ enum {
     OPT_INHERIT  = 1u << 10,
     OPT_CONSOLE  = 1u << 11,
     OPT_WINDOW   = 1u << 12,
-    OPT_ONEXIT   = 1u << 13
+    OPT_ONEXIT   = 1u << 13,
+    OPT_BREAKAWAY = 1u << 14
 };
 
 /* The domain names the public command, not the internal helper. */
@@ -565,6 +567,7 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
     o->onexit = NULL;
     o->channels = 0;
     o->no_console = 0;
+    o->breakaway = 0;
     o->window = WJ_WINDOW_DEFAULT;
     /* Initialize every field because this structure lives on the stack. */
     o->inherit = 0;
@@ -635,6 +638,11 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
             if (has_nul || (strcmp(v, "default") != 0 && strcmp(v, "none") != 0))
                 return mt_error(interp, dom, "badvalue", "-console expects default or none");
             o->no_console = strcmp(v, "none") == 0;
+        } else if (strcmp(a, "-breakaway") == 0) {
+            if (!(allowed & OPT_BREAKAWAY)) return mt_error(interp, dom, "usage", "option is not supported by this command");
+            if (has_nul || (strcmp(v, "deny") != 0 && strcmp(v, "allow") != 0))
+                return mt_error(interp, dom, "badvalue", "-breakaway expects deny or allow");
+            o->breakaway = strcmp(v, "allow") == 0;
         } else if (strcmp(a, "-window") == 0) {
             if (!(allowed & OPT_WINDOW)) return mt_error(interp, dom, "usage", "option is not supported by this command");
             if (!has_nul && strcmp(v, "default") == 0) o->window = WJ_WINDOW_DEFAULT;
@@ -744,7 +752,7 @@ static DWORD WINAPI child_monitor_thread(LPVOID arg) {
                 query_failed = 1;
                 direct_done = 1;
                 InterlockedExchange(&c->killed, 1);
-                if (wj_job_terminate(c->job, 1) != 0) wj_job_close(c->job);
+                wj_job_terminate(c->job, 1);
             }
         }
 
@@ -754,7 +762,7 @@ static DWORD WINAPI child_monitor_thread(LPVOID arg) {
             InterlockedExchange(&c->monitor_failed, 1);
             query_failed = 1;
             InterlockedExchange(&c->killed, 1);
-            if (wj_job_terminate(c->job, 1) != 0) wj_job_close(c->job);
+            wj_job_terminate(c->job, 1);
         }
 
         int io_done = handle_signaled(c->tIn);
@@ -766,11 +774,7 @@ static DWORD WINAPI child_monitor_thread(LPVOID arg) {
         if (c->deadline != 0 && now >= c->deadline) {
             InterlockedExchange(&c->timeout, 1);
             InterlockedExchange(&c->killed, 1);
-            if (wj_job_terminate(c->job, 1) != 0) {
-                InterlockedExchange(&c->monitor_failed, 1);
-                query_failed = 1;
-                wj_job_close(c->job); /* KILL_ON_JOB_CLOSE fallback */
-            }
+            wj_job_terminate(c->job, 1);
             c->deadline = 0;
         }
         Sleep(5);
@@ -781,6 +785,24 @@ static DWORD WINAPI child_monitor_thread(LPVOID arg) {
         Tcl_ThreadAlert(c->owner);
     }
     return 0;
+}
+
+/* The job for one command, with its caps, and the list of jobs its processes are
+ * born into. The root comes first, then the narrower per-command job: the
+ * required nesting order. The root lets nothing leave, ever. So a child that may
+ * let something leave is in its own job only, which ends with us just the same. */
+static wj_job *command_job(proc_ctx *ctx, run_opts *o, void *list[2], int *count, const char **err) {
+    wj_job *job = wj_job_new(err);
+    if (job == NULL) return NULL;
+    if (wj_job_set_limits(job, o->mem, o->cpu_100ns, err) != 0 ||
+        (o->breakaway && wj_job_allow_breakaway(job, err) != 0)) {
+        wj_job_free(job);
+        return NULL;
+    }
+    *count = 0;
+    if (!o->breakaway) list[(*count)++] = wj_job_handle(ctx->root);
+    list[(*count)++] = wj_job_handle(job);
+    return job;
 }
 
 static child_t *child_launch(proc_ctx *ctx, run_opts *o, int cargc, const char **cargv,
@@ -838,21 +860,12 @@ static child_t *child_launch(proc_ctx *ctx, run_opts *o, int cargc, const char *
         }
     }
 
-    c->job = wj_job_new(1, err);
+    wj_start start = { .exe = exe, .argc = cargc, .dir = o->dir, .env = o->env_block,
+                       .no_console = o->no_console, .window = o->window };
+    void *jobs[2];
+    c->job = command_job(ctx, o, jobs, &start.njobs, err);
     if (c->job == NULL) goto fail;
-    if (o->mem || o->cpu_100ns) {
-        wj_limits lim = { 0 };
-        lim.process_memory_bytes = o->mem;
-        lim.process_cpu_100ns = o->cpu_100ns;
-        if (wj_job_set_limits(c->job, &lim, err) != 0) goto fail;
-    }
-
-    /* Root first, then the narrower per-command job, is the required nesting
-     * order for PROC_THREAD_ATTRIBUTE_JOB_LIST. */
-    void *jobh[2];
-    jobh[0] = wj_job_handle(ctx->root);
-    jobh[1] = wj_job_handle(c->job);
-    int njobs = 2;
+    start.jobs = jobs;
     wj_stdio io;
     if (o->inherit) {
         io = (wj_stdio){ c->inherit_in, c->inherit_out, c->inherit_err };
@@ -865,10 +878,10 @@ static child_t *child_launch(proc_ctx *ctx, run_opts *o, int cargc, const char *
     const int owns_argv = o->arg0 != NULL;
     const char **largv = argv_with_arg0(o, cargc, cargv, err);
     if (largv == NULL) goto fail;
-    wj_launch_mode mode = o->no_console ? WJ_NO_CONSOLE : WJ_SUPERVISED;
     c->window = o->window;
-    int lrc = wj_launch(exe, cargc, largv, o->dir, jobh, njobs, &io,
-                        mode, o->window, o->env_block, &c->pid, &c->proc, err);
+    start.argv = largv;
+    start.io = &io;
+    int lrc = wj_launch(&start, &c->pid, &c->proc, err);
     if (owns_argv) free((void *)largv);
     if (lrc != 0) goto fail;
     if (o->timeout_ms >= 0) c->deadline = GetTickCount64() + (ULONGLONG)o->timeout_ms;
@@ -943,7 +956,7 @@ fail:
     /* No failure path follows a successful CreateThread for the monitor. */
     if (c->notification != NULL) Tcl_Free(c->notification);
     if (c->onexit != NULL) Tcl_DecrRefCount(c->onexit);
-    if (c->proc && c->job) (void)wj_job_terminate(c->job, 1);
+    if (c->proc && c->job) wj_job_terminate(c->job, 1);
     if (outW) CloseHandle(outW);
     if (errW) CloseHandle(errW);
     if (nul) CloseHandle(nul);
@@ -1151,7 +1164,7 @@ static void child_free(child_t *c) {
         }
     }
     if (!c->reaped) {
-        if (c->job && wj_job_terminate(c->job, 1) != 0) wj_job_close(c->job);
+        if (c->job) wj_job_terminate(c->job, 1);
         const char *e = NULL;
         if (child_reap(c, WJ_INFINITE, &e) != 0 && !c->reaped) {
             /* A live monitor or I/O thread still owns c. Leak on this exceptional
@@ -1351,7 +1364,7 @@ static int child_pump(Tcl_Interp *interp, child_t *c, run_opts *o) {
     }
 
     if (rc != TCL_OK) {
-        if (wj_job_terminate(c->job, 1) != 0) wj_job_close(c->job);
+        wj_job_terminate(c->job, 1);
         InterlockedExchange(&c->killed, 1);
     }
     if (rc == TCL_OK) {
@@ -1373,7 +1386,7 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
     proc_ctx *ctx = (proc_ctx *)cd;
     run_opts o;
     unsigned allowed = OPT_TIMEOUT | OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 |
-                       OPT_STDIN | OPT_ENV | OPT_ONOUT | OPT_ONERR | OPT_INHERIT;
+                       OPT_STDIN | OPT_ENV | OPT_ONOUT | OPT_ONERR | OPT_INHERIT | OPT_BREAKAWAY;
     if (parse_opts(interp, "RUN", objc, objv, 1, allowed, &o) != TCL_OK) return TCL_ERROR;
     /* Inherit and capture are exclusive, for the reason channels and capture
      * are: there is no pipe of ours to read, so a callback could never fire and
@@ -1436,7 +1449,8 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     if (idx == START) {
         run_opts o;
         unsigned allowed = OPT_TIMEOUT | OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 |
-                           OPT_STDIN | OPT_ENV | OPT_CHANNELS | OPT_CONSOLE | OPT_WINDOW | OPT_ONEXIT;
+                           OPT_STDIN | OPT_ENV | OPT_CHANNELS | OPT_CONSOLE | OPT_WINDOW | OPT_ONEXIT |
+                           OPT_BREAKAWAY;
         if (parse_opts(interp, "CHILD", objc, objv, 2, allowed, &o) != TCL_OK) return TCL_ERROR;
         if (o.channels && o.stdin_obj != NULL) {
             return mt_error(interp, "CHILD", "usage",
@@ -1582,8 +1596,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
             code = (unsigned)v;
         }
         if (!c->reaped) {
-            if (wj_job_terminate(c->job, code) != 0)
-                return mt_error(interp, "CHILD", "oserror", "cannot terminate child job");
+            wj_job_terminate(c->job, code);
             InterlockedExchange(&c->killed, 1);
         }
         return TCL_OK;
@@ -1715,8 +1728,8 @@ static int WaitCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
 
 /* ---- ::machteld::detach ------------------------------------------------ */
 
-/* Launch a fire-and-forget daemon with NUL stdio. Breakaway is strict: failure
- * is reported rather than returning a PID for a process still tied to us. */
+/* Launch a fire-and-forget daemon with NUL stdio, in no job of ours and on a
+ * console of its own. When it could not outlive us, nothing is started. */
 static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     run_opts o;
@@ -1746,8 +1759,9 @@ static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
     const int owns_argv = o.arg0 != NULL;
     const char **dargv = argv_with_arg0(&o, cargc, cargv, &err);
     if (dargv == NULL) { mt_error(interp, "DETACH", "oserror", err); goto cleanup; }
-    int drc = wj_launch(exe, cargc, dargv, o.dir, NULL, 0, &io,
-                        WJ_BREAKAWAY, WJ_WINDOW_DEFAULT, o.env_block, &pid, &proch, &err);
+    const wj_start start = { .exe = exe, .argc = cargc, .argv = dargv, .dir = o.dir,
+                             .env = o.env_block, .io = &io };
+    int drc = wj_launch(&start, &pid, &proch, &err);
     if (owns_argv) free((void *)dargv);
     if (drc != 0) {
         mt_error(interp, "DETACH", "launch", err);
@@ -1902,7 +1916,6 @@ static DWORD WINAPI pty_drain_thread(LPVOID arg) {
 }
 
 static int pty_free(proc_ctx *ctx, pty_t *p) {
-    int failed = 0;
     /* Drain concurrently while closing the pseudo-console so its final output
      * cannot block console-host teardown. */
     HANDLE drain = NULL;
@@ -1912,10 +1925,7 @@ static int pty_free(proc_ctx *ctx, pty_t *p) {
     }
     pty_t **pp = &ctx->ptys;
     while (*pp) { if (*pp == p) { *pp = p->next; break; } pp = &(*pp)->next; }
-    if (p->job && wj_job_terminate(p->job, 1) != 0) {
-        wj_job_close(p->job);
-        failed = 1;
-    }
+    if (p->job) wj_job_terminate(p->job, 1);
     if (p->inW) { CloseHandle(p->inW); p->inW = NULL; }
     if (p->hpc) { ClosePseudoConsole(p->hpc); p->hpc = NULL; }
     if (drain) {
@@ -1935,7 +1945,7 @@ static int pty_free(proc_ctx *ctx, pty_t *p) {
     if (p->job) wj_job_free(p->job);
     pty_output_free(p);
     free(p);
-    return failed ? -1 : 0;
+    return 0;
 }
 
 /* *code as in child_launch: `notfound` for an unresolvable program, `launch`
@@ -1970,23 +1980,16 @@ static pty_t *pty_spawn(proc_ctx *ctx, run_opts *o, int cargc, const char **carg
     CloseHandle(inR);  inR = NULL;
     CloseHandle(outW); outW = NULL;
 
-    job = wj_job_new(1, err);
+    wj_start start = { .exe = exe, .argc = cargc, .argv = pargv, .dir = o->dir, .env = o->env_block,
+                       .pseudoconsole = hpc };
+    void *jobs[2];
+    job = command_job(ctx, o, jobs, &start.njobs, err);
     if (job == NULL) goto done;
-    if (o->mem || o->cpu_100ns) {
-        wj_limits lim = { 0 };
-        lim.process_memory_bytes = o->mem; lim.process_cpu_100ns = o->cpu_100ns;
-        if (wj_job_set_limits(job, &lim, err) != 0) goto done;
-    }
-
-    void *jobh[2];
-    jobh[0] = wj_job_handle(ctx->root);
-    jobh[1] = wj_job_handle(job);
-    int njobs = 2;
+    start.jobs = jobs;
 
     result = (pty_t *)calloc(1, sizeof(*result));
     if (result == NULL) { *err = "out of memory"; goto done; }
-    if (wj_launch_pty(exe, cargc, pargv, o->dir, jobh, njobs, hpc,
-                      o->env_block, &pid, &proc, err) != 0) goto done;
+    if (wj_launch(&start, &pid, &proc, err) != 0) goto done;
 
     result->hpc = hpc; result->job = job; result->proc = proc;
     result->pid = pid; result->inW = inW; result->outR = outR;
@@ -2000,7 +2003,7 @@ done:
     if (inR) CloseHandle(inR);
     if (outW) CloseHandle(outW);
     if (result == NULL) { /* failure: unwind what we made */
-        if (proc && job) (void)wj_job_terminate(job, 1);
+        if (proc && job) wj_job_terminate(job, 1);
         if (proc) wj_proc_close(proc);
         if (inW) CloseHandle(inW);
         if (outR) CloseHandle(outR);
@@ -2028,7 +2031,7 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 
     if (idx == SPAWN) {
         run_opts o;
-        unsigned allowed = OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 | OPT_ENV;
+        unsigned allowed = OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 | OPT_ENV | OPT_BREAKAWAY;
         if (parse_opts(interp, "PTY", objc, objv, 2, allowed, &o) != TCL_OK) return TCL_ERROR;
         int cargc = 0;
         if (o.cmd_index >= objc)
@@ -2707,7 +2710,7 @@ static void proc_interp_delete(void *cd, Tcl_Interp *interp) {
 int Machteldproc_Init(Tcl_Interp *interp) {
     if (Tcl_GetAssocData(interp, "machteld::proc", NULL) != NULL) return TCL_OK;
     const char *err = NULL;
-    wj_job *root = wj_job_new(1, &err); /* closing the root kills every supervised tree */
+    wj_job *root = wj_job_new(&err); /* closing the root kills every supervised tree */
     if (root == NULL) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj(err ? err : "root job creation failed", -1));
         return TCL_ERROR;

@@ -343,60 +343,102 @@ check "wait -any requires handles" [expr {
 check "wait rejects unknown handle" [expr {
     [errcode_of {wait -any child#999999}] eq {MACHTELD WAIT nohandle}}]
 
-# A detached child either demonstrably escapes a nested launcher's job and
-# writes after that launcher exits, or the nested launch is rejected. Returning
-# a PID for a silently attached process is the forbidden third outcome.
-set marker [file join $WORK daemon.marker]
+# Nothing that a child starts leaves its job, unless the child was started with
+# -breakaway allow. The fixture asks Windows for a process outside its job. Such
+# a process waits for a file that the test makes, so nothing here is a race.
+proc go_path {name} { return [file join $::WORK $name.go] }
+proc go {name} { close [open [go_path $name] w] }
+proc marked_by {name pid} {
+    set path [file join $::WORK $name]
+    go $name
+    return [expr {[wait_for_file $path 20000] && [string trim [slurp $path]] eq $pid}]
+}
+set result [run -timeout 20s -- $FIXTURE leave-job [file join $WORK denied] [go_path denied]]
+check "a process outside the job is refused by default" [expr {
+    [dict get $result status] eq "ok" && [string trim [dict get $result out]] eq "REFUSED:5"}]
+foreach {options breakaway} {{} 0 {-breakaway deny} 0 {-breakaway allow} 1} {
+    set limits [string trim [dict get [run {*}$options -mem 96M -cpu 20s -- $FIXTURE job-limits] out]]
+    check "a job {$options} ends with us, has its caps and says whether it lets go" [expr {
+        $limits eq "kill 1 breakaway $breakaway memory 100663296 cpu 200000000"}]
+}
+foreach {name launch} [list \
+    left-run {run -timeout 20s} \
+    left-child {apply {{args} {
+        set token [child start -timeout 20s {*}$args]
+        try { return [child wait $token] } finally { child close $token }
+    }}}] {
+    set result [{*}$launch -breakaway allow -- $FIXTURE leave-job [file join $WORK $name] [go_path $name]]
+    set left {}
+    regexp {^LEFT:([0-9]+)} [dict get $result out] -> left
+    check "with -breakaway allow a process leaves, and nobody waits for it ($name)" [expr {
+        [dict get $result status] eq "ok" && $left ne {} && ![catch {mtps info $left}]}]
+    check "what left works on after its job is gone ($name)" [marked_by $name $left]
+}
+check "-breakaway takes deny or allow" [expr {
+    [errcode_of {run -breakaway yes -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue} &&
+    [errcode_of {child start -breakaway 1 -- $FIXTURE ok x}] eq {MACHTELD CHILD badvalue} &&
+    [errcode_of {detach -breakaway allow -- $FIXTURE ok x}] eq {MACHTELD DETACH usage}}]
+
+# detach inside a program that Machteld started: refused with the reason while
+# that program may let nothing go, and a program of its own once it may.
 set launcher [file join $WORK detach-launcher.tcl]
 set channel [open $launcher w]
-puts $channel {package require machteld}
-puts $channel {
-    if {[catch {
-        detach -- [lindex $argv 0] daemon-marker [lindex $argv 1] 800
-    } result options]} {
-        puts "DETACH-DENIED:[dict get $options -errorcode]"
+puts $channel {package require machteld
+    lassign $argv fixture marker go
+    if {[catch {detach -- $fixture await-marker $marker $go} result options]} {
+        puts [list denied [dict get $options -errorcode] $result]
         exit 3
     }
-    puts "DETACH-OK:$result"
+    puts [list ok $result]
 }
 close $channel
-set started [clock milliseconds]
-set outer [run -- $MT $launcher $FIXTURE $marker]
-set launcher_elapsed [expr {[clock milliseconds] - $started}]
-if {[dict get $outer status] eq "ok"} {
-    set output [string trim [dict get $outer out]]
-    set successful [regexp {^DETACH-OK:([0-9]+)$} $output _ daemon_pid]
-    check "nested detach success is explicitly reported" $successful
-    check "detach returns before daemon work" [expr {$launcher_elapsed < 700 && ![file exists $marker]}]
-    check "detached daemon outlives launcher" [wait_for_file $marker]
-    check "detached marker identifies returned PID" [expr {
-        $successful && [file exists $marker] && [string trim [slurp $marker]] eq $daemon_pid}]
-} else {
-    set output [string trim [dict get $outer out]]
-    check "breakaway denial is reported, not silently attached" [expr {
-        [dict get $outer status] eq "error" &&
-        $output eq {DETACH-DENIED:MACHTELD DETACH launch} &&
-        ![file exists $marker]}]
-}
+set outer [run -timeout 30s -- $MT $launcher $FIXTURE [file join $WORK shut] [go_path shut]]
+set answer [string trim [dict get $outer out]]
+check "detach in a closed job is refused and names the way to allow it" [expr {
+    [dict get $outer exit] == 3 && [lrange $answer 0 1] eq {denied {MACHTELD DETACH launch}} &&
+    [string match {*-breakaway allow*} [lindex $answer 2]]}]
+go shut
+after 300
+check "a refused detach starts nothing" [expr {![file exists [file join $WORK shut]]}]
+set outer [run -timeout 30s -breakaway allow -- $MT $launcher $FIXTURE [file join $WORK open] [go_path open]]
+lassign [string trim [dict get $outer out]] answer daemon
+check "detach works in a program started with -breakaway allow" [expr {
+    [dict get $outer status] eq "ok" && $answer eq "ok" && ![catch {mtps info $daemon}]}]
+check "the detached program outlives the one that started it" [marked_by open $daemon]
 
-# A direct detach has the same strict contract. Some managed/agent hosts are inside
-# an outer job that forbids breakaway; success must be demonstrated, and denial
-# must be the exact launch error with no user code silently started attached.
-set marker [file join $WORK direct-daemon.marker]
-if {[catch {
-    detach -- $FIXTURE daemon-marker $marker 250
-} daemon_pid options]} {
-    check "direct breakaway denial is exact" [expr {
+# The same from here. The job around this test may itself let nothing go; then
+# the refusal has to be exact.
+if {[catch {detach -- $FIXTURE await-marker [file join $WORK direct] [go_path direct]} daemon options]} {
+    check "a direct detach that is denied says so" [expr {
         [dict get $options -errorcode] eq {MACHTELD DETACH launch}}]
-    after 500
-    check "directly denied detach never runs user code" [expr {![file exists $marker]}]
 } else {
-    check "detach success returns a PID" [string is integer -strict $daemon_pid]
-    check "detached process performs delayed work" [wait_for_file $marker]
-    check "detach PID matches daemon marker" [expr {
-        [file exists $marker] && [string trim [slurp $marker]] eq $daemon_pid}]
+    check "a direct detach returns the PID of a program that runs" [marked_by direct $daemon]
 }
 
+# A detached program shares nothing with the terminal of the one that started
+# it: it has a console of its own, without a window, and goes on when the
+# terminal is closed. Ending the pseudo-console is closing that terminal.
+set launcher [file join $WORK detach-terminal.tcl]
+set channel [open $launcher w]
+puts $channel {package require machteld
+    lassign $argv fixture report go started
+    set pid [detach -- $fixture console-marker $report $go]
+    set channel [open $started w]
+    puts $channel $pid
+    close $channel
+    after 60000
+}
+close $channel
+set report [file join $WORK terminal]
+set started [file join $WORK terminal.started]
+set terminal [pty spawn -breakaway allow -- $MT $launcher $FIXTURE $report [go_path terminal] $started]
+try { set launched [wait_for_file $started 20000] } finally { pty close $terminal }
+go terminal
+check "a detached program goes on after its terminal is closed" [expr {
+    $launched && [wait_for_file $report 20000]}]
+set state [expr {[file exists $report] ? [slurp $report] : {codepage 0 window 1 shared 0}}]
+check "a detached program has a console of its own without a window" [expr {
+    [dict get $state codepage] > 0 && ![dict get $state window] && [dict get $state shared] == 1}]
 # Interactive send/read semantics get their own terminal lane below. The
 # default/headless lane checks lifecycle plus the redirected-parent binding
 # gate, which needs no console at all.
