@@ -159,10 +159,11 @@ lifetime boundary.
 
 ## Saving files and coordinating writers
 
-For a settings file, `publish bytes $path $value` stages and replaces the
-file in one operation. For larger output, write and close a temporary file
-beside the target, then call `publish file $path $staged`. Applications that
-perform a read-modify-write operation can also coordinate across processes.
+For a settings file, `publish bytes $path $value` replaces the file in one
+step: no reader finds it missing or half written, and a crash leaves the old or
+the new version. For larger output, write and close a temporary file on the same
+volume, then call `publish file $path $staged`. Applications that perform a
+read-modify-write operation can also coordinate across processes.
 
 ```tcl
 set token [lock try [file join $directory settings.lock]]

@@ -2,7 +2,7 @@
 id: machteld/command/publish
 type: command
 title: publish
-summary: Atomically create or replace a Windows file with a prepared file or a Tcl value.
+summary: Create or replace a file in one step, so that no reader finds it missing or half written.
 commands: publish, publish file, publish bytes
 ---
 
@@ -17,52 +17,53 @@ publish bytes path value ?-flush?
 
 ## Arguments and options
 
-`path` is the destination. Both subcommands require an existing parent
-directory on the native Windows filesystem. An existing destination must be
-a regular file. Close the prepared file before publishing it. Keep other
-writers away from that file until the operation returns.
+`path` is the file to create or replace. Its folder must exist. An existing
+`path` must be an ordinary file: a folder, a device or a symbolic link is
+refused, and so is a file marked read-only.
 
-With `-flush`, Machteld reopens the published file, checks its identity and
-asks Windows to flush its buffered data to storage. A successful call returns
-after Windows acknowledges that request. Another publisher may subsequently
-replace the file. The storage device determines persistence across power loss.
+`-flush` puts the new bytes on the disk before the old file goes, and then the
+change of name as well. Without it Windows writes both in its own time.
 
 ## Results
 
-Returns the destination path as supplied. A successful first publication
-creates it. A successful replacement switches the destination name to the
-completed file in one Windows operation. Concurrent successful publishers can
-replace each other's results.
+Returns `path` as supplied. The new file takes the name in one rename. Before it
+every reader sees the old file, after it the new one, and at no moment is the
+name absent. A program or a PC that stops halfway leaves the old file or the new
+one, whole. Of two programs that publish to one path at the same time, the last
+one wins.
+
+The new file keeps what belonged to the name: the access rights, the creation
+time, and the hidden, system, not-indexed, compressed and "keep on this device"
+attributes. The owner is the user who publishes. Alternate data streams are not
+kept, and other hard links to the old file keep the old content.
 
 ## Errors
 
-`{MACHTELD PUBLISH usage}` reports an unknown subcommand or wrong argument
-count. `{MACHTELD PUBLISH badvalue}` reports invalid paths, a missing or
-unsuitable staged file, or a source and destination referring to the same
-file. `{MACHTELD PUBLISH oserror}` reports a write, close, access, or Windows
-publication error.
+| Code | Meaning |
+| --- | --- |
+| `PUBLISH usage` | Wrong arguments or an unknown option. |
+| `PUBLISH badvalue` | `path` or `stagedFile` is no path of a Windows file, is not an ordinary file, or both are the same file. The staged file is on another volume. `path` is encrypted and the staged file is not. |
+| `PUBLISH notfound` | The folder of `path` or the staged file does not exist. |
+| `PUBLISH denied` | Windows gives no right to replace the file or to add one to its folder, or the file is marked read-only. |
+| `PUBLISH busy` | Another program has the file open and does not let it be replaced, or still writes the staged file. |
+| `PUBLISH unconfirmed` | Only with `-flush`: the new file is in place, and Windows could not confirm that the change of name is on the disk. |
+| `PUBLISH oserror` | Any other answer of Windows, for instance a full disk. |
 
-`{MACHTELD PUBLISH unconfirmed}` means the switch succeeded and the flush
-could not be confirmed. The diagnostic includes the Windows error number.
-A competing replacement can cause this outcome. Check the destination
-before retrying. The staged name was consumed by the publication.
-
-A failure before the switch preserves an existing destination. If Windows
-partially completes a replacement, Machteld checks both names against the
-original file's identity. When the original can only be found at the backup
-name, the diagnostic gives that recovery path. Keep it to recover the prior
-bytes. If neither name can be verified, the diagnostic reports that uncertainty.
-Cleanup of a recovery backup after successful publication is best effort.
-
-Windows can temporarily refuse to remove the replaced file (error 1175).
-Machteld retries up to three times, after 10, 20 and 40 milliseconds, when
-both inputs still have their original identities, sizes and modification
-times, both parent directories match, and the backup reservation is gone.
+The message names the file and gives Windows' own reason. After every code but
+`unconfirmed` the old file is untouched. A staged file is still there as well,
+with possibly the access rights and attributes of `path` already on it.
 
 ## Lifetime and timeouts
 
-The call is synchronous and has no deadline. For large streamed data, write
-and close a staged file on the destination volume, then use `publish file`.
+The call is synchronous. A file in use is asked for again during half a second,
+because a virus scanner or a reader usually lets go within moments. Then the
+call fails with `busy`.
+
+`publish bytes` writes beside `path`, in a file named `.machteld-save-*.tmp`.
+Windows itself removes that file when the program ends before the rename,
+however it ends. Two cases can leave it behind: a PC that loses power, and a
+program that is ended in the instant between taking the delete mark off and the
+rename.
 
 ## Examples
 
@@ -75,9 +76,24 @@ publish file [file join $directory report.csv] $completedReport
 
 ## Constraints
 
-The namespace switch makes each completed file visible as a unit. Power-loss
-durability depends on Windows, the filesystem and the storage device. An open
-destination handle that denies replacement can prevent publication.
+A program that has `path` open decides whether it can be replaced. Programs that
+share their file for deletion do not stand in the way: they go on reading the
+old file, and everyone who opens the name afterwards gets the new one. Tcl's own
+channels do not share it, so close them first. An executable that is running
+cannot be replaced either.
+
+While the rename is under way, some milliseconds, Windows can refuse a program
+that opens `path` without sharing it for deletion. In Tcl that is `permission
+denied`. Open it again. The answer is never `no such file or directory`.
+
+On NTFS the rename follows POSIX rules and is one transaction. A file server and
+a FAT or exFAT volume do not know that form. There the older replacing rename is
+used. It is also one operation, carried out by the server's own filesystem, with
+two differences: any program that has `path` open on any PC makes it `busy`, and
+FAT keeps no journal, so a power failure during the rename can damage the name.
+
+What survives a power failure depends on `-flush`, the filesystem and the
+storage device.
 
 ## Subcommands
 
@@ -90,23 +106,19 @@ destination handle that denies replacement can prevent publication.
 
 #### Arguments and options
 
-`stagedFile` must be a regular native file on the same volume as `path`.
-Both immediate parent directories must be ordinary directories. File
-identity checks reject aliases of the destination.
+`stagedFile` is a finished file on the same volume as `path`. Close it first.
 
 #### Results
 
-Moves the staged file into place and returns `path`. A successful call
-consumes the staged name.
+Moves the staged file to `path` and returns `path`.
 
 #### Errors
 
-Reports `badvalue`, `oserror` or `unconfirmed` as described above.
+As above.
 
 #### Lifetime and timeouts
 
-The caller owns its prepared file before publication and any staged file
-still present after failure.
+The caller owns the staged file until the call succeeds.
 
 #### Examples
 
@@ -114,8 +126,8 @@ still present after failure.
 
 #### Constraints
 
-The operation moves the completed file. Finish generating and validating
-its contents first.
+For large or streamed data, write a staged file and publish that. Finish and
+check its contents first.
 
 #### See also
 
@@ -130,23 +142,22 @@ its contents first.
 
 #### Arguments and options
 
-A Tcl bytearray contributes its exact bytes. Any other Tcl value contributes
-its UTF-8 text. The operation adds no BOM, line ending or terminator. A NUL
-character in text becomes one zero byte.
+A Tcl bytearray contributes its exact bytes. Any other value contributes its
+UTF-8 text, without a BOM, a changed line ending or a terminator. A NUL character
+in text becomes one zero byte.
 
 #### Results
 
-Creates a new temporary file beside `path`, writes and closes it, then
-publishes it. Returns `path`.
+Writes the value and returns `path`. A new file gets the access rights that its
+folder gives.
 
 #### Errors
 
-Reports `badvalue`, `oserror` or `unconfirmed` as described above.
+As above.
 
 #### Lifetime and timeouts
 
-The command owns the temporary file and attempts to remove it on failure. A
-process crash or a filesystem refusal can leave the temporary file on disk.
+Nothing stays behind after a failure.
 
 #### Examples
 
@@ -154,8 +165,8 @@ process crash or a filesystem refusal can leave the temporary file on disk.
 
 #### Constraints
 
-The complete Tcl value is already in memory. For a specific external text
-encoding, pass the bytearray returned by `encoding convertto`.
+The complete value is in memory. For another text encoding, pass the bytearray
+that `encoding convertto` returns.
 
 #### See also
 
@@ -163,4 +174,5 @@ encoding, pass the bytearray returned by `encoding convertto`.
 
 ## See also
 
-`machteld/command/hash`, `machteld/command/store`, `machteld/guide/contract`.
+`machteld/command/lock`, `machteld/command/hash`, `machteld/command/store`,
+`machteld/guide/contract`.

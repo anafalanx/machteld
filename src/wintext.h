@@ -26,4 +26,9 @@ wchar_t *mt_utf8_to_wide(const char *utf8);
  * unpaired surrogate, a zero `count`, or allocation failure. */
 char *mt_wide_to_utf8(const wchar_t *wide, int count);
 
+/* Windows' wording of an error, without the line end it carries. The text is
+ * in the user's language: for a person to read, never for a test to match.
+ * NULL when Windows has none. */
+char *mt_win_reason(unsigned long error);
+
 #endif /* MACHTELD_WINTEXT_H */

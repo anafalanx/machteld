@@ -1,7 +1,13 @@
-# The native driver injects a failed ReplaceFileW and leaves real files at
-# the corresponding NTFS names. All observations use those names after return.
+# What publish leaves behind when a Windows call fails, or when the process
+# ends in the middle. test/fixtures/publish_driver.c runs this script.
+#
+#   fault CALL COUNT ERROR ?SKIP?   the next COUNT such calls fail
+#   die CALL NTH                    the process ends right after the call
+#   calls                           {calls made} milliseconds-slept handles-open
+#
+# The number after posix and classic is how many files were open at the rename.
 proc put {path bytes} {
-    set ch [open $path {WRONLY CREAT EXCL BINARY}]
+    set ch [open $path {WRONLY CREAT TRUNC BINARY}]
     try {puts -nonewline $ch $bytes} finally {close $ch}
 }
 proc content {path} {
@@ -10,64 +16,132 @@ proc content {path} {
     try {return [read $ch]} finally {close $ch}
 }
 proc equal {label got want} {
-    if {$got ne $want} {error "$::mode $label: expected [list $want], got [list $got]"}
+    if {$got ne $want} {error "$label: expected [list $want], got [list $got]"}
     incr ::checks
 }
+proc names {} {
+    lsort [concat [glob -nocomplain -tails -directory $::dir *] \
+        [glob -nocomplain -tails -types hidden -directory $::dir *] [glob -nocomplain -tails -directory $::dir .mach*]]
+}
+# Runs one publication over `old`, with the plan made before it, and compares
+# the error code, the calls, what has the name afterwards and every other name.
+proc expect {label command code wanted content others} {
+    set got [catch {uplevel 1 $command} message options]
+    lassign [calls] made ::slept open
+    if {$got} {set got [lindex [dict get $options -errorcode] 2]} else {set got ok}
+    equal "$label: outcome ($message)" $got $code
+    equal "$label: calls" [string trim $made] $wanted
+    equal "$label: contents" [content $::dest] $content
+    equal "$label: names" [names] [lsort [list dest {*}$others]]
+    equal "$label: open handles" $open 0
+}
+proc again {} {
+    put $::dest old
+    put $::staged new
+    calls
+}
+
+# The second role: end in the middle of a publication.
+if {[llength $argv] > 1} {
+    lassign $argv script path call nth flush
+    die $call $nth
+    ::machteld::PublishBytes $path [string repeat n 100000] {*}$flush
+    exit 3
+}
+
 set checks 0
-set root [file tempdir]
+set script [lindex $argv 0]
+set dir [file tempdir]
+set dest [file join $dir dest]
+set staged [file join $dir staged]
+set bytes {::machteld::PublishBytes $dest new}
+set file {::machteld::Publish $staged $dest}
 try {
-    # mode, calls, error, Win32 error, candidate/destination/backup/aside contents, diagnostic
-    foreach row {
-        {transient        2 0 0    absent candidate  absent  absent  ordinary}
-        {persistent       4 1 1175 candidate prior   absent  absent  ordinary}
-        {restore          1 1 1177 candidate prior   absent  absent  ordinary}
-        {retain           1 1 1177 candidate competitor prior absent backup}
-        {foreign          1 1 1175 candidate prior   foreign absent  ordinary}
-        {inaccessible     1 1 1175 candidate prior   {}      absent  ordinary}
-        {locked           1 1 1175 candidate prior   {}      absent  ordinary}
-        {unknown          1 1 1175 candidate competitor foreign prior unknown}
-        {edit-candidate   1 1 1175 {newer version} prior absent absent changed}
-        {edit-destination 1 1 1175 candidate {newer version} absent absent changed}
-        {swap-candidate   1 1 0    {competing candidate} prior absent candidate badvalue}
-    } {
-        lassign $row mode wantCalls wantError winerror wantSrc wantDst wantBackup wantAside diagnostic
-        set dir [file join $root $mode]
-        file mkdir $dir
-        set src [file join $dir candidate]
-        set dst [file join $dir destination]
-        set aside [file join $dir aside]
-        put $src candidate
-        put $dst prior
-        set candidateID [fixture_id $src]
-        set priorID [fixture_id $dst]
-        begin_case $mode $aside
-        set rc [catch {::machteld::Publish $src $dst} message options]
-        lassign [finish_case] calls backup
-        equal {replacement calls} $calls $wantCalls
-        equal {command status} $rc $wantError
-        if {$rc} {
-            equal {Tcl error domain} [dict get $options -errorcode] \
-                [list MACHTELD PUBLISH [expr {$diagnostic eq "badvalue" ? "badvalue" : "oserror"}]]
-            if {$winerror} {equal {original Windows error} [string match "*Windows error $winerror*" $message] 1}
-        }
-        equal candidate [content $src] $wantSrc
-        equal destination [content $dst] $wantDst
-        equal {candidate or prior moved by another writer} [content $aside] $wantAside
-        equal {marker in the candidate's private test directory} [file normalize [file dirname $backup]] [file normalize $dir]
-        equal {backup bytes} [content $backup] $wantBackup
-        if {$wantDst in {prior {newer version}}} {equal {prior destination ID} [fixture_id $dst] $priorID}
-        if {$wantDst eq "candidate"} {equal {published candidate ID} [fixture_id $dst] $candidateID}
-        if {$wantAside eq "prior"} {equal {prior ID at unrelated name} [fixture_id $aside] $priorID}
-        if {$wantAside eq "candidate"} {equal {candidate ID at unrelated name} [fixture_id $aside] $candidateID}
-        if {$wantBackup ne "absent"} {equal {verified prior ID at backup} [expr {[fixture_id $backup] eq $priorID}] [expr {$wantBackup eq "prior"}]}
-        set pattern .machteld-publish-backup-*
-        set actual [lsort -unique [concat [glob -nocomplain -tails -directory $dir $pattern] \
-            [glob -nocomplain -tails -types hidden -directory $dir $pattern]]]
-        equal {recovery artifacts} $actual [expr {$wantBackup eq "absent" ? {} : [list [file tail $backup]]}]
-        equal {prior backup diagnostic} [string match "*the prior destination remains at *" $message] [expr {$diagnostic eq "backup"}]
-        if {$diagnostic eq "backup"} {equal {exact retained path} [expr {[string first "the prior destination remains at $backup" $message] >= 0}] 1}
-        equal {unverified location diagnostic} [string match "*verify the prior file's location*" $message] [expr {$diagnostic eq "unknown"}]
-        equal {changed input diagnostic} [string match "*input changed*" $message] [expr {$diagnostic eq "changed"}]
+    again
+    expect "bytes" $bytes ok {mark write basics unmark posix:1} new staged
+    again
+    expect "bytes -flush writes the new bytes before the rename" {::machteld::PublishBytes $dest new -flush} ok \
+        {mark write basics flush unmark posix:1 flush} new staged
+    again
+    expect "file" $file ok {basics posix:1} new {}
+    again
+    expect "file -flush" {::machteld::Publish $staged $dest -flush} ok {basics flush posix:1 flush} new {}
+    again
+    expect "create only leaves an existing file" {::machteld::Publish $staged $dest -createonly} exists \
+        {posix:1} old staged
+    file delete $dest
+    expect "create only" {::machteld::Publish $staged $dest -createonly} ok {posix:1} new {}
+    file delete $dest
+    expect "a first publication" $bytes ok {mark write unmark posix:1} new {}
+
+    # A share or a FAT volume does not know the newer rename.
+    foreach error {87 50 1} {
+        again
+        fault posix 9 $error
+        expect "error $error selects the older rename" $file ok {basics posix:1 classic:1} new {}
+        again
+        fault posix 9 $error
+        expect "error $error creates with the older rename" $bytes ok {mark write basics unmark posix:1 classic:1} new staged
     }
-} finally {file delete -force -- $root}
-puts "atomic publication recovery: $checks checks passed"
+    again
+    fault posix 9 87
+    expect "the older rename also leaves an existing file" {::machteld::Publish $staged $dest -createonly} exists \
+        {posix:1 classic:1} old staged
+
+    # In use for a moment, and in use for good. 5 is what Windows says of a
+    # file that is open on a server; this one may be replaced all the same.
+    foreach error {32 5} {
+        again
+        fault posix 3 $error
+        expect "error $error passes" $bytes ok \
+            {mark write basics unmark posix:1 mark sleep unmark posix:1 mark sleep unmark posix:1 mark sleep unmark posix:1} \
+            new staged
+        equal "short waits" $slept 7
+        again
+        fault posix 99 $error
+        expect "error $error stays" $file busy \
+            [string trim "basics [string repeat {posix:1 sleep } 9]posix:1"] old staged
+        equal "half a second in all" $slept 511
+        again
+        fault posix 99 $error
+        expect "error $error stays, and the staging file goes" $bytes busy \
+            [string trim "mark write basics unmark posix:1 mark [string repeat {sleep unmark posix:1 mark } 9]"] old staged
+    }
+
+    # Nothing has happened to the old file when one of these fails.
+    again
+    fault write 1 112
+    expect "a full disk" $bytes oserror {mark write} old staged
+    again
+    fault basics 1 5
+    expect "attributes refused" $bytes denied {mark write basics} old staged
+    again
+    fault flush 1 1117
+    expect "the new bytes did not reach the disk" {::machteld::PublishBytes $dest new -flush} oserror \
+        {mark write basics flush} old staged
+    again
+    fault flush 1 1117
+    expect "the staged bytes did not reach the disk" {::machteld::Publish $staged $dest -flush} oserror \
+        {basics flush} old staged
+    again
+    fault flush 1 1117 1
+    expect "replaced, but the rename was not confirmed" {::machteld::PublishBytes $dest new -flush} unconfirmed \
+        {mark write basics flush unmark posix:1 flush} new staged
+    again
+    fault encrypted 1 0
+    expect "no clear text in the place of an encrypted file" $file badvalue {} old staged
+
+    # The process ends. Windows closes its handles, and with the last one goes
+    # a file that carries the delete mark.
+    file delete $staged
+    foreach {call nth flush contents} {mark 1 {} old  write 1 {} old  basics 1 {} old  flush 1 -flush old
+                                       posix 1 {} new  flush 2 -flush new} {
+        put $dest old
+        set status [catch {exec [info nameofexecutable] $script $dest $call $nth $flush} message options]
+        equal "the process ended after $call $nth" [lindex [dict get $options -errorcode] 2] 99
+        if {$contents eq "new"} {set contents [string repeat n 100000]}
+        equal "after $call $nth the file is whole" [content $dest] $contents
+        equal "after $call $nth nothing is left" [names] dest
+    }
+} finally {file delete -force -- $dir}
+puts "publication with faults: $checks checks passed"
