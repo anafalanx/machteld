@@ -242,6 +242,7 @@ typedef struct child_s {
     volatile LONG   killed;      /* was tree-killed by machteld (child kill) */
     volatile LONG   timeout;     /* specifically: killed because -timeout elapsed */
     long long       exit_code;
+    Tcl_WideInt     scope;       /* the `scope` whose body started it, 0 when none did */
     struct child_s *next;        /* registry chain */
 } child_t;
 /* Client data shared by the verbs: the root job and live resource registries.
@@ -807,6 +808,17 @@ static void child_discard(child_t *c) {
     free(c);
 }
 
+/* The number of the `scope` whose body runs now, 0 when none does. The Tcl part
+ * keeps track of it (tcl/machteld.tcl); an interpreter without that has none. */
+static Tcl_WideInt running_scope(Tcl_Interp *interp) {
+    Tcl_WideInt number = 0;
+    Tcl_InterpState state = Tcl_SaveInterpState(interp, TCL_OK);
+    if (Tcl_EvalEx(interp, "::machteld::ScopeCurrent", -1, 0) != TCL_OK ||
+        Tcl_GetWideIntFromObj(NULL, Tcl_GetObjResult(interp), &number) != TCL_OK) number = 0;
+    (void)Tcl_RestoreInterpState(interp, state);
+    return number;
+}
+
 /* Launch cargv born-in-job. On success returns the child, supervised and not yet
  * reaped; on failure returns NULL with the error in the interpreter: `notfound`
  * when there is no such program, `launch` for what comes after. `track`
@@ -910,6 +922,7 @@ static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx,
     /* No failure path follows: the supervisor uses c from here on. */
     if (track) {
         snprintf(c->token, sizeof c->token, "child#%lld", next_token());
+        c->scope = running_scope(interp);
         c->next = ctx->children;
         ctx->children = c;
     }
@@ -2549,6 +2562,19 @@ static int TokenNumberCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const
     return TCL_OK;
 }
 
+/* ::machteld::ScopeChildren number: the children that the body of a scope started. */
+static int ScopeChildrenCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    Tcl_WideInt number;
+    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "number"); return TCL_ERROR; }
+    if (Tcl_GetWideIntFromObj(interp, objv[1], &number) != TCL_OK) return TCL_ERROR;
+    Tcl_Obj *tokens = Tcl_NewListObj(0, NULL);
+    for (child_t *c = ((proc_ctx *)cd)->children; c; c = c->next) {
+        if (c->scope == number) Tcl_ListObjAppendElement(interp, tokens, Tcl_NewStringObj(c->token, -1));
+    }
+    Tcl_SetObjResult(interp, tokens);
+    return TCL_OK;
+}
+
 /* ---- registration ------------------------------------------------------ */
 
 /* Shared by interpreter deletion and process exit. Channel ownership remains
@@ -2620,6 +2646,7 @@ int Machteldproc_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::machteld::pty", PtyCmd, ctx, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::watch", WatchCmd, ctx, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::TokenNumber", TokenNumberCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::machteld::ScopeChildren", ScopeChildrenCmd, ctx, NULL);
     Tcl_CreateExitHandler(proc_atexit, ctx);
     Tcl_SetAssocData(interp, "machteld::proc", proc_interp_delete, ctx);
     return TCL_OK;

@@ -441,7 +441,8 @@ Listing neither waits nor consumes handles.
 
 #### Constraints
 
-The order is not a scheduling guarantee.
+The order is not a scheduling guarantee. The workers of a pool are in the list
+too, but they are the pool's: leave them to it.
 
 #### See also
 

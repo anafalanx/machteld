@@ -164,9 +164,10 @@ scope {
 } ;# server and its descendants cannot escape the brace
 ```
 
-`scope` snapshots the child registry, evaluates its body in the caller, closes
-children created inside it on every return/error path, then preserves the body's
-result or error. Scopes nest naturally.
+`scope` evaluates its body in the caller, closes the children that it started and
+the pools that it created on every return/error path, then preserves the body's
+result or error. Scopes nest naturally. What an event handler starts while a body
+waits belongs to the handler.
 
 `detach -- daemon.exe` is the deliberate exception. The new process is in no job
 of Machteld's, has a console of its own, and survives the calling host and its

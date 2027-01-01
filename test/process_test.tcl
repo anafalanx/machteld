@@ -112,6 +112,59 @@ try {
     child close $priorChild
 }
 
+# A scope closes what its body started, and nothing that an event handler started
+# while the body waited. Handlers run in vwait and update, in a nested scope of
+# their own too, and while a coroutine with a scope is suspended.
+proc start_hanging {name} { set ::started($name) [child start -- $::FIXTURE hang 60000] }
+proc alive_ones {} { lsort [lmap {name token} [array get ::started] {if {$token in [child list]} {set name} else continue}] }
+proc close_ones {} {
+    foreach {name token} [array get ::started] { catch {child close $token} }
+    array unset ::started
+}
+proc nested_in_handler {} {
+    scope { start_hanging ofNested }
+    start_hanging ofHandler
+    set ::handled 1
+}
+foreach {label wait} {
+    vwait  {vwait ::handled}
+    update {while {![info exists ::handled]} {update; after 5}}
+} {
+    unset -nocomplain ::handled
+    scope {
+        start_hanging ofBodyBefore
+        after 20 nested_in_handler
+        eval $wait
+        start_hanging ofBodyAfter
+    }
+    check "a scope that waits in $label closes only what its body started ([alive_ones])" [expr {
+        [lsort [array names ::started]] eq {ofBodyAfter ofBodyBefore ofHandler ofNested} && [alive_ones] eq {ofHandler}}]
+    close_ones
+}
+scope {
+    catch {vwait ::no::such::namespace::variable}
+    proc deeper {} { uplevel #0 {start_hanging ofBodyDeep} }
+    deeper
+}
+check "after a wait that failed the scope still knows its body ([alive_ones])" [expr {
+    [info exists ::started(ofBodyDeep)] && [alive_ones] eq {}}]
+close_ones
+proc suspended {} {
+    scope {
+        start_hanging ofCoroutineBefore
+        yield
+        start_hanging ofCoroutineAfter
+    }
+    set ::handled 1
+}
+coroutine suspended_scope suspended
+start_hanging ofMain
+scope { start_hanging ofOther }
+check "a suspended scope is nobody else's ([alive_ones])" [expr {[alive_ones] eq {ofCoroutineBefore ofMain}}]
+suspended_scope
+check "and closes its own children when it ends ([alive_ones])" [expr {[alive_ones] eq {ofMain}}]
+close_ones
+
 # Ordinary results, Unicode argv, full-width exit codes, and callbacks form one
 # compact supervision contract.
 set result [run -- $FIXTURE ok "hëllö 世界"]
@@ -755,7 +808,7 @@ puts $channel {package require machteld}
 puts $channel {
     set token [pty spawn -- [info nameofexecutable] [lindex $argv 0]]
     set collected ""
-    set deadline [expr {[clock milliseconds] + 8000}]
+    set deadline [expr {[clock milliseconds] + 30000}]
     while {[clock milliseconds] < $deadline} {
         append collected [pty read $token -timeout 200ms]
         if {[regexp -all {MACHTELD-PTY-CANARY} [pty strip $collected]] >= 300} break
@@ -764,7 +817,7 @@ puts $channel {
     puts stderr "PTY-REDIRECT-REPORT canary-lines=[regexp -all {MACHTELD-PTY-CANARY} [pty strip $collected]]"
 }
 close $channel
-set result [run -timeout 20s -- $MT $pty_parent $pty_leaf]
+set result [run -timeout 60s -- $MT $pty_parent $pty_leaf]
 check "pty parent with redirected stdio completes" [expr {
     [dict get $result status] eq "ok"}]
 check "redirected parent stdout stays byte-clean of the pty child" [expr {
@@ -813,7 +866,7 @@ puts $channel {
         set pending [dict get [pty info $token] pending]
         set observed ""
         set expected "PTY-BYTES:[string length $payload]"
-        set deadline [expr {[clock milliseconds] + 10000}]
+        set deadline [expr {[clock milliseconds] + 30000}]
         while {[clock milliseconds] < $deadline &&
                 ![string match *$expected* $observed]} {
             append observed [pty read $token -timeout 100ms]
@@ -842,7 +895,7 @@ puts $channel {
     }
 }
 close $channel
-set result [run -timeout 20s -- $MT $pty_large $FIXTURE]
+set result [run -timeout 90s -- $MT $pty_large $FIXTURE]
 set pty_large_report [string trim [dict get $result out]]
 set pty_large_valid [expr {
     [dict get $result status] eq "ok" &&

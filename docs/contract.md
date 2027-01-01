@@ -180,7 +180,7 @@ returns the digest and consumes the token.
 
 The host owns, but does not belong to, its root kill-on-close Job Object. All
 supervised child and PTY trees are born into that root job and a per-command job.
-`scope` closes children born inside its body on every exit path. Nothing leaves
+`scope` closes the children and pools that its body creates on every exit path. Nothing leaves
 these jobs by itself. `run`, `child start` and `pty spawn` with `-breakaway allow`
 start a program that may start others outside them; such a program is in its own
 job only. `detach` joins no job: the new process outlives its caller.

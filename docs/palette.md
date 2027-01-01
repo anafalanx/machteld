@@ -43,7 +43,7 @@ detach -dir C:/service -- daemon.exe
 | `run` | Launch and wait. Captures stdout/stderr by default; `-inherit` gives the child the terminal, `-onout/-onerr` stream lines, and `-stdin` supplies input. Supports `-arg0`, `-cpu`, `-mem`, `-dir`, `-env`, and `-timeout`. |
 | `child` | `start`, `wait`, `kill`, `info`, `list`, and `close` manage supervised process trees. `start -channels` exposes stdin/stdout/stderr channels through `child info`. For an attended GUI, use `start -window normal`, then `present` to check window readiness or request attention. |
 | `wait` | Wait for child or filesystem-watch handles; `-any` returns when the first is ready. |
-| `scope` | Evaluate a Tcl body and close every child born inside it, even when the body errors. |
+| `scope` | Evaluate a Tcl body and close every child and pool that it created, even when the body errors. |
 | `detach` | Launch an independent daemon on a console of its own and return its PID. Where the surrounding job ends its members and lets none leave, it raises `{MACHTELD DETACH launch}`; a Machteld parent allows it with `-breakaway allow`. |
 
 Every supervised process launch is born into the host-owned root Job Object and

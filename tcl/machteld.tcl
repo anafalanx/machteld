@@ -106,25 +106,78 @@ proc ::machteld::manifest {} {
 ::machteld::MetaDefine manifest [dict create kind tcl args {} doc machteld/command/manifest]
 ::machteld::MetaDefine scope [dict create kind tcl args {body} doc machteld/command/scope]
 
-# scope { body }: run body, then close (tree-kill) any children started within
-# it that are still alive at the closing brace -- bounded lifetime by lexical
-# structure. Pure Tcl over the child registry; nests naturally (each scope
-# touches only the children born inside it). Runs the cleanup even if body
-# throws, and re-raises the body's result/error unchanged.
+# scope { body }: run body, then close (tree-kill) the children that it started
+# and the pools that it created -- bounded lifetime by lexical structure. It nests
+# naturally. The cleanup also runs when the body throws, and the body's
+# result or error goes on unchanged.
+#
+# "That it started" means by the body's own commands, however deep they call.
+# While a body waits in the event loop, handlers run that have nothing to do with
+# it: a timer of another part of the program, a pool that replaces a worker. What
+# they start is not the body's. So there is a current scope while a body runs,
+# and none while a command below runs the event loop, which is when Tcl calls
+# handlers. A body in a coroutine can be suspended while other code runs, so a
+# coroutine has a current scope of its own.
+namespace eval ::machteld {
+    variable SCOPE {}         ;# coroutine ({} outside) -> number of its current scope, 0 for none
+    variable SCOPE_LAST 0
+    variable SCOPE_PAUSED {}  ;# what to restore after each running event loop
+    variable EVENT_LOOPS {vwait update tkwait tk_messageBox tk_getOpenFile tk_getSaveFile \
+        tk_chooseDirectory tk_chooseColor tk_popup}
+}
+
+# The scope to which a child belongs that is started now. child start asks.
+# A coroutine without a scope of its own acts for whoever resumed it.
+proc ::machteld::ScopeCurrent {} {
+    variable SCOPE
+    return [dict getdef $SCOPE [info coroutine] [dict getdef $SCOPE {} 0]]
+}
+
+# Set the current scope here, or none of its own when number is empty. Returns
+# what it was.
+proc ::machteld::ScopeSwap {number} {
+    variable SCOPE
+    set here [info coroutine]
+    set before [dict getdef $SCOPE $here {}]
+    if {$number eq {}} { dict unset SCOPE $here } else { dict set SCOPE $here $number }
+    return $before
+}
+
+# Runs before and after each command that runs the event loop.
+proc ::machteld::ScopeEvents {args} {
+    variable SCOPE_PAUSED
+    if {[lindex $args end] eq "enter"} {
+        lappend SCOPE_PAUSED [ScopeSwap 0]
+    } else {
+        ScopeSwap [lindex $SCOPE_PAUSED end]
+        set SCOPE_PAUSED [lrange $SCOPE_PAUSED 0 end-1]
+    }
+}
+
 proc ::machteld::scope {body} {
-    set before [::machteld::child list]
-    catch {uplevel 1 $body} result options
-    foreach c [::machteld::child list] {
-        if {$c ni $before} {
-            catch {::machteld::child close $c}
+    variable SCOPE_LAST
+    variable EVENT_LOOPS
+    variable POOL
+    # Once is enough, but Tk can come later and brings some of them.
+    foreach name $EVENT_LOOPS {
+        if {[info commands ::$name] ne {} &&
+                {{enter leave} ::machteld::ScopeEvents} ni [trace info execution ::$name]} {
+            trace add execution ::$name {enter leave} ::machteld::ScopeEvents
         }
     }
+    set number [incr SCOPE_LAST]
+    set outer [ScopeSwap $number]
+    catch {uplevel 1 $body} result options
+    ScopeSwap $outer
+    dict for {token pool} $POOL {
+        if {[dict get $pool scope] == $number} { catch {PoolClose $token} }
+    }
+    foreach token [ScopeChildren $number] { catch {::machteld::child close $token} }
     # Returning through this procedure consumes one level. Restore that level
     # so the caller receives the same completion it would get from the body.
     dict incr options -level
     return -options $options $result
 }
-
 # Remove ANSI/VT escape sequences from text, so output captured from a
 # pseudo-console (pty read) can be matched or displayed as clean text. Strips CSI
 # (ESC [ ...), OSC (ESC ] ... BEL/ST), and the common two/one-char ESC sequences

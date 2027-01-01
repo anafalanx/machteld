@@ -366,9 +366,38 @@ try {
 check "a pool token is unique in the process, over interpreters and time" [expr {
     [string is integer -strict [lindex $numbers 0]] && $numbers eq [lsort -unique -integer $numbers]}]
 
+# A scope closes the pools that its body created, as a whole: with them go all
+# their workers, also one that replaced another.
 set before [child list]
-scope { pool create -width 3 -- $MT $WORKER }
-check "scope reaps every pool worker" [expr {[child list] eq $before}]
+scope {
+    set inner_pool [pool create -width 3 -- $MT $WORKER]
+    pool submit $inner_pool {{op die} {op echo text after}}
+    pool wait $inner_pool -timeout 30s
+}
+check "scope closes a pool of its body with every worker" [expr {[child list] eq $before}]
+check "a pool closed by its scope is gone, not broken" [expr {
+    [errcode_of {pool info $inner_pool}] eq {MACHTELD POOL nohandle}}]
+
+# A pool from outside keeps its workers, whenever they were started: by a submit
+# in the body, or by the event loop while the body waits for an answer.
+set pool_token [pool create -width 1 -- $MT $WORKER]
+pool submit $pool_token {{op die}}
+pool wait $pool_token -timeout 30s
+foreach {label requests} {
+    "a worker started by submit" {{op echo text inside}}
+    "a worker started by the event loop" {{op die} {op echo text inside}}
+} {
+    scope {
+        pool submit $pool_token $requests
+        pool wait $pool_token -timeout 30s
+    }
+    pool submit $pool_token {{op echo text outside}}
+    set reply [lindex [pool wait $pool_token -timeout 30s] 0]
+    check "a pool from outside a scope goes on after it: $label" [expr {
+        [dict get $reply ok] && [result_of $reply] eq "outside"}]
+}
+pool close $pool_token
+check "the pool from outside ends with its own close" [expr {[child list] eq $before}]
 
 # A GUI/event callback may close a pool while PoolWait is running its event
 # loop. Both a normal deadline and a simultaneously-ready zero timer must

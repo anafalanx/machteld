@@ -10,7 +10,7 @@
 # the missing piece -- stock Tcl has it -- so the entire reason this is a verb is
 # the half Tcl cannot supply: every worker here is born in a job object, dies
 # with its parent, is tree-killed rather than asked to stop, can be capped with
-# -mem, and is reaped by `scope` at the closing brace.
+# -mem, and ends with a pool that `scope` closes at the closing brace.
 #
 # `chan event` does the multiplexing without polling. After each bounded read,
 # the channel is paused through an idle turn before rearming: continuously
@@ -130,7 +130,7 @@ proc ::machteld::PoolCreate {argl} {
     if {![llength $cmd]} { Fail POOL usage "pool create: no command given" }
 
     set tok pool#[TokenNumber]
-    dict set POOL $tok [dict create cmd $cmd launch $launch width $width maxtries $maxtries \
+    dict set POOL $tok [dict create scope [ScopeCurrent] cmd $cmd launch $launch width $width maxtries $maxtries \
         limits $limits pending {} results {} inflight {} workers {} readers {} resumes {} nextid 0 \
         batchbytes 0 resultbytes 0 dead 0 requeued 0 errbuf "" fatal "" fatalcode {} \
         done 1 submitted 0 submitted_once 0 retrieved 1 waiting 0 batchToken {} callback {} notice {}]
@@ -149,9 +149,11 @@ proc ::machteld::PoolSpawn {tok} {
     variable POOL
     set cmd [dict get $POOL $tok cmd]
     set launch [dict get $POOL $tok launch]
-    if {[catch {child start -channels {*}$launch -- {*}$cmd} c]} {
-        Fail POOL launch "pool: cannot start a worker: $c"
-    }
+    # A worker is its pool's and ends with it, whichever scope runs just now.
+    set scope [ScopeSwap 0]
+    set failed [catch {child start -channels {*}$launch -- {*}$cmd} c]
+    ScopeSwap $scope
+    if {$failed} { Fail POOL launch "pool: cannot start a worker: $c" }
     set ci [child info $c]
     set in  [dict get $ci stdin]
     set out [dict get $ci stdout]
