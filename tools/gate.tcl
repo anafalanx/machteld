@@ -238,6 +238,7 @@ proc ::gate::plan {settings} {
                 addLane steps $runtime fast "background jobs" job_test.tcl
                 addLane steps $runtime fast "Tcl scripts and app archives" archive_test.tcl
                 addLane steps $runtime fast "same-application workers and archive replacement" app_launch_test.tcl
+                addLane steps $runtime fast "packages from the executable alone" package_search_test.tcl
                 addLane steps $runtime fast "replacing a copy that runs" replace_running_test.tcl
                 addLane steps $runtime fast "atomic file publication" publish_test.tcl
                 addLane steps $runtime fast "loopback HTTP server" httpd_test.tcl

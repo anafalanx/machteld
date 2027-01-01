@@ -60,8 +60,9 @@ Machteld_ValueBytes(Tcl_Obj *value, Tcl_Size *length, Tcl_DString *scratch)
 #define MACHTELD_PAYLOAD "//zipfs:/app"
 int Machteld_MountImage(int wrapped);
 
-/* Check the payload and take the script libraries from it. Called by each
- * host before Tcl_Init (and therefore before Tk_Init). */
+/* Make the payload the only source of script libraries, packages and
+ * encodings. Called by each host before Tcl_Init (and therefore before
+ * Tk_Init). */
 int Machteld_PreInit(Tcl_Interp *interp);
 
 /* Register the statically-linked native libraries and source the Tcl prelude

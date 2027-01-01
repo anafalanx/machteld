@@ -28,6 +28,19 @@ properties. The option takes no argument.
 
 The program receives the arguments after its name in Tcl's `argv` list. An attached interactive terminal can start a prompt by running the host with no program. For batch work, pass a UTF-8 program file. The first command is a literal `package require machteld`, optionally with a literal version requirement or `-exact`. The host rejects redirected program input, `-` and an explicit `-encoding` option. A direct application controls its own command-line options.
 
+## Where packages come from
+
+Tcl's and Tk's script libraries, packages, modules and encodings come from the
+executable alone, in the main interpreter and in those of `interp create`. The
+variables `TCL_LIBRARY`, `TK_LIBRARY`, `TCLLIBPATH` and `TCL9_0_TM_PATH`, a `lib`
+folder beside the one that holds the executable, and the current folder have no
+effect. A program adds its own folders:
+
+```tcl
+lappend auto_path [file join [file dirname [info script]] lib]
+::tcl::tm::path add [file join [file dirname [info script]] modules]
+```
+
 ## Check an application without running it
 
 `machteld.exe --check TARGET --json` accepts a UTF-8 script, a directory with

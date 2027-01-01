@@ -44,6 +44,41 @@ extern int Machteldclipboard_Init(Tcl_Interp *interp); /* src/clipboard.c */
 extern int Machtelddesktop_Init(Tcl_Interp *interp); /* src/desktop.c */
 extern int Machteldbrowser_Init(Tcl_Interp *interp); /* src/browser.c */
 
+/* Tcl evaluates this before init.tcl in every interpreter it initializes,
+ * also in those of `interp create`. Left alone, Tcl takes its script library
+ * from TCL_LIBRARY and Tk's from TK_LIBRARY, and searches for packages in
+ * TCLLIBPATH, in the module path variables and in ../lib beside the
+ * executable. Another user can often write there, and what is found runs as
+ * part of the program. Everything that ships is in the executable, and a
+ * program that needs more adds the folder itself.
+ *
+ * Tcl calls a tclInit command that exists instead of searching for init.tcl
+ * on its own. auto_path is set before init.tcl runs, because that keeps
+ * TCLLIBPATH out, and again afterwards, because init.tcl adds ../lib.
+ *
+ * tm.tcl is loaded when a module is first looked for, and once more after
+ * auto_reset. Each time it asks where the executable is and which variables
+ * are set. A command in its own namespace answers, so that ../lib is the
+ * embedded one and no variable exists. */
+static const char embedded_libraries[] =
+    "proc tclInit {} {\n"
+    "    rename tclInit {}\n"
+    "    global tcl_library tk_library auto_path\n"
+    "    set tcl_library " MACHTELD_PAYLOAD "/tcl_library\n"
+    "    set tk_library " MACHTELD_PAYLOAD "/tk_library\n"
+    "    set auto_path {}\n"
+    "    uplevel #0 {source $tcl_library/init.tcl}\n"
+    "    set auto_path [list $tcl_library " MACHTELD_PAYLOAD "]\n"
+    "    namespace eval ::tcl::tm {}\n"
+    "    proc ::tcl::tm::info {question args} {\n"
+    "        switch -- $question {\n"
+    "            nameofexecutable {return " MACHTELD_PAYLOAD "/bin/machteld.exe}\n"
+    "            exists {if {[string match env(* [lindex $args 0]]} {return 0}}\n"
+    "        }\n"
+    "        tailcall ::info $question {*}$args\n"
+    "    }\n"
+    "}\n";
+
 static int
 require_payload_file(Tcl_Interp *interp, const char *name, const char *message)
 {
@@ -83,16 +118,16 @@ Machteld_PreInit(Tcl_Interp *interp)
             "embedded machteld prelude is missing or corrupt") != TCL_OK) {
         return TCL_ERROR;
     }
-    if (Tcl_SetVar2Ex(interp, "tcl_library", NULL,
-                Tcl_NewStringObj(MACHTELD_PAYLOAD "/tcl_library", -1),
-                TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) == NULL ||
-            Tcl_SetVar2Ex(interp, "tk_library", NULL,
-                Tcl_NewStringObj(MACHTELD_PAYLOAD "/tk_library", -1),
-                TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) == NULL) {
-        return Machteld_EntryError(interp, "state",
-            "cannot pin embedded Tcl/Tk library paths");
-    }
-    return TCL_OK;
+    (void)Tcl_SetPreInitScript(embedded_libraries);
+
+    /* Tcl has appended the encoding folders beside TCL_LIBRARY and beside the
+     * executable. This list is the process's, not the interpreter's. */
+    Tcl_Obj *encodings = Tcl_NewStringObj(MACHTELD_PAYLOAD "/tcl_library/encoding", -1);
+    Tcl_Obj *search = Tcl_NewListObj(1, &encodings);
+    Tcl_IncrRefCount(search);
+    int status = Tcl_SetEncodingSearchPath(search);
+    Tcl_DecrRefCount(search);
+    return status;
 }
 
 int
