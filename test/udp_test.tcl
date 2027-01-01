@@ -102,6 +102,35 @@ foreach ep {{localhost 0} {::1%abc 0} {::1%4294967296 0} {127.0.0.1 -1} {127.0.0
     catch {::machteld::network::udp open {*}$ep} msg opt
     check endpoint {[dict get $opt -errorcode] eq {MACHTELD UDP badvalue}}
 }
+# A peer that closes its port. Windows hears of it from the peer's PC, and
+# reports that to the next receive of the one who wrote to it.
+proc answer {s} {
+    set ::heard [$s receive]
+    if {$::heard ne {}} {set ::completed yes}
+}
+foreach address {127.0.0.1 ::1} {
+    set rx [listen $address]; set tx [listen $address]
+    try {
+        foreach way {before after} {
+            set gone [listen $address]
+            set to [$gone local]
+            $gone close
+            if {$way eq "before"} {$rx readable answer}
+            deliver $rx $to "nobody is there"
+            # Ample time for the message that the port is closed.
+            after 100
+            if {$way eq "after"} {
+                check closed-port-is-no-error {[$rx receive] eq {}}
+                $rx readable answer
+            }
+            set ::heard {}
+            deliver $tx [$rx local] "still listening"
+            await completed
+            check receiver-survives {[dict get $::heard bytes] eq "still listening" && [$rx readable] eq {answer}}
+            $rx readable {}
+        }
+    } finally {$rx close; $tx close}
+}
 set tx [listen 127.0.0.1]
 try {
     set ::late 0

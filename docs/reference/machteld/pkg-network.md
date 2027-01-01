@@ -51,7 +51,9 @@ include a numeric scope, for example `fe80::1%12`.
   and returns `address`, `port` and a `bytes` bytearray. An empty result
   means the queue is empty. An empty *datagram* still has a sender and a
   `bytes` field. UDP preserves datagram boundaries. Delivery and network
-  arrival order depend on the network.
+  arrival order depend on the network. A peer that has closed its port does not
+  disturb the socket: the message that says so is ignored, as UDP promises no
+  delivery.
 - `$socket readable commandPrefix` calls the prefix with the socket
   command as its final argument when a datagram is ready. It runs through
   the owning Tcl event loop. Receive at least one datagram in the handler
