@@ -12,15 +12,16 @@
 
 /* The calls by the names the script uses. "look" opens the file that has the
  * name, "create" makes the staging file, "reopen" takes the second handle on
- * it. "encrypted" is no call: it makes the next file that is looked at appear
- * encrypted. */
-static const char *const words[] = {"look", "create", "reopen", "mark", "unmark", "rights", "basics", "link",
+ * it, "drop" gives up its first name. "encrypted" is no call: it makes the next
+ * file that is looked at appear encrypted. */
+static const char *const words[] = {"look", "create", "reopen", "mark", "unmark", "drop", "rights", "basics", "link",
                                     "posix", "classic", "flush", "write", "sleep", "encrypted", NULL};
-enum Word {LOOK, CREATE, REOPEN, MARK, UNMARK, RIGHTS, BASICS, LINK,
+enum Word {LOOK, CREATE, REOPEN, MARK, UNMARK, DROP, RIGHTS, BASICS, LINK,
            POSIX, CLASSIC, FLUSH, WRITE, SLEEP, ENCRYPTED, WORDS};
 static struct {int skip, count; DWORD error; int die;} plan[WORDS];
 static char trace[4000];
-static int open_handles, on_share;
+static int open_handles, on_share, scans;
+static HANDLE scanner = INVALID_HANDLE_VALUE;
 static DWORD slept;
 
 /* Notes the call and says whether it has to fail. */
@@ -46,6 +47,7 @@ static BOOL done(enum Word word, BOOL ok) {
 static BOOL WINAPI set_information(HANDLE file, FILE_INFO_BY_HANDLE_CLASS kind, void *data, DWORD size) {
     enum Word word = BASICS;
     if (kind == FileDispositionInfo) word = ((FILE_DISPOSITION_INFO *)data)->DeleteFile ? MARK : UNMARK;
+    else if (kind == FileDispositionInfoEx) word = DROP;
     else if (kind == FileRenameInfoEx) word = POSIX;
     else if (kind == FileRenameInfo) word = CLASSIC;
     return meets_fault(word) ? FALSE : done(word, SetFileInformationByHandle(file, kind, data, size));
@@ -96,7 +98,12 @@ static HANDLE WINAPI open_file(const wchar_t *path, DWORD access, DWORD share, S
     enum Word word = disposition == CREATE_NEW ? CREATE :
         access == (READ_CONTROL | FILE_READ_ATTRIBUTES) ? LOOK : WORDS;
     if (word != WORDS && meets_fault(word)) return INVALID_HANDLE_VALUE;
-    return counted(word, CreateFileW(path, access, share, security, disposition, flags, template));
+    HANDLE file = CreateFileW(path, access, share, security, disposition, flags, template);
+    if (word == CREATE && scans) {
+        scanner = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, 0, NULL);
+    }
+    return counted(word, file);
 }
 static HANDLE WINAPI reopen_file(HANDLE original, DWORD access, DWORD share, DWORD flags) {
     return meets_fault(REOPEN) ? INVALID_HANDLE_VALUE : counted(REOPEN, ReOpenFile(original, access, share, flags));
@@ -155,6 +162,15 @@ static int share_command(void *unused, Tcl_Interp *ip, int objc, Tcl_Obj *const 
     if (objc != 2) {Tcl_WrongNumArgs(ip, 1, objv, "boolean"); return TCL_ERROR;}
     return Tcl_GetBooleanFromObj(ip, objv[1], &on_share);
 }
+/* scanner boolean: open the next file that publish makes, and keep it open until
+ * this is turned off. */
+static int scanner_command(void *unused, Tcl_Interp *ip, int objc, Tcl_Obj *const objv[]) {
+    (void)unused;
+    if (objc != 2) {Tcl_WrongNumArgs(ip, 1, objv, "boolean"); return TCL_ERROR;}
+    if (scanner != INVALID_HANDLE_VALUE) CloseHandle(scanner);
+    scanner = INVALID_HANDLE_VALUE;
+    return Tcl_GetBooleanFromObj(ip, objv[1], &scans);
+}
 /* What was called since the last time, how long it slept, and the handles that
  * are still open. Clears the plan. */
 static int trace_command(void *unused, Tcl_Interp *ip, int objc, Tcl_Obj *const objv[]) {
@@ -178,6 +194,7 @@ int wmain(int argc, wchar_t **argv) {
     Tcl_CreateObjCommand(ip, "fault", fault_command, NULL, NULL);
     Tcl_CreateObjCommand(ip, "die", die_command, NULL, NULL);
     Tcl_CreateObjCommand(ip, "share", share_command, NULL, NULL);
+    Tcl_CreateObjCommand(ip, "scanner", scanner_command, NULL, NULL);
     Tcl_CreateObjCommand(ip, "calls", trace_command, NULL, NULL);
     Tcl_Obj *arguments = Tcl_NewListObj(0, NULL);
     for (int i = 1; i < argc; ++i) {

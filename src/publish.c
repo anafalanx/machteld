@@ -375,6 +375,13 @@ switch_name(Fresh *fresh, Present *present, const wchar_t *name, int replace)
     DWORD error;
     if (fresh->kind == GUARDED) {
         error = link_onto(fresh->file, name, replace);
+        if (error == ERROR_SUCCESS) {
+            /* A scanner that has the file open would keep its first name in the
+             * folder after our handle is closed. POSIX semantics do not. */
+            FILE_DISPOSITION_INFO_EX go = {.Flags = FILE_DISPOSITION_FLAG_DELETE |
+                FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_ON_CLOSE};
+            (void)SetFileInformationByHandle(fresh->file, FileDispositionInfoEx, &go, sizeof go);
+        }
         if (error == ERROR_SUCCESS || error == ERROR_ALREADY_EXISTS ||
                 error == ERROR_SHARING_VIOLATION) {
             return error;

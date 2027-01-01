@@ -4,6 +4,7 @@
 #   fault CALL COUNT ERROR ?SKIP?   the next COUNT such calls fail
 #   die CALL NTH                    the process ends right after the call
 #   share BOOLEAN                   files tell of their rights as a server does
+#   scanner BOOLEAN                 a scanner opens the next new file, or lets go
 #   calls                           {calls made} milliseconds-slept handles-open
 #
 # The number after link, posix and classic is how many files were open then.
@@ -68,10 +69,10 @@ set bytes {::machteld::PublishBytes $dest new}
 set file {::machteld::Publish $staged $dest}
 try {
     again
-    expect "bytes" $bytes ok {look create write basics link:2} new staged
+    expect "bytes" $bytes ok {look create write basics link:2 drop} new staged
     again
     expect "bytes -flush writes the new bytes before the switch" {::machteld::PublishBytes $dest new -flush} ok \
-        {look create write flush basics link:2 flush} new staged
+        {look create write flush basics link:2 drop flush} new staged
     again
     expect "file" $file ok {look basics posix:2} new {}
     again
@@ -82,7 +83,20 @@ try {
     file delete $dest
     expect "create only" {::machteld::Publish $staged $dest -createonly} ok {posix:1} new {}
     file delete $dest
-    expect "a first publication" $bytes ok {look create write link:1} new {}
+    expect "a first publication" $bytes ok {look create write link:1 drop} new {}
+
+    # A virus scanner opens a new file as soon as it is there. It can keep it open
+    # for longer than publish does, and no name but the published one may stay.
+    foreach error [list {} [lindex $unknown 0]] {
+        again
+        if {$error ne {}} {fault link 1 $error}
+        scanner 1
+        eval $bytes
+        equal "the folder while a scanner has the new file open, link fault <$error>" [names] {dest staged}
+        equal "the file it scans, link fault <$error>" [content $dest] new
+        scanner 0
+        equal "the folder after it, link fault <$error>" [names] {dest staged}
+    }
 
     # Without links a rename does it, which a share and a FAT volume know in its
     # older form only. That one is refused while this program has the old file open.
@@ -111,7 +125,7 @@ try {
     again
     fault link 3 $used
     expect "a file in use for a moment" $bytes ok \
-        {look create write basics link:2 sleep link:2 sleep link:2 sleep link:2} new staged
+        {look create write basics link:2 sleep link:2 sleep link:2 sleep link:2 drop} new staged
     equal "short waits" $slept 7
     again
     fault link 99 $used
@@ -145,14 +159,14 @@ try {
     # rights and attributes: a new file without a predecessor gets the folder's.
     again
     fault look 1 5
-    expect "a refusal that does not last" $bytes ok {look sleep look create write basics link:2} new staged
+    expect "a refusal that does not last" $bytes ok {look sleep look create write basics link:2 drop} new staged
     again
     fault look 99 5
     expect "a refusal that lasts" $bytes denied [string trim "[string repeat {look sleep } 5]look"] old staged
     again
     file attributes $dest -hidden 1
     fault look 1 2
-    expect "a file that seems absent" $bytes ok {look create write link:1 sleep look basics link:2} new staged
+    expect "a file that seems absent" $bytes ok {look create write link:1 sleep look basics link:2 drop} new staged
     equal "it keeps its attributes" [file attributes $dest -hidden] 1
     file attributes $dest -hidden 0
     again
@@ -167,7 +181,7 @@ try {
         exec icacls.exe [file nativename $dest] /inheritance:d /grant {*S-1-5-32-546:(R)}
         set before [rights $dest]
         share $shared
-        expect "rights, share $shared" $bytes ok {look create write rights basics link:2} new staged
+        expect "rights, share $shared" $bytes ok {look create write rights basics link:2 drop} new staged
         equal "the file keeps its rights, share $shared" [rights $dest] $before
         fault rights 1 5
         expect "rights that cannot be given, share $shared" {::machteld::PublishBytes $dest newer} denied \
@@ -199,7 +213,7 @@ try {
     again
     fault flush 1 1117 1
     expect "replaced, but the switch was not confirmed" {::machteld::PublishBytes $dest new -flush} unconfirmed \
-        {look create write flush basics link:2 flush} new staged
+        {look create write flush basics link:2 drop flush} new staged
     again
     fault link 1 [lindex $unknown 0]
     fault reopen 1 1450
@@ -218,7 +232,7 @@ try {
     file delete $staged
     foreach {call nth flush older contents} {
         create 1 {} {} old  write 1 {} {} old  basics 1 {} {} old  flush 1 -flush {} old
-        link 1 {} {} new  flush 2 -flush {} new
+        link 1 {} {} new  drop 1 {} {} new  flush 2 -flush {} new
         create 1 {} older old  write 1 {} older old  reopen 1 {} older old  unmark 1 {} older old
         posix 1 {} older new  flush 2 -flush older new
     } {
