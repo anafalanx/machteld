@@ -56,7 +56,8 @@ struct Exchange {
     DWORD sent;                 /* of the body of the request */
     int repeats;                /* how often a sign-in made it start again */
     Tcl_Obj *answer, *failure, *options;
-    Tcl_WideInt bytes, expected;
+    Tcl_WideInt bytes;
+    HttpFrame frame;
     ULONGLONG ends;             /* the deadline by GetTickCount64, or 0 */
     /* of a stream */
     Tcl_Command command;
@@ -291,29 +292,32 @@ static void follow(Exchange *x, DWORD status, Tcl_Obj *location) {
 
 static void headers_arrived(Exchange *x) {
     DWORD status;
-    if (http_response(x->interp, x->net.req, &x->url, &status, &x->expected, &x->answer) != TCL_OK) {
+    if (http_response(x->interp, x->net.req, &x->url, &status, &x->frame, &x->answer) != TCL_OK) {
         remember_failure(x);
         return;
     }
     x->phase = HEADERS_READY;
-    if (x->ask.redirect == REDIRECT_NONE || !(status == 301 || status == 302 || status == 303 ||
-            status == 307 || status == 308)) return;
     Tcl_Obj *headers = NULL, *location = NULL;
-    Tcl_Obj *names[] = {Tcl_NewStringObj("headers", -1), Tcl_NewStringObj("location", -1)};
-    Tcl_DictObjGet(NULL, x->answer, names[0], &headers);
-    Tcl_DictObjGet(NULL, headers, names[1], &location);
-    Tcl_BounceRefCount(names[0]);
-    Tcl_BounceRefCount(names[1]);
+    if (x->ask.redirect != REDIRECT_NONE && (status == 301 || status == 302 || status == 303 ||
+            status == 307 || status == 308)) {
+        Tcl_Obj *names[] = {Tcl_NewStringObj("headers", -1), Tcl_NewStringObj("location", -1)};
+        Tcl_DictObjGet(NULL, x->answer, names[0], &headers);
+        Tcl_DictObjGet(NULL, headers, names[1], &location);
+        Tcl_BounceRefCount(names[0]);
+        Tcl_BounceRefCount(names[1]);
+    }
     if (location != NULL && Tcl_GetString(location)[0] != '\0') {
         /* The answer that holds it goes away on the way. */
         Tcl_IncrRefCount(location);
         follow(x, status, location);
         Tcl_DecrRefCount(location);
+    } else if (x->frame.fault != NULL) {
+        fail(x, "closed", x->frame.fault);
     }
 }
 
 static void body_ended(Exchange *x) {
-    if (x->expected > x->bytes) {
+    if (!http_complete(x->net.req, &x->frame, x->bytes)) {
         fail(x, "closed", "the server closed the connection early: the answer is not complete");
         return;
     }

@@ -98,7 +98,7 @@ An HTTP status is a result, whatever it is. Errors have a code for each cause:
 | `HTTP unreachable` | There is no way to the host. |
 | `HTTP unknownhost` | The name of the host is not known. |
 | `HTTP timeout` | A silence longer than `-timeout`, or the whole exchange longer than `-deadline`. The message says which. |
-| `HTTP closed` | The server closed the connection early. The answer is not complete, or there is none, or it is not HTTP. |
+| `HTTP closed` | The server closed the connection early. The answer is not complete, or there is none, or it is not HTTP, or it gives two different lengths or a `Transfer-Encoding` other than `chunked`. |
 | `HTTP certificate` | The certificate of the server is not good. The message says why: expired, for another name, from an unknown issuer, revoked. |
 | `HTTP tls` | No secure connection could be agreed on, for another reason. |
 | `HTTP redirect` | The server redirects to where the request may not go, or more than ten times. |

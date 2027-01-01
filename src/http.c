@@ -603,24 +603,51 @@ static DWORD http_query_all(HINTERNET request, void **memory, HttpHeader **list,
     return error;
 }
 
-/* How much body the server promised, or -1 when it promised nothing. WinHTTP
- * ends a body that is too short as if it were complete. */
-static Tcl_WideInt http_promised(DWORD status, Tcl_Obj *headers) {
-    Tcl_Obj *length = Tcl_NewStringObj("content-length", -1), *coding = Tcl_NewStringObj("transfer-encoding", -1);
-    Tcl_Obj *value = NULL, *coded = NULL;
-    Tcl_DictObjGet(NULL, headers, length, &value);
-    Tcl_DictObjGet(NULL, headers, coding, &coded);
-    Tcl_BounceRefCount(length);
-    Tcl_BounceRefCount(coding);
+/* One header more. Two lengths that differ leave the end of the body to
+ * whoever guesses, and RFC 9110 and 9112 have such an answer thrown away. The
+ * same length twice is one. WinHTTP takes a body apart that comes in chunks. Of
+ * any other coding, which no server may use unasked, it hands over the coded
+ * bytes as if they were the content. */
+static void http_frame(HttpFrame *frame, const char *name, const char *value) {
     const char *end;
     unsigned long long n;
-    if (status == 204 || status == 304 || coded != NULL || value == NULL ||
-            !http_u64(Tcl_GetString(value), &end, &n) || *end != '\0' || n > LLONG_MAX) return -1;
-    return (Tcl_WideInt)n;
+    if (_stricmp(name, "content-length") == 0) {
+        if (!http_u64(value, &end, &n) || *end != '\0' || n > LLONG_MAX ||
+                (frame->length >= 0 && frame->length != (Tcl_WideInt)n)) {
+            frame->fault = "the answer gives no single length of its body";
+        } else {
+            frame->length = (Tcl_WideInt)n;
+        }
+    } else if (_stricmp(name, "transfer-encoding") == 0) {
+        if (_stricmp(value, "chunked") == 0) {
+            frame->chunked = 1;
+        } else if (*value != '\0' && _stricmp(value, "identity") != 0) {
+            frame->fault = "the answer comes in a Transfer-Encoding that Windows does not take apart";
+        }
+    }
+}
+
+/* WinHTTP ends a body that is cut short as if it were complete. So count. Two
+ * cases need more than that, and its own statistics have it:
+ *
+ * - With chunks it fails by itself when the last one is missing, but not when the
+ *   server gives a length too. The statistics are only there after a proper end.
+ * - A status line that nothing follows, not even the empty line, it takes for an
+ *   answer. The statistics have the true size. One byte is allowed for, which
+ *   Windows adds to a status line without a reason. */
+int http_complete(HINTERNET request, const HttpFrame *frame, Tcl_WideInt bytes) {
+    WINHTTP_REQUEST_STATS stats = {.cStats = WinHttpRequestStatMax};
+    DWORD size = sizeof stats;
+    if (!frame->chunked && bytes < frame->length) return 0;
+    if (!(frame->chunked && frame->length >= 0) && !(frame->bare > 0 && bytes == 0)) return 1;
+    if (!WinHttpQueryOption(request, WINHTTP_OPTION_REQUEST_STATS, &stats, &size)) {
+        return GetLastError() != ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+    }
+    return frame->bare == 0 || stats.rgullStats[WinHttpResponseHeadersSize] + 1 >= (ULONGLONG)frame->bare;
 }
 
 int http_response(Tcl_Interp *interp, HINTERNET request, const HttpUrl *url,
-                  DWORD *status, Tcl_WideInt *expected, Tcl_Obj **answer) {
+                  DWORD *status, HttpFrame *frame, Tcl_Obj **answer) {
     DWORD size = sizeof *status;
     if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, status, &size, WINHTTP_NO_HEADER_INDEX)) {
@@ -641,7 +668,9 @@ int http_response(Tcl_Interp *interp, HINTERNET request, const HttpUrl *url,
     Tcl_Obj *reason = http_query_text(request, WINHTTP_QUERY_STATUS_TEXT);
     Tcl_AppendPrintfToObj(raw, " %lu %s\r\n", (unsigned long)*status, Tcl_GetString(reason));
     Tcl_BounceRefCount(reason);
+    *frame = (HttpFrame){.length = -1};
     for (DWORD i = 0; i < count; i++) {
+        http_frame(frame, list[i].name.bytes, list[i].value.bytes);
         Tcl_Obj *name = http_wire_text(list[i].name.bytes), *value = http_wire_text(list[i].value.bytes);
         Tcl_IncrRefCount(value);
         Tcl_AppendStringsToObj(raw, Tcl_GetString(name), ": ", Tcl_GetString(value), "\r\n", (char *)NULL);
@@ -654,7 +683,11 @@ int http_response(Tcl_Interp *interp, HINTERNET request, const HttpUrl *url,
     }
     Tcl_AppendToObj(raw, "\r\n", 2);
     free(memory);
-    *expected = http_promised(*status, headers);
+    if (*status == 204 || *status == 304) {
+        /* These have no body, whatever their headers tell of one. */
+        *frame = (HttpFrame){.length = -1};
+    }
+    if (count == 0) frame->bare = Tcl_GetCharLength(raw);
     Tcl_Obj *d = Tcl_NewDictObj();
     Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("status", -1), Tcl_NewWideIntObj(*status));
     Tcl_DictObjPut(NULL, d, Tcl_NewStringObj("headers", -1), headers);

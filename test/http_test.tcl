@@ -224,6 +224,40 @@ try {
         [lmap r [seen] {carried $r}] eq {{} {}}}
 
     # --- an answer that breaks off ---
+    # Cut before every byte of its body, and whole. However the server says how
+    # long it is, only the whole one is an answer.
+    set chunks "5\r\nhello\r\n5;x=1\r\nworld\r\n0\r\n\r\n"
+    foreach {label headers body} [list \
+        "a length"                     "Content-Length: 10" helloworld \
+        "the same length twice"        "Content-Length: 10\r\nContent-Length: 10" helloworld \
+        "chunks"                       "Transfer-Encoding: chunked" $chunks \
+        "chunks and a length"          "Content-Length: 10\r\nTransfer-Encoding: Chunked" $chunks \
+        "chunks and a wrong length"    "Transfer-Encoding: chunked\r\nContent-Length: 7" $chunks \
+        "no coding and a length"       "Transfer-Encoding: identity\r\nContent-Length: 10" helloworld \
+    ] {
+        set start "HTTP/1.1 200 OK\r\n$headers\r\n\r\n"
+        set wrong {}
+        for {set cut 0} {$cut < [string length $body]} {incr cut} {
+            set result [outcome http get [at A $start[string range $body 0 $cut-1]]]
+            if {$result ne "closed"} {lappend wrong "$cut: $result"}
+        }
+        check "an answer with $label is not complete before its last byte ($wrong)" {$wrong eq {}}
+        check "an answer with $label is complete with it" {
+            [outcome http get [at A $start$body]] == 200 && [dict get $answer body] eq "helloworld"}
+    }
+    set start "HTTP/1.1 200 OK\r\nX-A: b\r\n\r\n"
+    set wrong {}
+    for {set cut 0} {$cut < [string length $start]} {incr cut} {
+        set result [outcome http get [at A [string range $start 0 $cut-1]]]
+        if {$result ne "closed"} {lappend wrong "$cut: $result"}
+    }
+    check "headers are not complete before their last byte ($wrong)" {$wrong eq {}}
+    check "two lengths that differ are no answer" {
+        [outcome http get [at A "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"]] eq "closed" &&
+        [string match "*no single length*" $message]}
+    check "a coding that Windows leaves in the body is no answer" {
+        [outcome http get [at A "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n$chunks"]] eq "closed" &&
+        [string match "*Transfer-Encoding*" $message]}
     foreach {label raw} {
         "the body is shorter than announced" "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhello"
         "there is no body at all" "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n"
@@ -240,6 +274,9 @@ try {
         "a complete chunked body" "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n" hello
         "a body that ends with the connection" "HTTP/1.1 200 OK\r\n\r\nhello" hello
         "an empty body" "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" {}
+        "a status line and the empty line" "HTTP/1.1 200 OK\r\n\r\n" {}
+        "the same without a reason" "HTTP/1.1 200\r\n\r\n" {}
+        "a body after such a line" "HTTP/1.1 200 OK\r\n\r\nhello" hello
         "no body after 204" "HTTP/1.1 204 No Content\r\n\r\n" {}
         "no body after 304" "HTTP/1.1 304 Not Modified\r\nContent-Length: 50\r\n\r\n" {}
     } {

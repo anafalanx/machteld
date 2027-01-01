@@ -71,11 +71,22 @@ int http_open(Tcl_Interp *interp, const HttpUrl *url, const HttpOpts *options, i
               HttpHandles *handles);
 void http_close(HttpHandles *handles);
 
+/* How an answer says where it ends. */
+typedef struct {
+    Tcl_WideInt length;        /* of its Content-Length, or -1 */
+    int chunked;
+    Tcl_Size bare;             /* the size of an answer without one header, or 0 */
+    const char *fault;         /* why nobody can tell, or NULL */
+} HttpFrame;
+
 /* The answer's status, headers, rawheaders and url, as a dictionary with one
- * reference that is the caller's. `expected` becomes the length of the body
- * that the server announced, or -1. */
+ * reference that is the caller's. */
 int http_response(Tcl_Interp *interp, HINTERNET request, const HttpUrl *url,
-                  DWORD *status, Tcl_WideInt *expected, Tcl_Obj **answer);
+                  DWORD *status, HttpFrame *frame, Tcl_Obj **answer);
+
+/* Whether the answer came to its own end, when WinHTTP has no more of it after
+ * `bytes` of its body. */
+int http_complete(HINTERNET request, const HttpFrame *frame, Tcl_WideInt bytes);
 
 /* http_stream.c: run one exchange and wait for it, or make a command of it. */
 int http_exchange(Tcl_Interp *interp, const HttpUrl *url, const HttpOpts *options);
