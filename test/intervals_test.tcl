@@ -67,14 +67,4 @@ for {set mask 0} {$mask < 128} {incr mask} {
     }
 }
 
-lappend auto_path [file join [file dirname [file dirname [file normalize [info script]]]] packages application-compiler]
-package require application-compiler 0.1
-set module {
-    export extern fn .gaps($lo:int, $hi:int, $spans:list<int>) -> list<int> = ['::machteld::intervals', 'gaps']
-    export extern fn .pairs($lo:int, $hi:int, $spans:list<int>) -> list<list<int>> = ['::machteld::intervals', 'gaps', '-pairs']
-}
-set program [::appcompiler::compile [dict create intervals $module] ::intervalApp]
-namespace eval :: [dict get $program script]
-equal [::intervalApp::intervals::gaps 1 6 {3 4}] {1 2 5 6} "typed X flat call"
-equal [::intervalApp::intervals::pairs 1 6 {3 4}] {{1 2} {5 6}} "typed X pair call"
 puts "inclusive interval tests passed"

@@ -48,6 +48,11 @@ check "manifest exposes the compact runtime surface" [expr {
     [lsort [dict keys [manifest]]] eq $expected}]
 check "retired macht command is absent" [expr {
     [info commands ::machteld::macht] eq "" && ![dict exists [manifest] macht]}]
+# X registered its C commands in ::machteld::x and as ::machteld::Guard*. The
+# manifest check does not see commands outside the palette, so look for them.
+check "no command or package of the removed X compiler is left" [expr {
+    ![namespace exists ::machteld::x] && [info commands ::machteld::Guard*] eq {} &&
+    [catch {package require application-compiler}]}]
 set metadata [manifest]
 set missing {}
 foreach verb $expected {

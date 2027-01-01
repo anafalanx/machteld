@@ -221,7 +221,7 @@ with `--skip-build --runtime FILE`, using the signed 0.21 driver. Record
 the signed file's SHA-256 and obtain the owner's publication decision.
 The owner procedure covers a clean Windows installation, mixed Tcl/X source
 recovery, terminal and Tk behavior, and a live archive update on a
-share. Use the 0.51 product label when repeating the [attended Windows checks](docs/releases/0.50-attended.md).
+share. Use the 0.51 product label when repeating the attended Windows checks.
 
 ## Incremental builds and version numbers
 
@@ -234,19 +234,3 @@ share. Use the 0.51 product label when repeating the [attended Windows checks](d
 2. `src\machteld.h` declares the product label in `MACHTELD_PRODUCT_VERSION`
    and the Tcl package API in `MACHTELD_VERSION`. The version gate checks the
    roadmap's current heading and the package declaration in `tcl\machteld.tcl`.
-
-## Testing X compiler optimizations
-
-The [X compiler optimization plan](docs/proposals/x-compiler-optimization.md)
-records the measured baseline, the order of work and the evidence to collect.
-
-The fast gate checks expression results, evaluation order and error locations.
-It also compiles X workloads and compares their complete output with handwritten
-Tcl. For a change to the emitter, add cases for the affected types and the
-neighboring types that follow a different code path. When a workload exposed
-the issue, keep an input that exercises it in the corpus.
-
-The [workload corpus](test/corpus/compiler/README.md) checks correctness by
-default. Use `--timings` for a single compiler or `--compare-with directory`
-to measure a candidate against a previous compiler with identical inputs
-on the same runtime.

@@ -99,7 +99,7 @@ The implementation checks all intervals, including those outside the query.
 
 #### See also
 
-`machteld/package/sqlite3`, `machteld/guide/application-compiler`.
+`machteld/package/sqlite3`.
 
 ## See also
 

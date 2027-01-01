@@ -1,5 +1,0 @@
-schema 1
-edition 1
-minApi 0.21
-entry {requests main}
-modules {requests requests.src}

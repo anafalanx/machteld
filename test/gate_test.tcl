@@ -135,57 +135,13 @@ check {the release packaging group verifies standalone wrapping as well as legac
 set nvPlan [::gate::plan [settings {--group native-validation}]]
 check {the native-validation group compiles the process fixture, the telemetry probe and the trapped drivers} \
     [expr {[lrange [compiled $nvPlan] 0 2] eq {{fixture process_fixture.c} {fixture native_probe.c} {UB-trap canary}} &&
-        [llength [lsearch -all [compiled $nvPlan] {trapped *: compile}]] == 16 &&
+        [llength [lsearch -all [compiled $nvPlan] {trapped *: compile}]] == 15 &&
         {trapped PCM output lifetime} in [labels $nvPlan]}]
 check {the reference-generator group compiles nothing} \
     [expr {[compiled [::gate::plan $generator]] eq {}}]
 
 set releasePlan [::gate::plan [settings {}]]
 set releaseLabels [labels $releasePlan]
-set import [lindex $releasePlan [lsearch -exact $releaseLabels {typed observation import}]]
-check {the worked observation import runs once in packaging on the candidate} [expr {
-    [llength [lsearch -all -exact [scripts $releasePlan] typed_import_test.tcl]] == 1 &&
-        [dict get $import group] eq "packaging" && [dict get $import argv] eq
-        [list [dict get $default runtime] [file join $root test typed_import_test.tcl]]}]
-proc compilerSuites {steps group runtime} {
-    set suites {}
-    foreach step $steps {
-        if {[dict get $step group] ne $group} continue
-        lassign [dict get $step argv] exe path
-        if {![regexp {^application_compiler(?:_(.+))?_test\.tcl$} [file tail $path] -> suite]} continue
-        if {$exe ne $runtime} {error "compiler suite selected the wrong runtime: $exe"}
-        if {$suite eq ""} {set suite core}
-        lappend suites [list $suite {*}[lrange [dict get $step argv] 2 end]]
-    }
-    return [lsort $suites]
-}
-set candidate [dict get $default runtime]
-set direct {alias decode diagnostics extern group interpolation iteration text}
-set packed {archive {binary64 -pack} {callable -pack} {examples -pack} {generics -pack} host {io -pack} {labels -pack} {lists -pack} {migration -pack} {operators -pack} {process -pack} {project -pack} {records -pack} reference {resources -pack} {result_match -pack} {schema -pack} {shared -pack} {sql -pack} {streams -pack} {temporal -pack} {transaction -pack} {widgets -pack} {workers -pack} {zone -pack}}
-check {fast runs in-process application compiler suites on the candidate} \
-    [expr {[compilerSuites $releasePlan fast $candidate] eq {core decimal distinct integer_list map optimization record_admission semantics}}]
-foreach workload {run.tcl history.tcl checked-grid.tcl wire-batch.tcl sqlite-replay.tcl blob-archive.tcl temporal-rows.tcl document-selections.tcl calibrated-series.tcl numeric-order.tcl probe-window.tcl invoice-totals.tcl} {
-    set workloadRunner [file join $root test corpus compiler $workload]
-    set workloadModes {}
-    foreach step $releasePlan {
-        lassign [dict get $step argv] exe script
-        if {$script eq $workloadRunner && $exe eq $candidate} {
-            lappend workloadModes [list [dict get $step group] {*}[lrange [dict get $step argv] 2 end]]
-        }
-    }
-    check "the release checks checkout and embedded $workload without timing" \
-        [expr {$workloadModes eq {fast {packaging --embedded}}}]
-}
-check {integration alone runs the compiler's child-process and direct project, I/O, example and SQL tests} \
-    [expr {[compilerSuites [::gate::plan [settings {--group integration}]] integration $candidate] eq
-        [lsort [concat $direct {project io examples sql schema transaction migration temporal zone generics result_match labels resources process callable lists shared binary64 operators streams workers records widgets}]]}]
-check {packaging runs the compiler archive and the packed project, I/O, example and SQL cases} \
-    [expr {[compilerSuites [::gate::plan [settings {--group packaging}]] packaging $candidate] eq $packed}]
-foreach plan [list $releasePlan [::gate::plan [settings {--group packaging --group integration}]]] {
-    check {selecting both groups runs the direct cases just once inside each packed suite} \
-        [expr {[compilerSuites $plan integration $candidate] eq $direct &&
-            [compilerSuites $plan packaging $candidate] eq $packed}]
-}
 set corpus [lindex $releasePlan [lsearch -exact $releaseLabels {Tcl application corpus}]]
 check {the release runs the unfiltered Tcl application corpus once on the candidate} [expr {
     [llength [lsearch -all -exact [scripts $releasePlan] application_corpus_test.tcl]] == 1 &&
@@ -196,12 +152,6 @@ check {the relocated archive shortcut runs exclusively through the private deskt
     [lmap arg [dict get $shortcutStep argv] {file tail $arg}] eq
     {desktop_runner.exe machteld.exe archive_shortcut_test.tcl window_fixture.exe}}]
 set windowStep [lindex $releasePlan [lsearch -exact $releaseLabels {isolated child window startup and callbacks}]]
-set migrationStep [lindex $releasePlan [lsearch -exact $releaseLabels {isolated mixed migration Tk callbacks}]]
-check {mixed migration Tk runs once in the private integration desktop} [expr {
-    [dict get $migrationStep group] eq "integration" && [dict get $migrationStep timeout] eq "200s" &&
-    [lmap arg [dict get $migrationStep argv] {file tail $arg}] eq
-    {desktop_runner.exe --timeout-seconds 180 machteld.exe migration_tk_test.tcl} &&
-    [llength [lsearch -all -exact $releaseLabels {isolated mixed migration Tk callbacks}]] == 1}]
 set wrapWindowStep [lindex $releasePlan [lsearch -exact $releaseLabels {isolated standalone application windows and icons}]]
 check {wrapped application window and icon checks use the release's private desktop} [expr {
     [lmap arg [dict get $wrapWindowStep argv] {file tail $arg}] eq
@@ -285,9 +235,9 @@ foreach step $nvPlan {
     lappend driven [lmap word [lrange [dict get $step argv] 0 1] {file tail $word}]
 }
 check {the trapped drivers run the native, branding, audio, filesystem, encoding and networking boundaries} \
-    [expr {$driven eq [list cmdline-trap.exe compiler-guard-trap.exe cmdline-allocation-trap.exe wintext-trap.exe \
+    [expr {$driven eq [list cmdline-trap.exe cmdline-allocation-trap.exe wintext-trap.exe \
         {identity-trap.exe identity_native_test.tcl} \
-        {json-trap.exe --binary64-guard} {json-trap.exe json_test.tcl} {json-trap.exe native_adversarial_test.tcl} \
+        {json-trap.exe json_test.tcl} {json-trap.exe native_adversarial_test.tcl} \
         native-boundary-trap.exe hash-boundary-trap.exe audio-output-trap.exe files-provider-trap.exe \
         {publish-recovery-trap.exe publish_recovery.tcl} \
         nts-crypto-trap.exe nts-lifetime-trap.exe udp-trap.exe network-trap.exe \
@@ -310,21 +260,6 @@ foreach {mode normal} [list default $releasePlan hosted-GUI $guiPlan] {
         [expr {$media eq {audio_test.tcl hls_test.tcl}}] $media
 }
 set attended [lmap step $guiPlan {if {[dict get $step group] ne "interactive"} continue; set step}]
-check {typed widgets open a real window only in the attended lane} [expr {[lmap step $releasePlan {
-    if {[file tail [lindex [dict get $step argv] 1]] ne "application_compiler_widgets_test.tcl"} continue
-    list [dict get $step group] [lindex [dict get $step argv] end]
-}] eq {{packaging -pack}} && [lmap step $attended {
-    if {[file tail [lindex [dict get $step argv] 1]] ne "application_compiler_widgets_test.tcl"} continue
-    lindex [dict get $step argv] end
-}] eq {--tk}}]
-check {headless research coverage runs in packaging; real Tk selection requires the attended gate} \
-    [expr {[lmap step $releasePlan {
-        if {[file tail [lindex [dict get $step argv] 1]] ne "research_diagram_test.tcl"} continue
-        list [dict get $step group] [lindex [dict get $step argv] end]
-    }] eq {{packaging -pack}} && [lmap step $attended {
-        if {[file tail [lindex [dict get $step argv] 1]] ne "research_diagram_test.tcl"} continue
-        lindex [dict get $step argv] end
-    }] eq {--tk}}]
 set archiveLane [lindex $attended [lsearch -exact [labels $attended] "Tk app archive"]]
 check {the window-opening lanes run only behind --interactive-gui, last} \
     [expr {"child_window_test.tcl" ni [scripts $releasePlan] &&

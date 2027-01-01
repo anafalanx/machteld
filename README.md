@@ -38,8 +38,7 @@ commands and packages and the Tcl/Tk 9.0.4 manuals. Run
 `machteld.exe --help` for the entry points, `machteld.exe --docs search FTS5`
 to find a topic, or `machteld.exe --docs extract DIRECTORY` to export the
 Markdown pages and their full-text index in a single SQLite database.
-[Unsigned baseline measurements](docs/releases/0.30-qualification.md) ·
-[Application compiler guide](packages/application-compiler/README.md)
+[Unsigned baseline measurements](docs/releases/0.30-qualification.md)
 
 The development baseline includes the Beta 1 features. Tk applications can run
 cancellable jobs and SQL queries in supervised workers. Workers started

@@ -29,7 +29,6 @@ Machteld's own exact command reference.
 - [Agent bootstrap](reference/machteld/agent.md) - how to query the embedded
   Machteld, Tcl, and Tk corpus efficiently.
 - [Palette](palette.md) - a compact composition-oriented command tour.
-- Application compiler — run `machteld.exe --docs get machteld/package/application-compiler` for typed modules, Tcl interoperability, project checks and editable archives.
 - [Contract](contract.md) - entry, values, errors, time, and handles.
 - [Execution model](execution-model.md) - blocking work, evented work, and lifetime.
 - [Parallel work](parallel.md) - `worker`, `pool`, and `pmap`.

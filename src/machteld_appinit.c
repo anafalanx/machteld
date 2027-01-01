@@ -13,7 +13,6 @@ extern int Machteldfiles_Init(Tcl_Interp *interp);
 extern int Machteldnetwork_Init(Tcl_Interp *interp);
 extern int Machteldencoding_Init(Tcl_Interp *interp);
 extern int Machteldresource_Init(Tcl_Interp *interp);
-extern int MachteldCompilerGuard_Init(Tcl_Interp *interp);
 
 #ifdef MACHTELD_STATIC_SQLITE
 #include "sqlite3.h"
@@ -256,8 +255,7 @@ Machteld_RegisterLibs(Tcl_Interp *interp)
             "cannot register the trusted payload accessor");
     }
 
-    if (MachteldCompilerGuard_Init(interp) != TCL_OK ||
-            Machteldresource_Init(interp) != TCL_OK ||
+    if (Machteldresource_Init(interp) != TCL_OK ||
             Tcl_CreateObjCommand(interp, "::machteld::WrapTemplate",
                 Machteld_WrapTemplate, payload_root, NULL) == NULL) return TCL_ERROR;
     Tcl_StaticLibrary(NULL, "Machteldfiles", Machteldfiles_Init, NULL);

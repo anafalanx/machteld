@@ -1896,20 +1896,10 @@ proc ::ref::main {argv} {
             set base [guideBase $path]
             set name [file tail $path]
             set text [rewriteAuthoredLinks [readUtf8Strict $path] guide]
-            set isCompilerGuide [expr {$path eq [file join $root $::ref::compilerGuide]}]
-            if {$isCompilerGuide} {
-                # This README travels with each editable application. Keep its
-                # original text and leave the package's short lookup intact.
-                set name $::ref::compilerGuide
-                set title "Application compiler manual"
-                set summary "Language syntax, Tcl APIs, project commands and the editable application archive format."
-                set shortName "compiler manual"
-            } else {
-                set guide [guideMetadata $text [file nativename $path]]
-                set title [dict get $guide metadata title]
-                set summary [dict get $guide metadata description]
-                set shortName $base
-            }
+            set guide [guideMetadata $text [file nativename $path]]
+            set title [dict get $guide metadata title]
+            set summary [dict get $guide metadata description]
+            set shortName $base
             set id machteld/guide/$base
             if {[dict exists $documents $id]} {fail "duplicate guide ID $id"}
             set mdRel markdown/machteld/guide/$base.md
@@ -1922,33 +1912,6 @@ proc ::ref::main {argv} {
                 content_sha256 [S [get $formats markdown sha256]] source_sha256 [S [sha256 $path]] bytes [N [get $formats markdown bytes]]]
             foreach alias [list $id $shortName $title] {
                 addUnique aliases [normalizeSearch $alias] $id
-            }
-            if {$isCompilerGuide} {
-                addUnique aliases [normalizeSearch X] $id
-                set lookups {
-                    {project check} migrating-a-tcl-tk-project-one-file-at-a-time
-                    {project check --json} migrating-a-tcl-tk-project-one-file-at-a-time
-                    {project locate} locating-source-files
-                    {project run} migrating-a-tcl-tk-project-one-file-at-a-time
-                    {project pack} migrating-a-tcl-tk-project-one-file-at-a-time
-                    {project test} executable-examples
-                    {project docs} reading-the-offline-application-reference
-                    {project rebuild} migrating-a-tcl-tk-project-one-file-at-a-time
-                    require_index list-values-and-lengths
-                    list_append list-values-and-lengths
-                    fixed_assignment local-bindings-and-assignment
-                    not_comparable record-equality
-                }
-                foreach section $sections {
-                    set slug [dict get $section slug]
-                    dict set lookups "$id#$slug" $slug
-                }
-                dict for {lookup slug} $lookups {
-                    if {[dict exists $aliases $lookup] || [dict exists $fragments $lookup]} {
-                        fail "duplicate compiler manual lookup $lookup"
-                    }
-                    dict set fragments $lookup [D id [S $id] section [S $slug]]
-                }
             }
         }
 
@@ -1982,16 +1945,12 @@ proc ::ref::main {argv} {
             "machteld.exe --version" \
             "machteld.exe app.tcl" \
             "machteld.exe pack app-directory -o app.machteld" \
-            "machteld.exe project check project.dict" \
-            "machteld.exe project pack project.dict app.machteld" \
             "machteld.exe app.machteld" \
             "machteld.exe wrap app.dict -o MyApp.exe --gui" "```" \
             "" "Read and search the bundled manuals." \
             "" "```text" \
             "machteld.exe --docs search canvas" \
             "machteld.exe --docs get tk/command/canvas --section synopsis" \
-            "machteld.exe --docs get machteld/package/application-compiler" \
-            {machteld.exe --docs get X} \
             "machteld.exe --docs get machteld/agent" "```" "" \
             "In a Tcl application, use `docs search canvas`, `docs get tk/command/canvas` and `docs schema` for the query contract." \
             "Read `machteld/command/docs` for query options and `tcl/application/tclsh` or `tk/application/wish` for the upstream shell manuals." \

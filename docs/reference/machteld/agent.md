@@ -21,7 +21,7 @@ artifacts can report the same product version and Tcl package API.
 Check the corpus/build identity and live `manifest`, not version alone.
 Design guides and historical notes are context, not additional command options.
 
-As you use Machteld or X, you’re encouraged to append a short note to
+As you use Machteld, you’re encouraged to append a short note to
 `agent-comments.md` at the root of the project you’re working on. What helped
 you get something working? Where did you lose time? A command you tried, a
 diagnostic you received, or an example you wish you’d had can make the
@@ -94,12 +94,6 @@ try {
 For runtime packages, use `docs list -scope machteld -type package`.
 For example, `docs get machteld/package/sqlite3` describes typed parameters
 and `docs get machteld/package/network` describes UDP and authenticated time.
-
-For X and its project driver, run `machteld.exe --docs get X` to read the
-[application compiler manual](../../../packages/application-compiler/README.md).
-Use `docs outline X` for its section IDs,
-`docs get {project check}` for project checks, or `docs get require_index`
-for list lookup and its error result.
 
 An archive uses the shared runtime’s documentation. The arguments following
 its filename belong to the application. Invoke `machteld.exe --docs` directly

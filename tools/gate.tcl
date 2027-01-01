@@ -19,17 +19,14 @@ package require machteld 0.21
 #                        runtime lanes that need no fixture (filesystem,
 #                        runtime services, protocol, background jobs, app archives, GUI model, embedded
 #                        reference, README examples, JSONTestSuite, native
-#                        adversarial inputs and filesystem boundaries), and
-#                        the in-process application compiler suites
+#                        adversarial inputs and filesystem boundaries)
 #   integration          the C fixtures, the command-line golden vectors, the
 #                        development cache, and the process, store, native and
-#                        streaming-bounds lanes, and compiled application
-#                        tests that launch child processes
+#                        streaming-bounds lanes
 #   packaging            the runtime's build identity, entry, package and
 #                        publication, VERSIONINFO, 0.21 executable compatibility,
 #                        archive inventories, relocated examples and the Tcl
-#                        application corpus in source, archive and wrapped form,
-#                        plus compiled applications and rebuildable projects
+#                        application corpus in source, archive and wrapped form
 #   native-validation    the candidate's group: native lifetime with the
 #                        telemetry probe; bounded worker scaling (every child
 #                        live and closed, 128 ordered pool replies and the
@@ -260,22 +257,6 @@ proc ::gate::plan {settings} {
                 addLane steps $runtime fast JSONTestSuite json_test.tcl
                 addLane steps $runtime fast "native adversarial inputs" native_adversarial_test.tcl
                 addLane steps $runtime fast "native filesystem boundaries" native_filesystem_test.tcl
-                addLane steps $runtime fast "application compiler" application_compiler_test.tcl
-                foreach suite {semantics decimal distinct integer_list map optimization record_admission} {
-                    addLane steps $runtime fast "application compiler $suite" application_compiler_${suite}_test.tcl
-                }
-                addLane steps $runtime fast "X workloads against handwritten Tcl" corpus/compiler/run.tcl
-                addLane steps $runtime fast "X two-source history queries" corpus/compiler/history.tcl
-                addLane steps $runtime fast "X checked floating-point grid" corpus/compiler/checked-grid.tcl
-                addLane steps $runtime fast "X typed JSON batch export" corpus/compiler/wire-batch.tcl
-                addLane steps $runtime fast "X nested-evidence SQLite replay" corpus/compiler/sqlite-replay.tcl
-                addLane steps $runtime fast "X binary block archive" corpus/compiler/blob-archive.tcl
-                addLane steps $runtime fast "X research occurrence queries" corpus/compiler/temporal-rows.tcl
-                addLane steps $runtime fast "X probe coverage" corpus/compiler/probe-window.tcl
-                addLane steps $runtime fast "X Unicode document selections" corpus/compiler/document-selections.tcl
-                addLane steps $runtime fast "X calibrated SQLite measurements" corpus/compiler/calibrated-series.tcl
-                addLane steps $runtime fast "X exact invoice totals" corpus/compiler/invoice-totals.tcl
-                addLane steps $runtime fast "X numeric map order" corpus/compiler/numeric-order.tcl
             }
             integration {
                 if {[dict get $settings cloud]} {
@@ -321,8 +302,6 @@ proc ::gate::plan {settings} {
                     [file join $test desktop_test.tcl] $windowFixture $catalogFixture] timeout 120s
                 addStep steps integration "isolated child window startup and callbacks" [list $privateRunner $runtime \
                     [file join $test child_window_test.tcl] $windowFixture] timeout 90s
-                addStep steps integration "isolated mixed migration Tk callbacks" [list $privateRunner --timeout-seconds 180 $runtime \
-                    [file join $test migration_tk_test.tcl]] timeout 200s
                 addStep steps integration "isolated browser lifecycle" [list $privateRunner $runtime \
                     [file join $test browser_test.tcl]] timeout 120s
                 addStep steps integration "isolated shortcut to a relocated archive" [list $privateRunner $runtime \
@@ -344,15 +323,6 @@ proc ::gate::plan {settings} {
                 addLane steps $runtime integration "MP3, AAC and HE-AAC PCM" audio_test.tcl
                 addLane steps $runtime integration "rolling HLS audio" hls_test.tcl
                 addLane steps $runtime integration "streaming bounds" streaming_bounds_test.tcl $processFixture
-                foreach suite {alias decode diagnostics extern group interpolation iteration text} {
-                    addLane steps $runtime integration "application compiler $suite" application_compiler_${suite}_test.tcl
-                }
-                # The packaging forms also run the direct cases for these suites.
-                if {"packaging" ni $chosen} {
-                    foreach suite {project io examples sql schema transaction migration temporal zone generics result_match labels resources process callable lists shared binary64 operators streams workers records widgets} {
-                        addLane steps $runtime integration "application compiler $suite" application_compiler_${suite}_test.tcl
-                    }
-                }
             }
             packaging {
                 addStep steps packaging "build identity of the runtime" [list $tclsh [file join $test build_identity_test.tcl] $runtime]
@@ -365,26 +335,6 @@ proc ::gate::plan {settings} {
                 addLane steps $runtime packaging "archive inventory" pack_inventory_test.tcl
                 addLane steps $runtime packaging "standalone wrapped applications" wrap_test.tcl
                 addLane steps $runtime packaging "examples packaged" examples_package_test.tcl $msys [file join $cache prefix]
-                addLane steps $runtime packaging "application compiler archive" application_compiler_archive_test.tcl
-                addLane steps $runtime packaging "application compiler offline reference" application_compiler_reference_test.tcl
-                addLane steps $runtime packaging "embedded project driver" application_compiler_host_test.tcl
-                addLane steps $runtime packaging "embedded X compiler workloads" corpus/compiler/run.tcl --embedded
-                addLane steps $runtime packaging "embedded X two-source history queries" corpus/compiler/history.tcl --embedded
-                addLane steps $runtime packaging "embedded X checked floating-point grid" corpus/compiler/checked-grid.tcl --embedded
-                addLane steps $runtime packaging "embedded X typed JSON batch export" corpus/compiler/wire-batch.tcl --embedded
-                addLane steps $runtime packaging "embedded X nested-evidence SQLite replay" corpus/compiler/sqlite-replay.tcl --embedded
-                addLane steps $runtime packaging "embedded X binary block archive" corpus/compiler/blob-archive.tcl --embedded
-                addLane steps $runtime packaging "embedded X research occurrence queries" corpus/compiler/temporal-rows.tcl --embedded
-                addLane steps $runtime packaging "embedded X probe coverage" corpus/compiler/probe-window.tcl --embedded
-                addLane steps $runtime packaging "embedded X Unicode document selections" corpus/compiler/document-selections.tcl --embedded
-                addLane steps $runtime packaging "embedded X calibrated SQLite measurements" corpus/compiler/calibrated-series.tcl --embedded
-                addLane steps $runtime packaging "embedded X exact invoice totals" corpus/compiler/invoice-totals.tcl --embedded
-                addLane steps $runtime packaging "embedded X numeric map order" corpus/compiler/numeric-order.tcl --embedded
-                addLane steps $runtime packaging "typed observation import" typed_import_test.tcl
-                addLane steps $runtime packaging "editable research diagram (headless and packed)" research_diagram_test.tcl -pack
-                foreach suite {project io examples sql schema transaction migration temporal zone generics result_match labels resources process callable lists shared binary64 operators streams workers records widgets} {
-                    addLane steps $runtime packaging "application compiler $suite (direct and packed)" application_compiler_${suite}_test.tcl -pack
-                }
             }
             native-validation {
                 set probe [file join $out native_probe.dll]
@@ -417,10 +367,6 @@ proc ::gate::plan {settings} {
             [file join $test fixtures window_fixture.c] -luser32 -lole32 -luuid -o $windowFixture]
         addLane steps $runtime interactive "attended child window" child_window_test.tcl $windowFixture
         addLane steps $runtime interactive "Graphviz Tk table selection" graphviz_tk_test.tcl
-        addStep steps interactive "typed Tk handles and occurrence delivery" [list $runtime \
-            [file join $test application_compiler_widgets_test.tcl] --tk] timeout 60s
-        addStep steps interactive "research occurrence selection on Tk" [list $runtime \
-            [file join $test research_diagram_test.tcl] --tk] timeout 60s
         addLane steps $runtime interactive "desktop window selection" desktop_test.tcl --windows $windowFixture
         addLane steps $runtime interactive "UDP during Tk event delivery" udp_test.tcl --tk
         addLane steps $runtime interactive "Direct2D and Direct3D Tk rendering and pre-present readback" surface_test.tcl
