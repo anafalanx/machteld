@@ -24,13 +24,23 @@ lock_win_error(Tcl_Interp *interp, const char *action, DWORD error)
     return TCL_ERROR;
 }
 
+/* The byte that is locked lies far beyond anything the file will ever hold.
+ * Windows takes such a lock although nothing is stored there. So the file itself
+ * stays free for everybody to read and write, for example to say who has it:
+ * a lock on a byte with data would stop even its owner from reading that. */
+static OVERLAPPED
+lock_place(void)
+{
+    return (OVERLAPPED){ .OffsetHigh = 0x40000000 };
+}
+
 /* Closing a handle releases any residual lock even when an interpreter is
  * torn down. Explicitly unlock first so another owner need not wait for
  * Windows' asynchronous cleanup after a close. */
 static DWORD
 release_handle(HANDLE handle)
 {
-    OVERLAPPED range = {0};
+    OVERLAPPED range = lock_place();
     DWORD error = ERROR_SUCCESS;
     if (!UnlockFileEx(handle, 0, 1, 0, &range)) {
         error = GetLastError();
@@ -76,8 +86,9 @@ lock_try(Tcl_Interp *interp, Tcl_HashTable *locks, Tcl_Obj *path)
     }
     /* No delete sharing: an active owner cannot be separated from a new
      * contender by replacing the coordination file. NULL security attributes
-     * make the handle noninheritable. No writes or truncation are needed. */
-    HANDLE handle = CreateFileW(native, GENERIC_READ | GENERIC_WRITE,
+     * make the handle noninheritable. Reading is all the access a lock needs; a
+     * handle that could write would shut out readers that allow no writer. */
+    HANDLE handle = CreateFileW(native, GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -99,7 +110,7 @@ lock_try(Tcl_Interp *interp, Tcl_HashTable *locks, Tcl_Obj *path)
         return lock_error(interp, "badvalue", "lock: expected a regular coordination file");
     }
 
-    OVERLAPPED range = {0};
+    OVERLAPPED range = lock_place();
     if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
             0, 1, 0, &range)) {
         DWORD error = GetLastError();
