@@ -3,7 +3,7 @@ id: machteld/command/child
 type: command
 title: child
 summary: Own and supervise asynchronous process trees through opaque handles.
-commands: child, child start, child present, child wait, child shutdown, child kill, child info, child list, child close
+commands: child, child start, child present, child photo, child wait, child shutdown, child kill, child info, child list, child close
 ---
 
 # child
@@ -16,6 +16,7 @@ the same Job Object supervision used by `run`.
 ```tcl
 child start ?launch options? ?--? command ?arg ...?
 child present token ?-class name?
+child photo token ?-class name? ?-title pattern?
 child wait token ?-timeout duration?
 child shutdown token
 child kill token ?exitCode?
@@ -28,7 +29,8 @@ child close token
 
 Launch options are `-timeout`, `-mem`, `-cpu`, `-dir`, `-env`, `-arg0`,
 `-stdin`, `-channels`, `-onexit commandPrefix`, `-console default|none`,
-`-window default|visible|hidden|normal`, and `-breakaway deny|allow`. The
+`-window default|visible|hidden|normal`, `-desktop default|private`, and
+`-breakaway deny|allow`. The
 start-time `-timeout` is an
 autonomous lifetime deadline. `-channels` exposes all three pipes. `-channels`
 and `-stdin` are mutually exclusive. Observation timeout belongs only to
@@ -41,7 +43,8 @@ result dict. `info` returns at least `token`, `pid`, and `running`, plus `exit`
 after reap and `stdin`, `stdout`, and `stderr` channel names in channel mode.
 `list` returns owned tokens. `kill` and `close` return the empty value.
 `present` returns a snapshot of a window owned by the child or one of its
-supervised descendants.
+supervised descendants. `photo` returns a picture of one, as the bytes of a PNG
+file.
 
 ## Errors
 
@@ -98,8 +101,8 @@ timeout, and close do not roll back side effects.
 
 `child start ?-timeout d? ?-mem size? ?-cpu d? ?-dir path? ?-env dict?
 ?-arg0 word? ?-stdin bytes? ?-channels? ?-console default|none?
-?-window default|visible|hidden|normal? ?-breakaway deny|allow? ?-onexit commandPrefix?
-?--? command ?arg ...?`
+?-window default|visible|hidden|normal? ?-desktop default|private?
+?-breakaway deny|allow? ?-onexit commandPrefix? ?--? command ?arg ...?`
 
 #### Arguments and options
 
@@ -134,6 +137,11 @@ settings work with either console setting. Under a host without a console,
 Windows passes the request to the
 launched process. The application controls later window changes and the
 initial state of processes it launches itself.
+
+`-desktop private` puts the windows of the program, and of what it starts, on a
+desktop that is on no screen: nobody sees them, and they never take the
+keyboard. See [A private desktop](run.md#a-private-desktop) for what it does and
+does not keep from the user. It cannot be combined with `-window visible`.
 
 `-breakaway allow` lets the program, and what it starts, start processes that
 leave the job, as for `run`. Such a process no longer belongs to this child:
@@ -246,6 +254,63 @@ foreground activation and may signal attention through the taskbar.
 
 `machteld/command/child#start`, `machteld/command/child#info`.
 
+<a id="photo"></a>
+### photo
+
+#### Synopsis
+
+`child photo token ?-class name? ?-title pattern?`
+
+#### Arguments and options
+
+Without options the window in front is taken, of those that the program and what it
+started have open; tooltips and the like are passed over. `-class` selects by the
+whole name of the window class, in any case. `-title` selects by the title, with a
+pattern for `string match`. With either one every visible window counts, also a
+tooltip or a menu (its class is `#32768`).
+
+#### Results
+
+Returns the bytes of a PNG file. It shows the window as it looks on the screen, with
+its title bar and in the window's own pixels. Other windows in front of it do not
+matter, nor does `-desktop private`.
+
+#### Errors
+
+`CHILD notfound` means that there is no such window: not yet, or not any more. A
+minimized window does not count. `CHILD oserror` means that the program does not
+answer, or that Windows cannot draw the window. A bad class name reports
+`CHILD badvalue`.
+
+#### Lifetime and timeouts
+
+A picture takes some hundredths of a second. For a program that hangs the call
+gives up after 5 seconds, 15 at most. Nothing changes in the program.
+
+#### Examples
+
+```tcl
+set c [child start -desktop private -- editor.exe document.txt]
+set limit [expr {[clock seconds] + 20}]
+while {[catch {child photo $c -title "document.txt*"} picture options]} {
+    if {[dict get $options -errorcode] ne {MACHTELD CHILD notfound} || [clock seconds] > $limit} {
+        return -options $options $picture
+    }
+    after 50
+}
+publish bytes editor.png $picture
+child close $c
+```
+
+#### Constraints
+
+A window can be there before the program has drawn all of it. Have a program of your
+own say when it is ready. What a program protects from being recorded is black.
+
+#### See also
+
+`machteld/command/child#start`, `machteld/command/child#shutdown`.
+
 <a id="wait"></a>
 ### wait
 
@@ -297,8 +362,9 @@ Pass the token for a supervised child.
 
 #### Results
 
-Returns a dict. `windows` counts the ordinary top-level windows on the
-caller's desktop to which Machteld posted `WM_CLOSE`. They must belong to
+Returns a dict. `windows` counts the ordinary top-level windows, on the
+caller's desktop or the private one of this child, to which Machteld posted
+`WM_CLOSE`. They must belong to
 the token's job, including its descendants. `stdin` is true if Machteld
 closed the token's open channel-mode stdin. Closing follows Tcl's normal
 flushing rules. The stdout and stderr channels remain available.

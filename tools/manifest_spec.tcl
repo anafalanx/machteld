@@ -39,9 +39,10 @@ set ::machteld::manifest::native {
         kind c domain CHILD
         doc machteld/command/child
         codes {badvalue launch nohandle notfound oserror usage}
-        options {-arg0 -breakaway -channels -class -console -cpu -dir -env -mem -onexit -stdin -timeout -window}
+        options {-arg0 -breakaway -channels -class -console -cpu -desktop -dir -env -mem -onexit -stdin -timeout -title -window}
         subcommands {
-            start {options {-arg0 -breakaway -channels -console -cpu -dir -env -mem -onexit -stdin -timeout -window} doc machteld/command/child#start}
+            start {options {-arg0 -breakaway -channels -console -cpu -desktop -dir -env -mem -onexit -stdin -timeout -window} doc machteld/command/child#start}
+            photo {options {-class -title} doc machteld/command/child#photo}
             present {options {-class} returns {cloaked foreground iconic onScreen status visible} doc machteld/command/child#present}
             wait  {options -timeout returns {err exit out pid status truncated} doc machteld/command/child#wait}
             shutdown {options {} returns {stdin windows} doc machteld/command/child#shutdown}
@@ -183,7 +184,7 @@ set ::machteld::manifest::native {
     run {
         kind c domain RUN codes {badvalue launch limit notfound oserror usage}
         doc machteld/command/run
-        options {-arg0 -breakaway -console -cpu -dir -env -inherit -mem -onerr -onout -stdin -timeout -truncate -wait}
+        options {-arg0 -breakaway -console -cpu -desktop -dir -env -inherit -mem -onerr -onout -stdin -timeout -truncate -wait}
         returns {err exit out pid status truncated}
         limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 65536}
     }

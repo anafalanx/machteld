@@ -234,6 +234,7 @@ typedef struct child_s {
     Tcl_Channel     owned_channels[3]; /* live only until its close handler fires */
     ULONGLONG       deadline;    /* GetTickCount64() by which it must be done */
     wj_window_mode  window;
+    wj_desktop     *desktop;     /* where its windows are; NULL: where ours are */
     wj_presentation presentation;
     unsigned        shutdown_windows;
     int             shutdown_stdin;
@@ -245,6 +246,7 @@ typedef struct child_s {
     Tcl_WideInt     scope;       /* the `scope` whose body started it, 0 when none did */
     struct child_s *next;        /* registry chain */
 } child_t;
+
 /* Client data shared by the verbs: the root job and live resource registries.
  * The supervisor owns the root job but is deliberately not a member: closing a
  * KILL_ON_JOB_CLOSE job containing the host would replace its intended process
@@ -252,6 +254,7 @@ typedef struct child_s {
 typedef struct {
     Tcl_Interp *interp;
     wj_job  *root;
+    wj_desktop *desktop;  /* for -desktop private: one for all, from the first use on */
     child_t *children;    /* singly-linked list of tracked children */
     struct pty_s *ptys;   /* singly-linked list of open ptys */
     struct watch_s *watches; /* singly-linked list of open directory watches */
@@ -311,6 +314,7 @@ typedef struct {
     Tcl_Obj           *onexit;
     wj_window_mode     window;
     int                no_console; /* -console none: start without any console */
+    int                private_desktop; /* -desktop private: its windows are on no screen */
     int                breakaway;  /* -breakaway allow: it may start processes that leave our jobs */
     int                root_only;  /* -wait root: the end of the program itself ends the whole tree */
     int                all_output; /* -truncate error: output that does not fit is an error */
@@ -339,7 +343,8 @@ enum {
     OPT_BREAKAWAY = 1u << 14,
     OPT_WAIT     = 1u << 15,
     OPT_TRUNCATE = 1u << 16,
-    OPT_WINSIZE  = 1u << 17
+    OPT_WINSIZE  = 1u << 17,
+    OPT_DESKTOP  = 1u << 18
 };
 
 /* The domain names the public command, not the internal helper. */
@@ -481,7 +486,8 @@ done:
 
 static const struct { const char *name; unsigned bit; } option_names[] = {
     { "-arg0", OPT_ARG0 },         { "-breakaway", OPT_BREAKAWAY }, { "-channels", OPT_CHANNELS },
-    { "-console", OPT_CONSOLE },   { "-cpu", OPT_CPU },             { "-dir", OPT_DIR },
+    { "-console", OPT_CONSOLE },   { "-cpu", OPT_CPU },             { "-desktop", OPT_DESKTOP },
+    { "-dir", OPT_DIR },
     { "-env", OPT_ENV },           { "-inherit", OPT_INHERIT },     { "-mem", OPT_MEM },
     { "-onerr", OPT_ONERR },       { "-onexit", OPT_ONEXIT },       { "-onout", OPT_ONOUT },
     { "-stdin", OPT_STDIN },       { "-timeout", OPT_TIMEOUT },     { "-truncate", OPT_TRUNCATE },
@@ -574,9 +580,10 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
             o->onexit = value;
             break;
         }
-        case OPT_CONSOLE: case OPT_BREAKAWAY: case OPT_WAIT: case OPT_TRUNCATE: {
+        case OPT_CONSOLE: case OPT_DESKTOP: case OPT_BREAKAWAY: case OPT_WAIT: case OPT_TRUNCATE: {
             static const struct { unsigned bit; const char *words[3]; size_t field; } choices[] = {
                 { OPT_CONSOLE,   { "default", "none" }, offsetof(run_opts, no_console) },
+                { OPT_DESKTOP,   { "default", "private" }, offsetof(run_opts, private_desktop) },
                 { OPT_BREAKAWAY, { "deny", "allow" },   offsetof(run_opts, breakaway) },
                 { OPT_WAIT,      { "tree", "root" },    offsetof(run_opts, root_only) },
                 { OPT_TRUNCATE,  { "keep", "error" },   offsetof(run_opts, all_output) }
@@ -912,8 +919,14 @@ static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx,
     c->doneEv = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (c->doneEv == NULL) goto fail;
     void *jobs[2];
+    if (o->private_desktop && ctx->desktop == NULL && (ctx->desktop = wj_desktop_new(err)) == NULL) goto fail;
+    c->desktop = o->private_desktop ? ctx->desktop : NULL;
+    /* A console program away from the screen has no business with our console
+     * either, unless it is to use our standard streams. */
     wj_start start = { .exe = exe, .argc = cargc, .dir = o->dir, .env = o->env_block, .jobs = jobs,
-                       .io = &io, .no_console = o->no_console, .window = o->window };
+                       .io = &io, .window = o->window, .desktop = c->desktop,
+                       .console = o->no_console ? WJ_CONSOLE_NONE
+                                  : c->desktop != NULL && !o->inherit ? WJ_CONSOLE_OWN : WJ_CONSOLE_SHARED };
     c->job = command_job(ctx, o, jobs, &start.njobs, err);
     if (c->job == NULL) goto fail;
     argv = argv_with_arg0(o, cargc, cargv, err);
@@ -1058,6 +1071,7 @@ static int child_reap(child_t *c, unsigned wait_ms, const char **err) {
     *err = c->reap_error;
     return c->reap_error ? -1 : 0;
 }
+
 /* The one result shape, shared by `run` and `child wait`. `alive` says the child
  * is STILL RUNNING -- only `child wait` can produce that, when the caller's own
  * -timeout bound expired without the child finishing. The shape does not fork
@@ -1297,7 +1311,7 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
     run_opts o;
     unsigned allowed = OPT_TIMEOUT | OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 |
                        OPT_STDIN | OPT_ENV | OPT_ONOUT | OPT_ONERR | OPT_INHERIT | OPT_BREAKAWAY |
-                       OPT_CONSOLE | OPT_WAIT | OPT_TRUNCATE;
+                       OPT_CONSOLE | OPT_WAIT | OPT_TRUNCATE | OPT_DESKTOP;
     if (parse_opts(interp, "RUN", objc, objv, 1, allowed, &o) != TCL_OK) return TCL_ERROR;
     /* Inherit and capture are exclusive, for the reason channels and capture
      * are: there is no pipe of ours to read, so a callback could never fire and
@@ -1336,26 +1350,106 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 }
 /* ---- ::machteld::child ------------------------------------------------- */
 
+/* The name of a window class for Windows. It is in `wide`, which the caller frees. */
+static int class_of(Tcl_Interp *interp, Tcl_Obj *value, Tcl_DString *wide, const wchar_t **name) {
+    Tcl_Size len;
+    const char *text = Tcl_GetStringFromObj(value, &len);
+    Tcl_DStringInit(wide);
+    *name = len <= 4 * 255 ? Tcl_UtfToWCharDString(text, len, wide) : NULL;
+    size_t units = (size_t)Tcl_DStringLength(wide) / sizeof(wchar_t);
+    if (*name != NULL && units > 0 && units <= 255 && wmemchr(*name, L'\0', units) == NULL) return TCL_OK;
+    Tcl_DStringFree(wide);
+    Tcl_DStringInit(wide);
+    return mt_error(interp, "CHILD", "badvalue", "-class requires 1 to 255 UTF-16 units without NUL");
+}
+
+static unsigned char *png_number(unsigned char *out, unsigned long value) {
+    for (int shift = 24; shift >= 0; shift -= 8) *out++ = (unsigned char)(value >> shift);
+    return out;
+}
+
+static unsigned char *png_chunk(unsigned char *out, const char *kind, const unsigned char *data, Tcl_Size n) {
+    unsigned char *body = png_number(out, (unsigned long)n);
+    memcpy(body, kind, 4);
+    if (n > 0) memcpy(body + 4, data, (size_t)n);
+    return png_number(body + 4 + n, Tcl_ZlibCRC32(0, body, n + 4));
+}
+
+/* A picture as the bytes of a PNG file. */
+static int png_result(Tcl_Interp *interp, const wj_picture *picture) {
+    Tcl_Obj *rows = Tcl_NewByteArrayObj(picture->pixels, (Tcl_Size)picture->size);
+    Tcl_IncrRefCount(rows);
+    int rc = Tcl_ZlibDeflate(interp, TCL_ZLIB_FORMAT_ZLIB, rows, TCL_ZLIB_COMPRESS_DEFAULT, NULL);
+    Tcl_DecrRefCount(rows);
+    if (rc != TCL_OK) return mt_error(interp, "CHILD", "oserror", "cannot compress the picture");
+    Tcl_Size n = 0;
+    Tcl_Obj *packed = Tcl_GetObjResult(interp), *file = Tcl_NewObj();
+    const unsigned char *data = Tcl_GetByteArrayFromObj(packed, &n);
+    static const unsigned char signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    unsigned char head[13], *out = Tcl_SetByteArrayLength(file, (Tcl_Size)sizeof(signature) + 3 * 12 + 13 + n);
+    memcpy(out, signature, sizeof(signature));
+    memcpy(png_number(png_number(head, (unsigned long)picture->width), (unsigned long)picture->height),
+           (const unsigned char[]){ 8, 2, 0, 0, 0 }, 5); /* 8 bits each of red, green and blue */
+    out = png_chunk(out + sizeof(signature), "IHDR", head, sizeof(head));
+    (void)png_chunk(png_chunk(out, "IDAT", data, n), "IEND", NULL, 0);
+    Tcl_SetObjResult(interp, file);
+    return TCL_OK;
+}
+
+static int child_photo(Tcl_Interp *interp, child_t *c, int objc, Tcl_Obj *const objv[]) {
+    const wchar_t *window_class = NULL;
+    const char *title = NULL, *err = NULL;
+    Tcl_DString wide;
+    Tcl_DStringInit(&wide);
+    for (int i = 3; i < objc; i += 2) {
+        const char *option = Tcl_GetString(objv[i]);
+        int class_given = strcmp(option, "-class") == 0;
+        if (i + 1 == objc || (!class_given && strcmp(option, "-title") != 0)) {
+            Tcl_DStringFree(&wide);
+            return mt_error(interp, "CHILD", "usage", "child photo token ?-class name? ?-title pattern?");
+        }
+        if (!class_given) {
+            title = Tcl_GetString(objv[i + 1]);
+        } else {
+            Tcl_DStringFree(&wide);
+            if (class_of(interp, objv[i + 1], &wide, &window_class) != TCL_OK) return TCL_ERROR;
+        }
+    }
+    wj_picture picture = {0};
+    int found = c->reaped ? 0 : wj_photograph(c->job, c->desktop, window_class, title, &picture, &err);
+    Tcl_DStringFree(&wide);
+    if (found == 0) return mt_errorf(interp, "CHILD", "notfound", "\"%s\" shows no window%s", c->token,
+                                     window_class != NULL || title != NULL ? " of that class or title" : "");
+    if (found < 0) return mt_error(interp, "CHILD", "oserror", err);
+    int rc = png_result(interp, &picture);
+    free(picture.pixels);
+    return rc;
+}
+
 static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     proc_ctx *ctx = (proc_ctx *)cd;
-    static const char *const subs[] = { "start", "wait", "kill", "info", "list", "close", "present", "shutdown", NULL };
-    enum { START, WAIT, KILL, INFO, LIST, CLOSE, PRESENT, SHUTDOWN };
+    static const char *const subs[] = { "start", "wait", "kill", "info", "list", "close", "present", "shutdown", "photo", NULL };
+    enum { START, WAIT, KILL, INFO, LIST, CLOSE, PRESENT, SHUTDOWN, PHOTO };
     int idx;
     if (objc < 2) {
         return mt_error(interp, "CHILD", "usage", "child subcommand ?arg ...?");
     }
     if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
-        return mt_errorf(interp, "CHILD", "usage", "unknown subcommand \"%s\": expected start, wait, kill, info, list, close, present or shutdown", Tcl_GetString(objv[1]));
+        return mt_errorf(interp, "CHILD", "usage", "unknown subcommand \"%s\": expected start, wait, kill, info, list, close, present, shutdown or photo", Tcl_GetString(objv[1]));
 
     if (idx == START) {
         run_opts o;
         unsigned allowed = OPT_TIMEOUT | OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 |
                            OPT_STDIN | OPT_ENV | OPT_CHANNELS | OPT_CONSOLE | OPT_WINDOW | OPT_ONEXIT |
-                           OPT_BREAKAWAY;
+                           OPT_BREAKAWAY | OPT_DESKTOP;
         if (parse_opts(interp, "CHILD", objc, objv, 2, allowed, &o) != TCL_OK) return TCL_ERROR;
         if (o.channels && o.stdin_obj != NULL) {
             return mt_error(interp, "CHILD", "usage",
                             "-channels cannot be combined with -stdin: write to the stdin channel instead");
+        }
+        if (o.private_desktop && o.window == WJ_WINDOW_VISIBLE) {
+            return mt_error(interp, "CHILD", "usage",
+                            "-window visible cannot be combined with -desktop private: that desktop is on no screen");
         }
         int cargc = 0;
         const char **cargv = launch_words(interp, "CHILD", objc, objv, &o, "child start ?option value ...?", &cargc);
@@ -1422,7 +1516,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         if (objc != 3) return mt_error(interp, "CHILD", "usage", "child shutdown token");
         Tcl_Channel input = NULL;
         if (!c->shutdown_requested && WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT) {
-            if (wj_request_close(c->job, &c->shutdown_windows) < 0)
+            if (wj_request_close(c->job, c->desktop, &c->shutdown_windows) < 0)
                 return mt_error(interp, "CHILD", "oserror", "could not request child window closure");
             if (c->owned_channels[0] != NULL &&
                     Tcl_GetChannel(interp, c->chIn, NULL) == c->owned_channels[0]) {
@@ -1450,16 +1544,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         Tcl_DString wide;
         Tcl_DStringInit(&wide);
         const wchar_t *filter = NULL;
-        if (objc == 5) {
-            Tcl_Size len;
-            const char *text = Tcl_GetStringFromObj(objv[4], &len);
-            if (len <= 4 * 255) filter = Tcl_UtfToWCharDString(text, len, &wide);
-            size_t units = (size_t)Tcl_DStringLength(&wide) / sizeof(wchar_t);
-            if (!filter || units == 0 || units > 255 || wmemchr(filter, L'\0', units) != NULL) {
-                Tcl_DStringFree(&wide);
-                return mt_error(interp, "CHILD", "badvalue", "-class requires 1 to 255 UTF-16 units without NUL");
-            }
-        }
+        if (objc == 5 && class_of(interp, objv[4], &wide, &filter) != TCL_OK) return TCL_ERROR;
         wj_window_facts facts = {0};
         const char *err = NULL;
         int failed = !c->reaped && wj_present(c->job, filter, &c->presentation, &facts, &err) != 0;
@@ -1476,6 +1561,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         Tcl_SetObjResult(interp, d);
         return TCL_OK;
     }
+    case PHOTO: return child_photo(interp, c, objc, objv);
     case KILL: {
         if (objc != 3 && objc != 4) return mt_error(interp, "CHILD", "usage", "child kill token ?exitCode?");
         unsigned code = 1;
@@ -1486,7 +1572,6 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
             code = (unsigned)v;
         }
         /* What has ended by itself keeps its result. */
-
         unsigned active = 0;
         const char *ignored = NULL;
         if (!c->reaped && wj_job_active(c->job, &active, &ignored) == 0 && active > 0) {
@@ -2678,6 +2763,8 @@ static void proc_cleanup(void *cd) {
         (void)watch_free(ctx, w);
     }
     if (ctx->root) { wj_job_free(ctx->root); ctx->root = NULL; }
+    wj_desktop_free(ctx->desktop);
+    ctx->desktop = NULL;
 }
 
 static void proc_atexit(void *cd) {

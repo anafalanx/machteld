@@ -17,7 +17,8 @@ Machteld's root Job Object and its own kill-on-close job before user code runs.
 run ?-timeout duration? ?-mem size? ?-cpu duration? ?-dir path? \
     ?-env dict? ?-arg0 word? ?-stdin bytes? ?-onout script? \
     ?-onerr script? ?-inherit? ?-console default|none? \
-    ?-breakaway deny|allow? ?-wait tree|root? ?-truncate keep|error? \
+    ?-desktop default|private? ?-breakaway deny|allow? \
+    ?-wait tree|root? ?-truncate keep|error? \
     ?--? command ?arg ...?
 ```
 
@@ -65,7 +66,11 @@ Use `--` when `command` or one of its arguments could be read as an option.
   nothing flashes on the screen. `-console none` starts it without any console.
   That saves the process that Windows runs for each console, and suits a
   program that only uses its standard streams. But a console program that such a
-  program starts itself can then open a window.
+  program starts itself can then open a window. A console without a window has the
+  code page that Windows gives every new console. Some programs also use it for
+  what they write to a pipe.
+- `-desktop private` starts the program on a desktop of its own. See
+  [A private desktop](#a-private-desktop).
 - `-breakaway allow` lets the program, and what it starts, start processes that
   leave the job: a Machteld program can then `detach`, and a build tool can leave
   its server behind. Only a process that asks Windows for it leaves
@@ -106,6 +111,26 @@ A `.bat` or `.cmd` file is run by `cmd.exe`, with every argument quoted so that
 its characters stay text. An argument with a line break cannot be passed to one
 and is refused. A program may have a path of any length. A batch file with one
 of 260 characters or more is given to `cmd.exe` by its short name.
+
+### A private desktop
+
+With `-desktop private`, `run` and `child start` put the windows of a program, and
+of what it starts, on a desktop that is on no screen. Nothing there is seen by
+the user, takes the keyboard from another program, or moves the mouse pointer. It
+is meant for tests of programs with windows, and for a tool that insists on
+showing one. All programs that an interpreter starts in this way share one
+desktop. It is made at the first use and is gone with the interpreter.
+`child photo` shows what is on it.
+
+A console program there gets a console of its own without a window, unless it
+uses the standard streams of this program with `-inherit`.
+
+Some things still reach the user. Sound and the clipboard are shared. A program
+can hand its work to one that already runs on the user's desktop, as browsers,
+Explorer and apps from the Store do. And when a program with windows starts a
+console program without asking for a hidden console, Windows may show that in
+Windows Terminal, on the user's desktop. A private desktop is no boundary for a
+program that means harm.
 
 ## Results
 

@@ -220,6 +220,12 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
             goto done;
         }
     }
+    if (s->desktop != NULL) {
+        six.StartupInfo.lpDesktop = wj_desktop_name(s->desktop);
+        /* The user will see no window of this program, so the mouse pointer
+         * should not announce one. */
+        six.StartupInfo.dwFlags |= STARTF_FORCEOFFFEEDBACK;
+    }
     if (s->window != WJ_WINDOW_DEFAULT) {
         six.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
         six.StartupInfo.wShowWindow = s->window == WJ_WINDOW_HIDDEN ? SW_HIDE : SW_SHOWNORMAL;
@@ -232,13 +238,14 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
         /* A console of its own, so that closing ours does not end it; without a
          * window, and there for the console programs it starts. */
         flags |= CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-    } else if (s->no_console) {
+    } else if (s->console == WJ_CONSOLE_NONE) {
         /* DETACHED_PROCESS controls console attachment only. Explicit pipes and
          * the Job Objects still belong to the supervised launch. */
         flags |= DETACHED_PROCESS;
-    } else if (s->pseudoconsole == NULL && GetConsoleCP() == 0 && s->window != WJ_WINDOW_VISIBLE) {
-        /* We have no console that it could share. For a console program Windows
-         * would then open a new one with a window on the screen; this is one
+    } else if (s->console == WJ_CONSOLE_OWN ||
+               (s->pseudoconsole == NULL && GetConsoleCP() == 0 && s->window != WJ_WINDOW_VISIBLE)) {
+        /* When we have no console that it could share, Windows would open a new
+         * one for a console program, with a window on the screen. This is one
          * without, which the console programs it starts share in turn. Programs
          * with windows of their own are not affected. */
         flags |= CREATE_NO_WINDOW;

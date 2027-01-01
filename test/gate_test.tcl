@@ -160,6 +160,10 @@ check {wrapped application window and icon checks use the release's private desk
 check {the release exercises supervised child window startup and Tk callbacks on its private desktop} [expr {
     [lmap arg [dict get $windowStep argv] {file tail $arg}] eq
     {desktop_runner.exe machteld.exe child_window_test.tcl window_fixture.exe}}]
+set desktopStep [lindex $releasePlan [lsearch -exact $releaseLabels {isolated child desktop and photographs}]]
+check {the release keeps the windows of the desktop tests off the screen even when that feature fails} [expr {
+    [lmap arg [dict get $desktopStep argv] {file tail $arg}] eq
+    {desktop_runner.exe --timeout-seconds 300 machteld.exe child_desktop_test.tcl window_fixture.exe}}]
 check {release compiles the process fixture once, first} \
     [expr {[lsearch -all $releaseLabels {fixture process_fixture.c}] eq {0}}]
 check {release plans the groups in order} \

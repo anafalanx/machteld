@@ -654,6 +654,43 @@ foreach {name script expected} [list \
     check $name [expr {[errcode_of $script] eq $expected}]
 }
 
+# A desktop of our own: one for all programs of an interpreter, never the one on
+# the screen, and gone with the interpreter. What programs show there, and how to
+# see it, is tested in child_desktop_test.tcl.
+proc desktop_of {args} { return [dict get [run {*}$args -- $::FIXTURE desktop-name] out] }
+proc desktop_exists {name} { return [dict get [run -- $::FIXTURE desktop-exists $name] out] }
+set ours [desktop_of]
+set private [desktop_of -desktop private]
+check "-desktop private is another desktop ($private)" [expr {
+    $private ne $ours && $private ne {} && [desktop_of -desktop default] eq $ours}]
+set token [child start -desktop private -- $FIXTURE desktop-name]
+check "all programs of an interpreter share it" [expr {
+    [dict get [child wait $token] out] eq $private && [desktop_exists $private]}]
+child close $token
+set other [interp create]
+try {
+    interp eval $other {load {} machteldproc}
+    interp eval $other [list ::machteld::child start -desktop private -- $FIXTURE hang 60000]
+    set theirs [dict get [interp eval $other [list ::machteld::run -desktop private -- $FIXTURE desktop-name]] out]
+    check "another interpreter has one of its own" [expr {$theirs ni [list $ours $private] && [desktop_exists $theirs]}]
+} finally { interp delete $other }
+for {set round 0} {$round < 200 && [desktop_exists $theirs]} {incr round} { after 20 }
+check "it is gone with its interpreter" [expr {![desktop_exists $theirs] && [desktop_exists $private]}]
+set state [dict get [run -desktop private -- $FIXTURE console-state] out]
+check "a console program there has a console of its own, without a window" [expr {
+    [dict get $state codepage] > 0 && ![dict get $state window] && [dict get $state shared] == 1}]
+check "-desktop takes default or private, and private shows nothing" [expr {
+    [errcode_of {run -desktop mine -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue} &&
+    [errcode_of {child start -desktop private -window visible -- $FIXTURE ok x}] eq {MACHTELD CHILD usage} &&
+    [errcode_of {detach -desktop private -- $FIXTURE ok x}] eq {MACHTELD DETACH usage}}]
+set token [child start -- $FIXTURE hang 20000]
+check "a program without a window has no photograph" [expr {
+    [errcode_of {child photo $token}] eq {MACHTELD CHILD notfound} &&
+    [errcode_of {child photo $token -class}] eq {MACHTELD CHILD usage} &&
+    [errcode_of {child photo $token -name x}] eq {MACHTELD CHILD usage} &&
+    [errcode_of {child photo $token -class {}}] eq {MACHTELD CHILD badvalue}}]
+child close $token
+
 # A token belongs to one interpreter and is unique in the process. In another
 # interpreter, which has a child, a pty and a watch of its own, it names nothing:
 # it must not stand for one of those.
@@ -942,7 +979,9 @@ check "repeated PTY sends release their private writer handles" [expr {
 # full output pipe would otherwise stop ConHost from consuming more input. Run
 # the regression under a supervised outer timeout so a future circular wait is
 # a bounded failure rather than a hung test lane. The sentinels prove that bytes
-# drained to break backpressure remain available to `pty read` in order.
+# drained to break backpressure remain available to `pty read` in order. Each
+# pipe holds 4 KiB, so this is ample. It is not more because ConHost draws the
+# whole input line anew for every few characters: 128 KiB can take it minutes.
 set pty_large [file join $WORK pty-large-send.tcl]
 set channel [open $pty_large w]
 puts $channel {package require machteld}
@@ -951,7 +990,7 @@ puts $channel {
     try {
         set payload "MACHTELD-PTY-BEGIN-"
         set markers {}
-        for {set index 0} {$index < 128} {incr index} {
+        for {set index 0} {$index < 16} {incr index} {
             set marker [format "<M%03d>" $index]
             lappend markers $marker
             append payload $marker [string repeat Q 1024]

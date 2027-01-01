@@ -303,6 +303,8 @@ proc ::gate::plan {settings} {
                     [file join $test desktop_test.tcl] $windowFixture $catalogFixture] timeout 120s
                 addStep steps integration "isolated child window startup and callbacks" [list $privateRunner $runtime \
                     [file join $test child_window_test.tcl] $windowFixture] timeout 90s
+                addStep steps integration "isolated child desktop and photographs" [list $privateRunner --timeout-seconds 300 $runtime \
+                    [file join $test child_desktop_test.tcl] $windowFixture] timeout 360s
                 addStep steps integration "isolated browser lifecycle" [list $privateRunner $runtime \
                     [file join $test browser_test.tcl]] timeout 120s
                 addStep steps integration "isolated shortcut to a relocated archive" [list $privateRunner $runtime \

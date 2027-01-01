@@ -147,9 +147,32 @@ typedef struct {
 int wj_present(wj_job *job, const wchar_t *window_class, wj_presentation *history,
                wj_window_facts *facts, const char **err);
 
-/* Post WM_CLOSE to ordinary top-level windows owned by this job on the
- * caller's desktop. The application decides whether to honor each request. */
-int wj_request_close(wj_job *job, unsigned *posted);
+/* A desktop of our own beside the one on the screen. Nothing on it is ever
+ * visible to the user or gets the keyboard. It is gone when it is freed and no
+ * process uses it any more. */
+typedef struct wj_desktop wj_desktop;
+wj_desktop *wj_desktop_new(const char **err);
+void wj_desktop_free(wj_desktop *desktop);
+wchar_t *wj_desktop_name(wj_desktop *desktop); /* with its window station, for CreateProcess */
+
+/* Post WM_CLOSE to ordinary top-level windows owned by this job on `desktop`
+ * (NULL: the caller's). The application decides whether to honor each request. */
+int wj_request_close(wj_job *job, wj_desktop *desktop, unsigned *posted);
+
+/* A picture of a window: rows of 24-bit RGB from the top, each row preceded by
+ * one zero byte, as PNG wants them. Free pixels. */
+typedef struct {
+    unsigned char *pixels;
+    size_t size;
+    int width, height;
+} wj_picture;
+
+/* Photograph the topmost visible window of this job on `desktop` (NULL: the
+ * caller's) whose class and title fit; NULL accepts any. The class is compared
+ * without regard to case, the title is a pattern for string match. 1: done; 0:
+ * there is no such window; -1: *err says why not. */
+int wj_photograph(wj_job *job, wj_desktop *desktop, const wchar_t *window_class, const char *title,
+                  wj_picture *picture, const char **err);
 
 /* ---- born-in-job launch (winjob_launch.c) ------------------------------ */
 
@@ -165,6 +188,12 @@ typedef enum {
     WJ_WINDOW_DEFAULT, WJ_WINDOW_VISIBLE, WJ_WINDOW_HIDDEN
 } wj_window_mode;
 
+typedef enum {
+    WJ_CONSOLE_SHARED,          /* ours; where we have none, one without a window */
+    WJ_CONSOLE_OWN,             /* one of its own, without a window */
+    WJ_CONSOLE_NONE
+} wj_console;
+
 typedef struct {
     const char *exe;            /* absolute, from wj_find_program */
     int argc;
@@ -175,8 +204,9 @@ typedef struct {
     int njobs;                  /* 0: a process that is to outlive us */
     const wj_stdio *io;         /* or: */
     void *pseudoconsole;        /* which supplies the standard handles itself */
-    int no_console;             /* the process gets no console at all */
+    wj_console console;
     wj_window_mode window;
+    wj_desktop *desktop;        /* NULL: ours */
 } wj_start;
 
 /* Start a process born into its jobs at CreateProcess
@@ -185,10 +215,10 @@ typedef struct {
  * caller's handles are never mutated. Batch targets (.bat/.cmd) are routed
  * through a defensively quoted cmd.exe.
  *
- * A console program shares our console. Where there is none it gets one without a
- * window, which the console programs it starts share in turn; a window is left
- * to it only when `window` asks for a visible one. WJ_WINDOW_VISIBLE also grants
- * foreground permission before the first thread runs.
+ * What `console` says holds for a console program. One without a window is shared
+ * by the console programs it starts in turn. Where we have no console, a window
+ * is left to it only when `window` asks for a visible one. WJ_WINDOW_VISIBLE also
+ * grants foreground permission before the first thread runs.
  *
  * Without jobs the process gets a console and a process group of its own and
  * leaves the job that we are in ourselves. When that job ends its members with

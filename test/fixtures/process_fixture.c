@@ -535,6 +535,17 @@ int wmain(int argc, wchar_t **argv) {
         return delay == UINT32_MAX ? EXIT_USAGE
                                    : descendant_parent(delay, argv[3]);
     }
+    if (wcscmp(argv[1], L"desktop-name") == 0 && argc == 2) {
+        char name[256];
+        DWORD needed;
+        return GetUserObjectInformationA(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, name, sizeof(name), &needed) &&
+               write_text(GetStdHandle(STD_OUTPUT_HANDLE), name) ? 0 : EXIT_OUTPUT;
+    }
+    if (wcscmp(argv[1], L"desktop-exists") == 0 && argc == 3) {
+        HDESK desktop = OpenDesktopW(argv[2], 0, FALSE, DESKTOP_READOBJECTS);
+        if (desktop != NULL) CloseDesktop(desktop);
+        return write_text(GetStdHandle(STD_OUTPUT_HANDLE), desktop != NULL ? "1" : "0") ? 0 : EXIT_OUTPUT;
+    }
     if (wcscmp(argv[1], L"terminal-size") == 0 && argc == 4) {
         return terminal_size(milliseconds(argv[2]), milliseconds(argv[3]));
     }

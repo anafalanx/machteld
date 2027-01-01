@@ -46,7 +46,9 @@ expects the full application runtime, and open its database connection there.
 - Process control: `run`, `child`, `wait`, `scope`, and `detach`.
 - Interactive processes: `pty`.
 - Windows desktop: `child present` shows the state of a supervised application
-  window. `desktop windows` lists open application windows and `desktop activate`
+  window. `child start -desktop private` keeps windows off the screen, and `child
+  photo` takes a picture of one.
+  `desktop windows` lists open application windows and `desktop activate`
   requests foreground for a selected window. `desktop open` dispatches a local
   document to its associated viewer. `desktop apps` lists Start-menu shortcuts
   and Store applications. `desktop launch` opens a selected application, and
@@ -67,6 +69,7 @@ Use `docs list -scope machteld -type command` for the palette and `docs list -sc
 | --- | --- |
 | Browser profiles, navigation and readiness | `machteld/command/browser` |
 | Initial visibility of supervised children | `machteld/command/child#start` |
+| Windows off the screen, and pictures of windows | `machteld/command/child#start`, `machteld/command/child#photo` |
 | Windows on the desktop and foreground activation | `machteld/command/desktop#windows`, `machteld/command/desktop#activate` |
 | Installed applications, shortcuts, icons and launch targets | `machteld/command/desktop#apps`, `machteld/command/desktop#icon`, `machteld/command/desktop#launch` |
 | Explorer file drops on a Tk widget | `machteld/command/desktop#drop` |
