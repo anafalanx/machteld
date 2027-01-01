@@ -151,6 +151,21 @@ int main(int argc, char **argv) {
         { "saved by way of a second file", "+t ~t -a <t >a", 5, "{path t action removed} {path a action modified}" },
         { "a new name without the old one", ">b", 1, "{path b action added}" },
         { "a rename told in two reads", "<a | >b", 2, "{path b action renamed from a}" },
+        /* Windows mixes renames that happen in different folders at the same time. */
+        { "two renames at once, one after the other", "<x/a <y/b >x/c >y/d", 4,
+          "{path x/c action renamed from x/a} {path y/d action renamed from y/b}" },
+        { "two renames at once, one within the other", "<x/a <y/b >y/d >x/c", 4,
+          "{path y/d action renamed from y/b} {path x/c action renamed from x/a}" },
+        { "two renames at once, in a folder and above it", "<a <x/a >b >x/b", 4,
+          "{path b action renamed from a} {path x/b action renamed from x/a}" },
+        { "two renames at once, told in two reads", "<x/a <y/b >y/d | >x/c", 4,
+          "{path y/d action renamed from y/b} {path x/c action renamed from x/a}" },
+        { "an old and a new name in different folders", "<x/a >y/b", 2,
+          "{path x/a action removed} {path y/b action added}" },
+        { "a folder by its short name, then by its long one", "<LONGFO~1/a >longfolder/b", 2,
+          "{path longfolder/b action renamed from LONGFO~1/a}" },
+        { "the same, with a rename in another folder", "<longfolder/a <x/c >x/d >LONGFO~1/b", 4,
+          "{path x/d action renamed from x/c} {path LONGFO~1/b action renamed from longfolder/a}" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         tell(cases[i].changes);
@@ -168,6 +183,13 @@ int main(int argc, char **argv) {
     HANDLE later = CreateThread(NULL, 0, tell_later, (void *)">b", 0, NULL);
     expect("a read waits for the other half of a rename", "take",
            "{path c action modified} {path b action renamed from a}");
+    WaitForSingleObject(later, INFINITE);
+    CloseHandle(later);
+    tell("<x/a <y/b >y/d");
+    settled(3);
+    later = CreateThread(NULL, 0, tell_later, (void *)">x/c", 0, NULL);
+    expect("also when it is not the last change so far", "take",
+           "{path y/d action renamed from y/b} {path x/c action renamed from x/a}");
     WaitForSingleObject(later, INFINITE);
     CloseHandle(later);
     tell("<a");

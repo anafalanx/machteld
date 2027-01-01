@@ -43,7 +43,8 @@ The action of a path says what became of it, whatever happened in between:
 | `renamed` | It is there under a new name. `from` is the name it had before. |
 
 A rename to a name that was in use, or whose old name is in use again, gives a
-row for each of the two names instead.
+row for each of the two names instead. So does a move to another folder: Windows
+tells only that a file is gone there and that one is new here.
 
 With `-raw` the actions are `added`, `modified`, `removed`, `renamed-old` and
 `renamed-new`.

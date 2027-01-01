@@ -2285,6 +2285,7 @@ typedef struct watch_s {
     wevent *ev;
     size_t  n, cap;
     size_t  bytes;      /* what the queue takes, roughly */
+    int     renaming;   /* old names in the queue whose new ones have not come yet */
     int     dropped;    /* how often changes were lost: a full queue or buffer, or a name that is no text */
     int     recursive;
     char   *dir_path;   /* for diagnostics */
@@ -2315,6 +2316,8 @@ static void watch_push(watch_t *w, int action, char *path) {
     }
     w->ev[w->n++] = (wevent){ .action = action, .path = path };
     w->bytes += cost;
+    if (action == FILE_ACTION_RENAMED_OLD_NAME) w->renaming++;
+    if (action == FILE_ACTION_RENAMED_NEW_NAME && w->renaming > 0) w->renaming--;
 }
 
 /* Queue the changes in a buffer that Windows filled. Returns 0 when they make
@@ -2489,13 +2492,43 @@ typedef struct {
 } wpath;
 #define NO_PATH ((size_t)-1)
 
+/* An old name whose new one has not come yet. */
+typedef struct {
+    const char *name;
+    size_t origin;  /* what has it: this path itself, or the one that was renamed to it */
+} whalf;
+
+static size_t folder_length(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash != NULL ? (size_t)(slash - path) : 0;
+}
+
+/* What is renamed to `name`, or NO_PATH. Windows tells a rename as two changes, the
+ * old name and then the new one, both in one folder. It never mixes two renames in
+ * one folder, but it does mix those in different ones. So the old name is the last
+ * one in the same folder. The two can also write their folder differently, by its
+ * long and by its short (8.3) name; then it has to be the only one that is left. */
+static size_t watch_origin(whalf *halves, size_t *count, const char *name) {
+    size_t length = folder_length(name), i = *count;
+    while (i > 0 && (folder_length(halves[i - 1].name) != length || memcmp(halves[i - 1].name, name, length) != 0)) i--;
+    if (i == 0 && *count == 1 && (memchr(name, '~', length) != NULL ||
+                                  memchr(halves[0].name, '~', folder_length(halves[0].name)) != NULL)) i = 1;
+    if (i == 0) return NO_PATH;
+    size_t origin = halves[i - 1].origin;
+    memmove(halves + i - 1, halves + i, (*count - i) * sizeof(*halves));
+    --*count;
+    return origin;
+}
+
 /* Add one row per path, in the order in which the paths first occur: what
  * became of it, whatever happened in between. A file that is deleted and made
  * again, as many programs save, is there: `modified`. */
 static void watch_summary(Tcl_Obj *out, const wevent *ev, size_t n) {
     Tcl_HashTable index;
     wpath *paths = (wpath *)Tcl_Alloc((n + 1) * sizeof(*paths));
-    size_t count = 0, renamed = NO_PATH; /* the path whose new name comes next */
+    size_t count = 0, old_names = 0, half_count = 0;
+    for (size_t i = 0; i < n; i++) old_names += ev[i].action == FILE_ACTION_RENAMED_OLD_NAME;
+    whalf *halves = (whalf *)Tcl_Alloc((old_names + 1) * sizeof(*halves));
     Tcl_InitHashTable(&index, TCL_STRING_KEYS);
     for (size_t i = 0; i < n; i++) {
         int fresh, action = ev[i].action;
@@ -2510,10 +2543,11 @@ static void watch_summary(Tcl_Obj *out, const wevent *ev, size_t n) {
         size_t origin = p->source != NO_PATH ? p->source : at; /* of what has this name just now */
         p->present = action != FILE_ACTION_REMOVED && action != FILE_ACTION_RENAMED_OLD_NAME;
         if (action != FILE_ACTION_MODIFIED) p->source = NO_PATH;
-        if (action == FILE_ACTION_RENAMED_OLD_NAME) renamed = origin;
-        if (action == FILE_ACTION_RENAMED_NEW_NAME) { p->source = renamed; renamed = NO_PATH; }
+        if (action == FILE_ACTION_RENAMED_OLD_NAME) halves[half_count++] = (whalf){ .name = ev[i].path, .origin = origin };
+        if (action == FILE_ACTION_RENAMED_NEW_NAME) p->source = watch_origin(halves, &half_count, ev[i].path);
     }
     Tcl_DeleteHashTable(&index);
+    Tcl_Free(halves);
     /* A rename is one row when the old name was known and is gone, and the new
      * one was not there before. In every other case the two names have a row each. */
     for (size_t i = 0; i < count; i++) {
@@ -2675,11 +2709,13 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         return mt_error(interp, "WATCH", "oserror", "waiting for watch events failed");
 
     EnterCriticalSection(&w->lock);
-    if (!raw && !w->failed && w->n > 0 && w->ev[w->n - 1].action == FILE_ACTION_RENAMED_OLD_NAME) {
-        /* Windows reports a rename as two changes. The second is on its way. */
+    /* Windows tells a rename as two changes. The second one is on its way, unless it
+     * was lost. */
+    const ULONGLONG until = GetTickCount64() + 250;
+    for (ULONGLONG now; !raw && !w->failed && w->renaming > 0 && (now = GetTickCount64()) < until;) {
         ResetEvent(w->dataEv);
         LeaveCriticalSection(&w->lock);
-        (void)WaitForSingleObject(w->dataEv, 250);
+        (void)WaitForSingleObject(w->dataEv, (DWORD)(until - now));
         EnterCriticalSection(&w->lock);
     }
     /* What arrived before a failure is still told; the failure comes with the
@@ -2694,7 +2730,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     size_t n = w->n;
     wevent *ev = w->ev;
     int dropped = w->dropped;
-    w->ev = NULL; w->n = 0; w->cap = 0; w->bytes = 0; w->dropped = 0;
+    w->ev = NULL; w->n = 0; w->cap = 0; w->bytes = 0; w->renaming = 0; w->dropped = 0;
     if (!w->failed) ResetEvent(w->dataEv);
     LeaveCriticalSection(&w->lock);
 
