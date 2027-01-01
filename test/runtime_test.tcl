@@ -348,6 +348,24 @@ check "healthy items around poison still finish" [expr {
     [result_of [lindex $replies 2]] eq "after"}]
 pool close $pool_token
 
+# Pools and batches take their numbers from the sequence that children use, one
+# for the whole process. So a token is never given again, in any interpreter.
+set numbers {}
+set other [interp create]
+try {
+    interp eval $other {load {} machteldproc}
+    for {set round 0} {$round < 3} {incr round} {
+        set pool_token [pool create -width 1 -- $MT $WORKER]
+        lappend numbers [lindex [split $pool_token #] 1]
+        set batch [pool submit $pool_token {}]
+        set stranger [interp eval $other [list ::machteld::child start -- $MT --version]]
+        lappend numbers [lindex [split $stranger #] 1]
+        pool close $pool_token
+    }
+} finally { interp delete $other }
+check "a pool token is unique in the process, over interpreters and time" [expr {
+    [string is integer -strict [lindex $numbers 0]] && $numbers eq [lsort -unique -integer $numbers]}]
+
 set before [child list]
 scope { pool create -width 3 -- $MT $WORKER }
 check "scope reaps every pool worker" [expr {[child list] eq $before}]

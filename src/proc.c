@@ -206,7 +206,7 @@ typedef struct {
 static int child_completed(Tcl_Event *event, int flags);
 
 typedef struct child_s {
-    char            token[24];   /* "child#N"; empty for a run's transient child */
+    char            token[32];   /* "child#N"; empty for a run's transient child */
     wj_job         *job;         /* per-command job (tree-kill + limits) */
     void           *proc;        /* process handle; NULL once reaped */
     int             pid;
@@ -252,11 +252,8 @@ typedef struct {
     Tcl_Interp *interp;
     wj_job  *root;
     child_t *children;    /* singly-linked list of tracked children */
-    int      counter;     /* child token sequence */
     struct pty_s *ptys;   /* singly-linked list of open ptys */
-    int      pty_counter; /* pty token sequence */
     struct watch_s *watches; /* singly-linked list of open directory watches */
-    int      watch_counter;  /* watch token sequence */
 } proc_ctx;
 
 /* `wait` multiplexes over EVERY handle kind, not just children, so it resolves a
@@ -273,6 +270,14 @@ typedef struct {
 } waitable;
 
 static int watch_waitable(proc_ctx *ctx, const char *token, waitable *w);
+
+/* Tokens are unique in the whole process, for children, ptys, watches, pools and
+ * batches alike. One that strays into another interpreter names nothing there,
+ * instead of something of that interpreter's own. */
+static long long next_token(void) {
+    static LONG64 last;
+    return InterlockedIncrement64(&last);
+}
 
 static child_t *registry_find(proc_ctx *ctx, const char *token) {
     for (child_t *c = ctx->children; c; c = c->next) {
@@ -904,7 +909,7 @@ static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx,
     }
     /* No failure path follows: the supervisor uses c from here on. */
     if (track) {
-        snprintf(c->token, sizeof c->token, "child#%d", ++ctx->counter);
+        snprintf(c->token, sizeof c->token, "child#%lld", next_token());
         c->next = ctx->children;
         ctx->children = c;
     }
@@ -1651,7 +1656,7 @@ typedef struct pty_output_s {
 } pty_output_t;
 
 typedef struct pty_s {
-    char    token[24];
+    char    token[32];
     HPCON   hpc;
     wj_job *job;
     void   *proc;
@@ -1870,7 +1875,7 @@ static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int carg
 
     result->hpc = hpc; result->job = job; result->proc = proc;
     result->pid = pid; result->inW = inW; result->outR = outR;
-    snprintf(result->token, sizeof result->token, "pty#%d", ++ctx->pty_counter);
+    snprintf(result->token, sizeof result->token, "pty#%lld", next_token());
     result->next = ctx->ptys; ctx->ptys = result;
     hpc = NULL; job = NULL; inW = NULL; outR = NULL; /* ownership moved to result */
 
@@ -2103,7 +2108,7 @@ typedef struct {
 #define WATCH_QUEUE_MAX 8192
 
 typedef struct watch_s {
-    char    token[24];
+    char    token[32];
     HANDLE  dir;        /* the directory, opened FILE_LIST_DIRECTORY */
     HANDLE  thread;
     HANDLE  stopEv;     /* manual-reset: tells the reader thread to leave */
@@ -2372,7 +2377,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
             watch_free(ctx, w);
             return mt_error(interp, "WATCH", "oserror", "cannot allocate watch resources");
         }
-        snprintf(w->token, sizeof w->token, "watch#%d", ++ctx->watch_counter);
+        snprintf(w->token, sizeof w->token, "watch#%lld", next_token());
         w->next = ctx->watches;
         ctx->watches = w;
         w->thread = CreateThread(NULL, 0, watch_thread, w, 0, NULL);
@@ -2534,6 +2539,16 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     return TCL_OK;
 }
 
+/* ---- for the Tcl part -------------------------------------------------- */
+
+/* ::machteld::TokenNumber: the number of a token that Tcl code hands out. */
+static int TokenNumberCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    (void)cd;
+    if (objc != 1) { Tcl_WrongNumArgs(interp, 1, objv, NULL); return TCL_ERROR; }
+    Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)next_token()));
+    return TCL_OK;
+}
+
 /* ---- registration ------------------------------------------------------ */
 
 /* Shared by interpreter deletion and process exit. Channel ownership remains
@@ -2604,6 +2619,7 @@ int Machteldproc_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::machteld::detach", DetachCmd, ctx, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::pty", PtyCmd, ctx, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::watch", WatchCmd, ctx, NULL);
+    Tcl_CreateObjCommand(interp, "::machteld::TokenNumber", TokenNumberCmd, NULL, NULL);
     Tcl_CreateExitHandler(proc_atexit, ctx);
     Tcl_SetAssocData(interp, "machteld::proc", proc_interp_delete, ctx);
     return TCL_OK;

@@ -11,8 +11,8 @@ package require machteld 0.21
 # the command-line quoting and its allocation failures, UTF-8/UTF-16
 # conversion and Windows argv round trips, the JSON reader, emitter and typed
 # tree with yyjson over the JSON corpus and the adversarial inputs, the
-# filesystem and SQLite result boundaries, and the hash token sequence's
-# exhaustion. Tcl/Tk and SQLite are linked as built.
+# filesystem and SQLite result boundaries, and the life of hash contexts.
+# Tcl/Tk and SQLite are linked as built.
 #
 # The full harness is the last step of the gate's native-validation group, as
 # tools/native-analysis.ps1 was of the candidate's, and it also runs alone,
@@ -297,7 +297,7 @@ proc ::na::main {argv} {
             {JSON reader/emitter/typed-tree ownership with yyjson}
             {filesystem length/capacity boundaries}
             {SQLite result cleanup and HTTP header-key ownership}
-            {hash token sequence exhaustion}
+            {hash contexts, their tokens and their teardown}
             {aligned PCM allocation, startup failures and owner teardown order}
             {Cloud Files provider outcomes and encoding detector availability}
             {UDP lifetime and Windows network adapter errors}

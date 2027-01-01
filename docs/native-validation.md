@@ -45,7 +45,7 @@ public-network and visible-GUI acceptance remain separate opt-ins.
 | Wrapped application resources | The trapped driver stamps disposable copies, validates Windows version fields and icon images, and checks malformed inputs. The packaging tests also read the resources from finished executables. | Visual appearance on the owner's desktop |
 | Authored native code | GCC `-fanalyzer`, warnings as errors, required use-after-free diagnostic canary | Complete path coverage or absence of defects |
 | Command-line construction | Golden vectors, allocation-failure injection, Unicode/CRT round trips, malformed argument checks | Every third-party application's private argument parser |
-| Hash token allocation | Synthetic last-token/exhaustion test under undefined-behavior traps | Exhausting billions of tokens through the public interface |
+| Hash contexts | Two interpreters in one process, lengths beyond what the providers take, and teardown with live contexts, under undefined-behavior traps | Every provider and every length |
 | JSON | Existing JSONTestSuite plus fixed-seed malformed-byte mutations, NUL/Unicode keys and strings, depth composition, retained child values and repeated error paths | Unbounded fuzzing or heap-safety instrumentation |
 | Filesystem/publication | Malformed path refusal preserves candidate/destination, exact Unicode filenames, synthetic final-path capacity boundary, checked allocation arithmetic | A transaction against hostile concurrent namespace changes |
 | Store/HTTP ownership | Injected SQLite step/finalization errors and repeated-header key destruction | Instrumented SQLite internals or general database functionality |
@@ -94,8 +94,9 @@ complement, but do not replace, those missing tools.
   masquerades as an absent key.
 - Duplicate JSON object members and repeated HTTP headers now release redundant
   temporary Tcl key objects that the destination dictionary does not retain.
-- Hash-context token exhaustion is refused before incrementing past the signed
-  counter's limit, preserving existing tokens and one-shot hashing.
+- Each interpreter counted its handles for itself, so a token that strayed into
+  another interpreter could name one there. Tokens are now numbered once for the
+  whole process.
 
 Malformed UTF-8 refusal is an intentional tightening of invalid-input behavior,
 not a change to valid JSON. Existing implementation-defined corpus expectations

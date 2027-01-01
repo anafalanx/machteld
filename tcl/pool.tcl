@@ -27,7 +27,6 @@
 
 namespace eval ::machteld {
     variable POOL {}
-    variable POOL_SEQ 0
 }
 
 set ::machteld::POOL_ERRCAP 65536   ;# per pool, so a chatty worker cannot grow without bound
@@ -42,7 +41,6 @@ proc ::machteld::PoolBound {domain option value} {
 
 proc ::machteld::pool {args} {
     variable POOL
-    variable POOL_SEQ
     set subs {create submit batch call result wait info close}
 
     if {![llength $args]} {
@@ -100,7 +98,6 @@ proc ::machteld::pool {args} {
 
 proc ::machteld::PoolCreate {argl} {
     variable POOL
-    variable POOL_SEQ
     set width 4
     set maxtries 1
     set limits [dict create maxframe 16777216 maxitems 10000 maxbatch 67108864 maxresults 67108864]
@@ -132,7 +129,7 @@ proc ::machteld::PoolCreate {argl} {
     set cmd [lrange $argl $i end]
     if {![llength $cmd]} { Fail POOL usage "pool create: no command given" }
 
-    set tok pool#[incr POOL_SEQ]
+    set tok pool#[TokenNumber]
     dict set POOL $tok [dict create cmd $cmd launch $launch width $width maxtries $maxtries \
         limits $limits pending {} results {} inflight {} workers {} readers {} resumes {} nextid 0 \
         batchbytes 0 resultbytes 0 dead 0 requeued 0 errbuf "" fatal "" fatalcode {} \
@@ -259,7 +256,6 @@ proc ::machteld::PoolDiagnostic {tok message} {
 
 proc ::machteld::PoolSubmit {tok items callback} {
     variable POOL
-    variable POOL_SEQ
     if {[dict get $POOL $tok fatal] ne ""} {
         return -code error -errorcode [dict get $POOL $tok fatalcode] [dict get $POOL $tok fatal]
     }
@@ -307,7 +303,7 @@ proc ::machteld::PoolSubmit {tok items callback} {
     dict set POOL $tok tries {}
     dict set POOL $tok retrieved 0
     dict set POOL $tok callback $callback
-    set batch batch#[incr POOL_SEQ]
+    set batch batch#[TokenNumber]
     dict set POOL $tok batchToken $batch
     dict set POOL $tok batchbytes $bytes
     dict set POOL $tok submitted_once 1

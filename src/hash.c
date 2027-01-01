@@ -75,14 +75,13 @@ typedef struct {
 } digest_t;
 
 typedef struct hctx_s {
-    char token[24];
+    char token[32];
     digest_t digest;
     struct hctx_s *next;
 } hctx_t;
 
 typedef struct {
     hctx_t *ctxs;
-    int     seq;
 } hash_state;
 
 static hctx_t *hctx_find(hash_state *st, const char *token) {
@@ -288,11 +287,7 @@ static int HashCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
 
         if (idx == START) {
             if (objc != 3) { Tcl_WrongNumArgs(interp, 2, objv, "algorithm"); return TCL_ERROR; }
-            /* Tokens must never wrap, collide, or invoke signed overflow after
-             * a long-lived interpreter has consumed its sequence space. */
-            if (st->seq == INT_MAX) {
-                return hash_error(interp, "oserror", "hash token sequence exhausted");
-            }
+
             hctx_t *c = (hctx_t *)calloc(1, sizeof(*c));
             if (c == NULL) return hash_error(interp, "oserror", "out of memory");
             if (digest_open(interp, &c->digest, a, 0, NULL, 0) != TCL_OK) {
@@ -300,7 +295,10 @@ static int HashCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
                 free(c);
                 return TCL_ERROR;
             }
-            snprintf(c->token, sizeof c->token, "hash#%d", ++st->seq);
+            /* Unique in the whole process: a token that strays into another
+             * interpreter names nothing there, instead of a hash of its own. */
+            static LONG64 last;
+            snprintf(c->token, sizeof c->token, "hash#%lld", (long long)InterlockedIncrement64(&last));
             c->next = st->ctxs;
             st->ctxs = c;
             Tcl_SetObjResult(interp, Tcl_NewStringObj(c->token, -1));

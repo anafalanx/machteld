@@ -571,6 +571,30 @@ foreach {name script expected} [list \
     check $name [expr {[errcode_of $script] eq $expected}]
 }
 
+# A token belongs to one interpreter and is unique in the process. In another
+# interpreter, which has a child, a pty and a watch of its own, it names nothing:
+# it must not stand for one of those.
+set other [interp create]
+try {
+    interp eval $other {load {} machteldproc}
+    set starts [list "child start -- {$FIXTURE} hang 20000" "pty spawn -- {$FIXTURE} hang 20000" "watch start {$WORK}"]
+    set mine [lmap start $starts {eval $start}]
+    set theirs [lmap start $starts {interp eval $other ::machteld::$start}]
+    check "no token is given twice in a process" [expr {
+        [llength [lsort -unique [concat $mine $theirs]]] == 6}]
+    foreach {verb mineOne theirOne} [list child {*}[lmap l [list $mine $theirs] {lindex $l 0}] \
+            pty {*}[lmap l [list $mine $theirs] {lindex $l 1}] watch {*}[lmap l [list $mine $theirs] {lindex $l 2}]] {
+        set code [list MACHTELD [string toupper $verb] nohandle]
+        check "a $verb token of another interpreter is refused" [expr {
+            [errcode_of [list $verb info $theirOne]] eq $code && [errcode_of [list $verb close $theirOne]] eq $code &&
+            [errcode_of [list interp eval $other ::machteld::$verb close $mineOne]] eq $code}]
+    }
+    check "what the tokens stand for is untouched" [expr {
+        [dict get [child info [lindex $mine 0]] running] &&
+        [dict get [interp eval $other ::machteld::child info [lindex $theirs 0]] running]}]
+    foreach verb {child pty watch} token $mine { $verb close $token }
+} finally { interp delete $other }
+
 check "wait -any requires handles" [expr {
     [errcode_of {wait -any}] eq {MACHTELD WAIT usage}}]
 check "wait rejects unknown handle" [expr {
