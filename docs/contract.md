@@ -58,6 +58,9 @@ with `{MACHTELD ENTRY optin}`. A missing or damaged embedded prelude fails with
 `{MACHTELD ENTRY payload}`. These startup failures exit before the program can
 be evaluated. Programs from stdin are not accepted.
 
+The host's own verbs, its exit codes and the places where a failed start
+leaves its message are on the page `machteld/application/host`.
+
 Packages, modules, script libraries and encodings come from the executable
 alone, in every interpreter of the process. No environment variable and no
 folder beside the executable adds a place to search. A program adds the folders

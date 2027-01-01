@@ -175,9 +175,6 @@ puts [list [catalogueTitle] [binary encode hex $bytes] $refused]
     set nested [file join $source saved.machteld]
     host $caller failure pack $source -o $nested
     check "pack refuses an output inside its own input tree" [expr {![file exists $nested]}]
-    writeScript [file join $caller pack] "package require machteld\nputs DIRECT-SCRIPT\n"
-    check "an actual script named pack retains direct-entry precedence" \
-        [expr {[host $caller 0 pack] eq "DIRECT-SCRIPT"}]
 }
 
 proc projectArchives {work} {

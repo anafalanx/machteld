@@ -83,7 +83,8 @@ installations, and desktop access depend on the environment.
 
 Successful queries write `{"ok":true,"result":{...}}` to stdout and exit 0.
 The result carries `schema: 1`. Failed queries write one JSON error to stderr
-and exit 1. The error includes `domain`, `code`, `message` and `doc`.
+and exit 1, or 2 when the command line is wrong. The error includes `domain`,
+`code`, `message` and `doc`.
 Omitting `--json` returns the result as a Tcl dict.
 
 ## Constraints

@@ -22,11 +22,20 @@ machteld.exe pack source -o program.machteld
 machteld.exe wrap app.dict -o Program.exe --gui
 ```
 
+The first word is a verb or the program to run. The verbs are `check`, `docs`,
+`help`, `manifest`, `pack`, `version` and `wrap`, each with or without two
+leading dashes. `-h`, `-?` and `/?` stand for `help`. Any other word that begins
+with a dash is an error. `project` belonged to the X language, which left
+Machteld with version 31; 0.51 is the last version with it.
+
+A verb is always the verb, also when the current folder holds a file of that
+name. Start such a file by its path: `./pack`.
+
 `--version` prints the version number on one line: `31` in Machteld 31. It is the
 number that `package require machteld` returns and Windows shows in the file
 properties. The option takes no argument.
 
-The program receives the arguments after its name in Tcl's `argv` list. An attached interactive terminal can start a prompt by running the host with no program. For batch work, pass a UTF-8 program file. The first command is a literal `package require machteld`, optionally with a literal version requirement or `-exact`. The host rejects redirected program input, `-` and an explicit `-encoding` option. A direct application controls its own command-line options.
+The program receives the arguments after its name in Tcl's `argv` list. For batch work, pass a UTF-8 program file. The first command is a literal `package require machteld`, optionally with a literal version requirement or `-exact`. Without any word the host starts a prompt, which needs a console. It does not read programs from standard input. A direct application controls its own command-line options.
 
 ## Exit codes
 
@@ -34,6 +43,7 @@ The program receives the arguments after its name in Tcl's `argv` list. An attac
 | --- | --- |
 | 0 | The program reached its end, or the verb did its work. |
 | 1 | The program could not start, its first script ended with an error, or the verb failed. |
+| 2 | The command line is wrong: a word is unknown, missing or one too many. One line on the error stream names it. |
 | 70 | Tcl could not go on, for example because memory ran out. |
 
 A program that calls `exit` chooses its own code. A fault in native code ends
@@ -93,7 +103,8 @@ still require application tests.
 On success the host writes one JSON object to stdout and exits 0. The
 `result` contains `schema` (1), `kind`, absolute `path`, relative `entry`,
 selected application file count `files`, `executed` (false) and `doc`. On
-failure it writes `{"ok":false,"error":{...}}` to stderr and exits 1.
+failure it writes `{"ok":false,"error":{...}}` to stderr and exits 1, or 2 when
+the command line is wrong.
 Diagnostics carry `domain`, stable `code`, `message`, and `doc`. A file
 diagnostic includes its `path`, plus a one-based `line` when the parser can
 locate the error. Archive member diagnostics use `archive.machteld!/entry.tcl`.
@@ -107,7 +118,7 @@ Omit `--json` for a Tcl dict on success and a plain message on failure.
 schema 1 entry ui/start.tcl files {ui/start.tcl ui/views.tcl assets/title.txt}
 ```
 
-A renamed copy such as `notes.exe` runs an opted-in `notes.tcl` next to it when present. The executable selects the sibling independently of the current directory and passes its arguments to that script. A renamed host without a companion retains the usual host command line. `--docs` selects the reserved documentation route on the standard host. The convenience `docs`, `pack` and `wrap` words select a real same-named program file first.
+A renamed copy such as `notes.exe` runs an opted-in `notes.tcl` next to it when present. The executable selects the sibling independently of the current directory and passes its arguments to that script, also those that look like a verb. A renamed host without a companion retains the usual host command line.
 
 ## Standalone executables
 

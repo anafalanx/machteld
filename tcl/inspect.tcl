@@ -1,8 +1,15 @@
 # Shell inspection shares the entry parser, packaging inventory and live
 # command manifest. All inspected application inputs remain data.
+proc ::machteld::InspectOptions {domain verb words {known {}}} {
+    foreach word $words {
+        if {[string match -* $word] && $word ni $known} {Fail $domain usage "$verb: unknown option \"$word\""}
+    }
+}
+
 proc ::machteld::InspectCheck {args} {
+    InspectOptions CHECK check $args
     if {[llength $args] != 1 || [lindex $args 0] eq ""} {
-        Fail CHECK usage "usage: --check script-or-directory-or-project.dict-or-archive.machteld ?--json?"
+        Fail CHECK usage "usage: check script-or-directory-or-project.dict-or-archive.machteld ?--json?"
     }
     set input [lindex $args 0]
     set path $input
@@ -49,6 +56,7 @@ proc ::machteld::InspectPackages {} {
 }
 
 proc ::machteld::InspectManifest {args} {
+    InspectOptions MANIFEST manifest $args --probe
     set manifest [manifest]
     if {![llength $args]} {
         return [dict create schema 1 version [version] commands [lsort [dict keys $manifest]] \
@@ -109,7 +117,7 @@ proc ::machteld::InspectManifest {args} {
         dict set result probed 1
         return $result
     }
-    Fail MANIFEST usage "usage: --manifest ?command NAME ?SUBCOMMAND? | package NAME ?--probe?? ?--json?"
+    Fail MANIFEST usage "usage: manifest ?command NAME ?SUBCOMMAND? | package NAME ?--probe?? ?--json?"
 }
 
 # The contract's list and dictionary fields need distinct JSON types even

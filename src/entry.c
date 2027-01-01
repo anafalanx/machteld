@@ -17,11 +17,18 @@
 #include <shlobj.h>
 
 static int host_mode = MACHTELD_HOST_NORMAL;
+static const char *host_verb;    /* the Tcl command behind a verb of the host */
 
 void
 Machteld_SetHostMode(int mode)
 {
     host_mode = mode;
+}
+
+void
+Machteld_SetHostVerb(const char *command)
+{
+    host_verb = command;
 }
 
 int
@@ -573,40 +580,51 @@ Machteld_Fatal(Tcl_Interp *interp)
     write_and_exit(interp, 1);
 }
 
+/* {MACHTELD PACK usage}: the command line was wrong, not the work. */
+static int
+failure_status(Tcl_Interp *interp)
+{
+    Tcl_Obj *options = Tcl_GetReturnOptions(interp, TCL_ERROR);
+    Tcl_Obj *key = Tcl_NewStringObj("-errorcode", -1);
+    Tcl_Obj *code = NULL, *reason = NULL;
+    Tcl_IncrRefCount(options);
+    Tcl_IncrRefCount(key);
+    int usage = Tcl_DictObjGet(NULL, options, key, &code) == TCL_OK && code != NULL &&
+        Tcl_ListObjIndex(NULL, code, 2, &reason) == TCL_OK && reason != NULL &&
+        strcmp(Tcl_GetString(reason), "usage") == 0;
+    Tcl_DecrRefCount(key);
+    Tcl_DecrRefCount(options);
+    return usage ? MACHTELD_EXIT_USAGE : 1;
+}
+
 /* Whatever stops a program from starting, the message names the program. */
 static TCL_NORETURN void
 refuse_program(Tcl_Interp *interp)
 {
+    int status = failure_status(interp);
     const char *program = Tcl_GetVar2(interp, "argv0", NULL, TCL_GLOBAL_ONLY);
     Tcl_Obj *reason = Tcl_GetObjResult(interp);
     Tcl_IncrRefCount(reason);
     Tcl_SetObjResult(interp, Tcl_ObjPrintf("cannot start \"%s\": %s",
         program == NULL ? "" : program, Tcl_GetString(reason)));
     Tcl_DecrRefCount(reason);
-    Machteld_Fatal(interp);
+    write_and_exit(interp, status);
 }
 
-static void
-dispatch_command(Tcl_Interp *interp, const char *command, int with_argv)
+static TCL_NORETURN void
+run_verb(Tcl_Interp *interp)
 {
     Tcl_Obj *call = Tcl_NewListObj(0, NULL);
     Tcl_IncrRefCount(call);
-    Tcl_ListObjAppendElement(interp, call, Tcl_NewStringObj(command, -1));
-    if (with_argv) {
-        Tcl_Obj *argv_obj = Tcl_GetVar2Ex(interp, "argv", NULL, TCL_GLOBAL_ONLY);
-        Tcl_Size objc;
-        Tcl_Obj **objv;
-        if (argv_obj == NULL || Tcl_ListObjGetElements(interp, argv_obj, &objc, &objv) != TCL_OK) {
-            Tcl_DecrRefCount(call);
-            write_and_exit(interp, 2);
-        }
-        for (Tcl_Size i = 0; i < objc; i++) {
-            Tcl_ListObjAppendElement(interp, call, objv[i]);
-        }
+    Tcl_Obj *arguments = Tcl_GetVar2Ex(interp, "argv", NULL, TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG);
+    if (arguments == NULL ||
+            Tcl_ListObjAppendElement(interp, call, Tcl_NewStringObj(host_verb, -1)) != TCL_OK ||
+            Tcl_ListObjAppendList(interp, call, arguments) != TCL_OK) {
+        Machteld_Fatal(interp);
     }
     int status = Tcl_EvalObjEx(interp, call, TCL_EVAL_GLOBAL);
     Tcl_DecrRefCount(call);
-    write_and_exit(interp, status == TCL_OK ? 0 : 1);
+    write_and_exit(interp, status == TCL_OK ? 0 : failure_status(interp));
 }
 
 static int
@@ -731,77 +749,13 @@ Machteld_EntryGate(Tcl_Interp *interp)
         return TCL_ERROR;
     }
 
-    if (host_mode == MACHTELD_HOST_HELP) {
-        dispatch_command(interp, "::machteld::help", 0);
-    }
-    if (host_mode == MACHTELD_HOST_VERSION) {
-        dispatch_command(interp, "::machteld::VersionHost", 1);
-    }
-    if (host_mode == MACHTELD_HOST_DOCS) {
-        dispatch_command(interp, "::machteld::DocsHost", 1);
-    }
-    if (host_mode == MACHTELD_HOST_CHECK) {
-        dispatch_command(interp, "::machteld::CheckHost", 1);
-    }
-    if (host_mode == MACHTELD_HOST_MANIFEST) {
-        dispatch_command(interp, "::machteld::ManifestHost", 1);
-    }
-    if (host_mode == MACHTELD_HOST_STDIN) {
-        Machteld_EntryError(interp, "usage",
-            "stdin programs are not accepted; use an opted-in program file");
-        Machteld_Fatal(interp);
-    }
-    if (host_mode == MACHTELD_HOST_ENCODING) {
-        Machteld_EntryError(interp, "encoding",
-            "the -encoding host option is not accepted; machteld programs are UTF-8");
-        Machteld_Fatal(interp);
-    }
+    if (host_verb != NULL) run_verb(interp);
 
     Tcl_Obj *startup = Tcl_GetStartupScript(NULL);
-    if (startup == NULL) {
-        Tcl_Obj *interactive = Tcl_GetVar2Ex(interp, "tcl_interactive", NULL,
-                                             TCL_GLOBAL_ONLY);
-        int enabled;
-        if (interactive == NULL ||
-                Tcl_GetBooleanFromObj(interp, interactive, &enabled) != TCL_OK) {
-            Machteld_EntryError(interp, "state",
-                "host did not establish a valid interactive-input state");
-            Machteld_Fatal(interp);
-        }
-        if (!enabled) {
-            Machteld_EntryError(interp, "stdin",
-                "redirected stdin is not accepted; use an opted-in program file");
-            Machteld_Fatal(interp);
-        }
-        return TCL_OK;
-    }
-    const char *selected = Tcl_GetString(startup);
-
-    /* A real program file always wins over a convenience route.  A same-name
-     * directory is not executable input and must not hide the host command. */
-    if (strcmp(selected, "pack") == 0 &&
-            !startup_path_is_regular_file(startup)) {
-        dispatch_command(interp, "::machteld::PackArchive", 1);
-    }
-    if (strcmp(selected, "wrap") == 0 &&
-            !startup_path_is_regular_file(startup)) {
-        dispatch_command(interp, "::machteld::wrap", 1);
-    }
-    /* `machteld docs ...` is the readable counterpart of the reserved
-     * `--docs` route.  As with `pack`, a real program file named docs wins. */
-    if (strcmp(selected, "docs") == 0 &&
-            !startup_path_is_regular_file(startup)) {
-        dispatch_command(interp, "::machteld::DocsHost", 1);
-    }
-
-    if (strcmp(selected, "-") == 0 || selected[0] == '\0') {
-        Machteld_EntryError(interp, "usage",
-            "stdin programs are not accepted; use an opted-in program file");
-        Machteld_Fatal(interp);
-    }
+    if (startup == NULL) return TCL_OK;    /* the prompt, on a console */
 
     Tcl_Obj *captured = NULL;
-    const char *extension = strrchr(selected, '.');
+    const char *extension = strrchr(Tcl_GetString(startup), '.');
     Tcl_Obj *exe = Tcl_NewStringObj(Tcl_GetNameOfExecutable(), -1);
     Tcl_Obj *prefix = Tcl_NewListObj(1, &exe);
     Tcl_IncrRefCount(prefix);

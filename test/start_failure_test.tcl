@@ -106,6 +106,9 @@ try {
 
     # Other failures, started as from a shortcut.
     foreach {arguments message code} {
+        {} {no program to run: } 2
+        {--bogus} {unknown option "--bogus"} 2
+        {pack} {usage: pack } 2
         {--check missing.tcl} {target does not exist: missing.tcl} 1
     } {
         set seen [started shortcut $exe {*}$arguments]

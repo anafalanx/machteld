@@ -18,7 +18,7 @@ proc ::machteld::version {} {
 }
 
 proc ::machteld::VersionHost {args} {
-    if {[llength $args]} {return -code error {usage: machteld.exe --version}}
+    if {[llength $args]} {Fail ENTRY usage "version: unexpected argument \"[lindex $args 0]\""}
     return [version]
 }
 
@@ -794,8 +794,20 @@ proc ::machteld::_pack_plan {input {entryOverride ""} {selectionManifest ""}} {
 
 # CLI-only so Tk retains its global pack geometry manager.
 proc ::machteld::PackArchive {args} {
-    lassign $args input flag out
-    if {[llength $args] != 3 || $input eq "" || $flag ne "-o" || $out eq ""} {
+    set input ""; set out ""
+    while {[llength $args]} {
+        set args [lassign $args word]
+        if {$word eq "-o"} {
+            set args [lassign $args out]
+        } elseif {[string match -* $word]} {
+            Fail PACK usage "pack: unknown option \"$word\""
+        } elseif {$input ne ""} {
+            Fail PACK usage "pack: unexpected argument \"$word\""
+        } else {
+            set input $word
+        }
+    }
+    if {$input eq "" || $out eq ""} {
         Fail PACK usage "usage: pack script-or-directory-or-project.dict -o name.machteld"
     }
     if {![string equal -nocase [file extension $out] ".machteld"]} {
