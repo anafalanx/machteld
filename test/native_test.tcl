@@ -330,7 +330,9 @@ if {[info exists ::env(MACHTELD_TEST_PUBLIC_TLS)] && $::env(MACHTELD_TEST_PUBLIC
     }
 }
 
-file delete -force $WORK
+# Tcl's file delete -force leaves a tree with such long paths, and does not say so.
+run -- $env(ComSpec) /d /c rd /s /q \\\\?\\[file nativename $WORK]
+check "the test leaves nothing behind" [expr {![file exists $WORK]}]
 if {$fails} {
     puts stderr "$fails native test(s) failed"
     exit 1

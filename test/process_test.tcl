@@ -1117,7 +1117,9 @@ if {[info exists ::env(MACHTELD_TEST_PTY_IO)] && $::env(MACHTELD_TEST_PTY_IO) eq
     catch {pty close $repl}
 }
 
-file delete -force $WORK
+# Tcl's file delete -force leaves a tree with such long paths, and does not say so.
+run -- $env(ComSpec) /d /c rd /s /q \\\\?\\[file nativename $WORK]
+check "the test leaves nothing behind" [expr {![file exists $WORK]}]
 if {$fails} {
     puts stderr "$fails process test(s) failed"
     exit 1
