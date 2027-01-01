@@ -22,15 +22,16 @@ publish bytes path value ?-flush?
 refused, and so is a file marked read-only.
 
 `-flush` puts the new bytes on the disk before the old file goes, and then the
-change of name as well. Without it Windows writes both in its own time.
+change of name as well. Without it Windows writes both in its own time: after a
+power failure the name can then stand for contents that never reached the disk.
 
 ## Results
 
 Returns `path` as supplied. The new file takes the name in one rename. Before it
 every reader sees the old file, after it the new one, and at no moment is the
-name absent. A program or a PC that stops halfway leaves the old file or the new
-one, whole. Of two programs that publish to one path at the same time, the last
-one wins.
+name absent. A program that stops halfway, for whatever reason, leaves the old
+file or the new one, whole. Of two programs that publish to one path at the same
+time, the last one wins.
 
 The new file keeps what belonged to the name: the access rights, the creation
 time, and the hidden, system, not-indexed, compressed and "keep on this device"
