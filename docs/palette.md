@@ -333,7 +333,8 @@ usage` with generated usage; invalid specifications raise `CLI badvalue`.
 `cli duration` exposes the runtime duration parser.
 
 `log` has levels `debug`, `info`, `warn`, `error`, and `off`. Configure a
-`-channel` or append-only `-file`. Fields after the message are key/value pairs.
+`-channel` or append-only `-file`, which several programs can share. Fields after
+the message are key/value pairs.
 A write failure never interrupts the program; it increments `dropped`, reported
 by `log configure`.
 

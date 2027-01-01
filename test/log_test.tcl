@@ -14,6 +14,14 @@ if {[lindex $argv 0] eq "writer"} {
     }
     exit 0
 }
+# Writes a record for every line it is told, and then says so.
+if {[lindex $argv 0] eq "turns"} {
+    log configure -file [lindex $argv 1]
+    chan configure stdout -buffering line
+    puts ready
+    while {[gets stdin line] >= 0} { puts [log info $line] }
+    exit 0
+}
 
 set checks 0
 proc check {label condition} {
@@ -33,16 +41,15 @@ proc lines {path {profile strict}} {
     return [split [string trimright [encoding convertfrom -profile $profile utf-8 [content $path]] \n] \n]
 }
 
-set script [file normalize [info script]]
-set work [file normalize [file tempdir]]
-try {
-    set shared [file join $work shared.log]
-    set start [file join $work start]
-    set writers 4
-    set count 1000
+# One program for each path, all of them names of one file. They start together
+# and write as fast as they can.
+proc together {what shared paths count} {
+    set start $shared.start
+    set writers [llength $paths]
     set children {}
-    for {set id 0} {$id < $writers} {incr id} {
-        lappend children [child start -timeout 60s -- [info nameofexecutable] $script writer $shared $id $count $start]
+    set id -1
+    foreach path $paths {
+        lappend children [child start -timeout 60s -- [info nameofexecutable] $::script writer $path [incr id] $count $start]
     }
     try {
         for {set id 0} {$id < $writers} {incr id} {
@@ -73,10 +80,43 @@ try {
         if {$record != [lindex $next $id]} { incr disorder }
         lset next $id [expr {$record + 1}]
     }
-    puts "     [llength $seen] of [expr {$writers * $count}] records, $damaged damaged, $disorder out of order"
-    check "no record of $writers programs is lost" { [llength $seen] == $writers * $count }
-    check "no record is damaged" { $damaged == 0 }
-    check "the records of each program keep their order" { $disorder == 0 }
+    puts "     $what: [llength $seen] of [expr {$writers * $count}] records, $damaged damaged, $disorder out of order"
+    check "$what: no record is lost" { [llength $seen] == $writers * $count }
+    check "$what: no record is damaged" { $damaged == 0 }
+    check "$what: the records of each program keep their order" { $disorder == 0 }
+}
+
+set script [file normalize [info script]]
+set work [file normalize [file tempdir]]
+try {
+    together "four programs" [set shared [file join $work shared.log]] [lrepeat 4 $shared] 1000
+
+    # Two names for this PC are two connections, as two PCs have them. Each keeps
+    # its own idea of where a file ends.
+    lassign [lmap host {localhost 127.0.0.1} {string cat //$host/ [string map {: $} $work]}] one two
+    if {[file isdirectory $one] && [file isdirectory $two]} {
+        set programs {}
+        try {
+            foreach path [list $one $two] {
+                lappend programs [child start -timeout 60s -channels -- [info nameofexecutable] $script turns [file join $path turns.log]]
+                gets [dict get [child info [lindex $programs end]] stdout]
+            }
+            set told {}
+            foreach turn {0 1 0 1 0 1} {
+                lappend told "record [llength $told] of program $turn[string repeat x [llength $told]]"
+                set program [child info [lindex $programs $turn]]
+                puts [dict get $program stdin] [lindex $told end]
+                flush [dict get $program stdin]
+                gets [dict get $program stdout]
+            }
+        } finally { foreach program $programs { child close $program } }
+        check "two PCs that write in turns keep each other's records" {
+            [lmap line [lines [file join $work turns.log]] {regsub {^\S+ INFO  } $line {}}] eq $told}
+        together "a PC with the disk and two without" [set shared [file join $work mixed.log]] \
+            [list $shared [file join $one mixed.log] [file join $two mixed.log] [file join $one mixed.log]] 250
+    } else {
+        puts "SKIP a log on a share: $one cannot be reached"
+    }
 
     # The file as a program reads it: UTF-8, LF, and what was there stays.
     set file [file join $work {journal été.log}]

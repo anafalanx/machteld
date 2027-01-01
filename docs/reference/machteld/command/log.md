@@ -58,11 +58,14 @@ if {[dict get [log configure] dropped]} { puts stderr "logs were lost" }
 
 ## Constraints
 
-Several programs can log to one file with `-file`. Each record goes to the end of
-the file in one write, however long it is. None is lost or broken by another, and
-the records of one program keep their order. A program that writes to the same
-file by other means, through a channel of its own for instance, does not have
-that promise.
+Several programs can log to one file with `-file`, also on a share and from
+several PCs. Each record goes to the end of the file in one write, however long it
+is. None is lost or broken by another, and the records of one program keep their
+order. The programs take turns, with a lock that readers do not notice, so a call
+can wait while another program writes. This holds among programs that use `log
+-file` of Machteld 31 or later. One that writes to the same file by other means,
+through a channel of its own for instance, can lose its records and damage those
+of others.
 
 Logging is best-effort diagnostics, not a durable transaction journal. File or
 channel blockage can block the caller. An application launched from Explorer may
