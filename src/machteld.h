@@ -84,6 +84,14 @@ int Machteld_EntryError(Tcl_Interp *interp, const char *code,
                         const char *message);
 TCL_NORETURN void Machteld_Fatal(Tcl_Interp *interp);
 
+/* How the host ends when Tcl or native code could not go on (fault.c).
+ * Everything else that fails ends with 1. */
+#define MACHTELD_EXIT_PANIC 70
+void Machteld_ContainFaults(void);
+void Machteld_WatchStack(Tcl_Interp *interp);
+void Machteld_StartFailed(const char *message);
+TCL_NORETURN void Machteld_Refuse(int status, const wchar_t *format, ...);
+
 enum {
     MACHTELD_HOST_NORMAL = 0,
     MACHTELD_HOST_HELP,

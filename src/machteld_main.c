@@ -7,7 +7,6 @@
 #undef WIN32_LEAN_AND_MEAN
 #include <locale.h>
 #include <tchar.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include "machteld.h"
 #include "wintext.h"
@@ -21,39 +20,35 @@ static int Machteld_AppInit(Tcl_Interp *interp);
 /* Select a matching sibling of the actual process image. argv[0] and the
  * working directory are caller-controlled and cannot identify the host. */
 #ifndef MACHTELD_WRAPPED_APP
-static int
+static void
 select_companion(void)
 {
     WCHAR image[32768];
     DWORD length = GetModuleFileNameW(NULL, image, (DWORD)(sizeof(image) / sizeof(*image)));
     if (!length || length >= sizeof(image) / sizeof(*image)) {
-        fputs("cannot resolve the Windows host image path\n", stderr);
-        return TCL_ERROR;
+        Machteld_Refuse(1, L"cannot resolve the Windows host image path");
     }
     WCHAR *base = wcsrchr(image, L'\\');
     base = base ? base + 1 : image;
     WCHAR *extension = wcsrchr(base, L'.');
     if (!extension || extension == base || _wcsicmp(extension, L".exe") != 0 ||
-            _wcsicmp(base, L"machteld.exe") == 0) return TCL_OK;
+            _wcsicmp(base, L"machteld.exe") == 0) return;
     wcscpy(extension, L".tcl");
     DWORD attributes = GetFileAttributesW(image);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return TCL_OK;
-        fprintf(stderr, "cannot inspect the companion script (Windows error %lu)\n", error);
-        return TCL_ERROR;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return;
+        Machteld_Refuse(1, L"cannot inspect the companion script %ls (Windows error %lu)", image, error);
     }
-    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return TCL_OK;
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return;
     char *path = mt_wide_to_utf8(image, -1);
     if (!path) {
-        fputs("cannot represent the companion script path in Tcl\n", stderr);
-        return TCL_ERROR;
+        Machteld_Refuse(1, L"cannot represent the companion script path %ls in Tcl", image);
     }
     for (char *p = path; *p; ++p) if (*p == '\\') *p = '/';
     Tcl_SetStartupScript(Tcl_NewStringObj(path, -1), "utf-8");
     free(path);
     Machteld_SetHostMode(MACHTELD_HOST_COMPANION);
-    return TCL_OK;
 }
 #endif
 
@@ -70,14 +65,14 @@ _tmain(
     TCHAR *p;
 
     setlocale(LC_ALL, "C");
+    Machteld_ContainFaults();
 
 #ifdef MACHTELD_WRAPPED_APP
     int wrapped = 1;
 #else
     int wrapped = 0;
     if (argc >= 2 && _tcscmp(argv[1], _T("--machteld-wrapped-generation")) == 0) {
-        fputs("wrapped application generation requires its original executable\n", stderr);
-        return 1;
+        Machteld_Refuse(1, L"wrapped application generation requires its original executable");
     }
 #endif
     for (p = argv[0]; *p != '\0'; p++) {
@@ -88,8 +83,7 @@ _tmain(
 
     Tcl_FindExecutable(NULL);
     if (Machteld_MountImage(wrapped) != TCL_OK) {
-        fputs("the executable cannot be read or has lost its embedded runtime payload\n", stderr);
-        return 1;
+        Machteld_Refuse(1, L"the executable cannot be read or has lost its embedded runtime payload");
     }
     /* The mount is there; this finds the script library and encodings in it. */
     TclZipfs_AppHook(&argc, &argv);
@@ -104,7 +98,7 @@ _tmain(
     /* A previously captured archive worker must still verify its supplied
      * generation, even if a sibling script was installed in the meantime. */
     if (!startup && !(argc >= 2 && _tcscmp(argv[1], _T("--machteld-generation")) == 0)) {
-        if (select_companion() != TCL_OK) return 1;
+        select_companion();
         startup = Tcl_GetStartupScript(NULL);
     }
     if (startup == NULL && argc >= 2 &&
@@ -143,8 +137,9 @@ _tmain(
     }
 #endif
 
-    Tcl_Main(argc, argv, Machteld_AppInit);
-    return 0; /* Tcl_Main does not return; silences a warning. */
+    /* Not Tcl_Main: that macro puts Tcl's own panic procedure in place. */
+    Tcl_MainEx(argc, argv, Machteld_AppInit, Tcl_CreateInterp());
+    return 0; /* Tcl_MainEx does not return; silences a warning. */
 }
 
 /*
@@ -156,6 +151,7 @@ static int
 Machteld_AppInit(
     Tcl_Interp *interp)
 {
+    Machteld_WatchStack(interp);
     if (Machteld_PreInit(interp) != TCL_OK) {
         Machteld_Fatal(interp);
     }

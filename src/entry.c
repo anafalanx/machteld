@@ -80,9 +80,14 @@ capture_native_startup(Tcl_Interp *interp, Tcl_Obj *path,
     if (host_mode == MACHTELD_HOST_COMPANION) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     HANDLE handle = CreateFileW((const wchar_t *)native, GENERIC_READ,
         FILE_SHARE_READ, NULL, OPEN_EXISTING, flags, NULL);
+    DWORD error = GetLastError();
+    DWORD attributes = handle != INVALID_HANDLE_VALUE ? 0 : GetFileAttributesW((const wchar_t *)native);
     Tcl_DecrRefCount(normalized);
     if (handle == INVALID_HANDLE_VALUE) {
-        DWORD error = GetLastError();
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            return Machteld_EntryError(interp, "badvalue",
+                "it is a folder; name the program file in it");
+        }
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
             return Machteld_EntryError(interp, "notfound",
                 "the startup program does not exist");
@@ -547,8 +552,9 @@ EntryCheckCmd(void *client_data, Tcl_Interp *interp, int objc,
 }
 
 static TCL_NORETURN void
-write_and_exit(Tcl_Interp *interp, Tcl_Channel channel, int status)
+write_and_exit(Tcl_Interp *interp, int status)
 {
+    Tcl_Channel channel = Tcl_GetStdChannel(status == 0 ? TCL_STDOUT : TCL_STDERR);
     Tcl_Obj *result = Tcl_GetObjResult(interp);
     Tcl_Size length;
     const char *text = Tcl_GetStringFromObj(result, &length);
@@ -557,13 +563,27 @@ write_and_exit(Tcl_Interp *interp, Tcl_Channel channel, int status)
         Tcl_WriteChars(channel, "\n", 1);
         Tcl_Flush(channel);
     }
+    if (status != 0) Machteld_StartFailed(text);
     Tcl_Exit(status);
 }
 
 TCL_NORETURN void
 Machteld_Fatal(Tcl_Interp *interp)
 {
-    write_and_exit(interp, Tcl_GetStdChannel(TCL_STDERR), 1);
+    write_and_exit(interp, 1);
+}
+
+/* Whatever stops a program from starting, the message names the program. */
+static TCL_NORETURN void
+refuse_program(Tcl_Interp *interp)
+{
+    const char *program = Tcl_GetVar2(interp, "argv0", NULL, TCL_GLOBAL_ONLY);
+    Tcl_Obj *reason = Tcl_GetObjResult(interp);
+    Tcl_IncrRefCount(reason);
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("cannot start \"%s\": %s",
+        program == NULL ? "" : program, Tcl_GetString(reason)));
+    Tcl_DecrRefCount(reason);
+    Machteld_Fatal(interp);
 }
 
 static void
@@ -578,7 +598,7 @@ dispatch_command(Tcl_Interp *interp, const char *command, int with_argv)
         Tcl_Obj **objv;
         if (argv_obj == NULL || Tcl_ListObjGetElements(interp, argv_obj, &objc, &objv) != TCL_OK) {
             Tcl_DecrRefCount(call);
-            write_and_exit(interp, Tcl_GetStdChannel(TCL_STDERR), 2);
+            write_and_exit(interp, 2);
         }
         for (Tcl_Size i = 0; i < objc; i++) {
             Tcl_ListObjAppendElement(interp, call, objv[i]);
@@ -586,8 +606,7 @@ dispatch_command(Tcl_Interp *interp, const char *command, int with_argv)
     }
     int status = Tcl_EvalObjEx(interp, call, TCL_EVAL_GLOBAL);
     Tcl_DecrRefCount(call);
-    write_and_exit(interp, Tcl_GetStdChannel(
-        status == TCL_OK ? TCL_STDOUT : TCL_STDERR), status == TCL_OK ? 0 : 1);
+    write_and_exit(interp, status == TCL_OK ? 0 : 1);
 }
 
 static int
@@ -602,34 +621,32 @@ startup_path_is_regular_file(Tcl_Obj *path)
 static int
 select_archive_entry(Tcl_Interp *interp, Tcl_Obj *archive, Tcl_Obj *prefix)
 {
-    Tcl_Obj *path;
+    Tcl_Obj *path, *ticket = NULL;
+    Tcl_Obj **words;
+    Tcl_Size count;
     if (host_mode == MACHTELD_HOST_GENERATION) {
         Tcl_Obj *args = Tcl_GetVar2Ex(interp, "argv", NULL, TCL_GLOBAL_ONLY);
-        Tcl_Obj **words;
-        Tcl_Size count;
         if (args == NULL || Tcl_ListObjGetElements(interp, args, &count, &words) != TCL_OK ||
                 count < 2 || Tcl_FSGetPathType(words[0]) != TCL_PATH_ABSOLUTE) {
             return Machteld_EntryError(interp, "usage", "invalid application generation arguments");
         }
         path = words[0];
-        if (Machteld_MountApp(interp, path, words[1], prefix) != TCL_OK) return TCL_ERROR;
-        /* prefix now retains path independently of the old argv list. */
-        Tcl_Obj *tail = Tcl_NewListObj(count - 2, words + 2);
-        if (!Tcl_SetVar2Ex(interp, "argv", NULL, tail, TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) ||
-                !Tcl_SetVar2Ex(interp, "argc", NULL, Tcl_NewWideIntObj(count - 2),
-                    TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG)) return TCL_ERROR;
+        ticket = words[1];
     } else {
         path = Tcl_FSGetNormalizedPath(interp, archive);
         if (path == NULL || Tcl_FSGetNativePath(path) == NULL || !startup_path_is_regular_file(path)) {
             return Machteld_EntryError(interp, "notfound", "the .machteld archive must be a file on disk");
         }
-        if (Machteld_MountApp(interp, path, NULL, prefix) != TCL_OK) return TCL_ERROR;
     }
-    if (Tcl_SetVar2Ex(interp, "argv0", NULL, path,
-                TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) == NULL ||
-            Tcl_SetVar2Ex(interp, "::tcl::zipfs::wrmax", NULL,
-                Tcl_NewIntObj(0), TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) == NULL) {
-        return TCL_ERROR;
+    if (!Tcl_SetVar2Ex(interp, "argv0", NULL, path, TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) ||
+            !Tcl_SetVar2Ex(interp, "::tcl::zipfs::wrmax", NULL,
+                Tcl_NewIntObj(0), TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) ||
+            Machteld_MountApp(interp, path, ticket, prefix) != TCL_OK) return TCL_ERROR;
+    if (ticket != NULL) {
+        Tcl_Obj *tail = Tcl_NewListObj(count - 2, words + 2);
+        if (!Tcl_SetVar2Ex(interp, "argv", NULL, tail, TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) ||
+                !Tcl_SetVar2Ex(interp, "argc", NULL, Tcl_NewWideIntObj(count - 2),
+                    TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG)) return TCL_ERROR;
     }
     /* ArchiveEntry only reads our immutable mount. It verifies the complete
      * inventory before supplying the path that Tcl will evaluate. */
@@ -793,15 +810,11 @@ Machteld_EntryGate(Tcl_Interp *interp)
         int status = host_mode == MACHTELD_HOST_WRAPPED ?
             Machteld_SelectWrappedApp(interp, prefix) :
             select_archive_entry(interp, startup, prefix);
-        if (status != TCL_OK) {
-            Machteld_Fatal(interp);
-        }
+        if (status != TCL_OK) refuse_program(interp);
         startup = Tcl_GetStartupScript(NULL);
-        if (capture_archive_entry(interp, startup, &captured) != TCL_OK) {
-            Machteld_Fatal(interp);
-        }
+        if (capture_archive_entry(interp, startup, &captured) != TCL_OK) refuse_program(interp);
     } else if (capture_native_startup(interp, startup, &captured) != TCL_OK) {
-        Machteld_Fatal(interp);
+        refuse_program(interp);
     }
     if (host_mode != MACHTELD_HOST_COMPANION && captured != NULL && Tcl_FSGetNativePath(startup) != NULL) {
         Tcl_Obj *absolute = Tcl_FSGetNormalizedPath(interp, startup);
@@ -815,10 +828,7 @@ Machteld_EntryGate(Tcl_Interp *interp)
     }
     Tcl_DecrRefCount(prefix);
     if (captured != NULL) {
-        if (parse_entry(interp, captured, 0) != TCL_OK) {
-            Tcl_DecrRefCount(captured);
-            Machteld_Fatal(interp);
-        }
+        if (parse_entry(interp, captured, 0) != TCL_OK) refuse_program(interp);
         if (eval_captured_startup(interp, startup, captured) != TCL_OK) {
             Tcl_DecrRefCount(captured);
             promote_error_info(interp);
@@ -827,8 +837,6 @@ Machteld_EntryGate(Tcl_Interp *interp)
         Tcl_DecrRefCount(captured);
         return TCL_OK;
     }
-    if (validate_file(interp, startup) != TCL_OK) {
-        Machteld_Fatal(interp);
-    }
+    if (validate_file(interp, startup) != TCL_OK) refuse_program(interp);
     return TCL_OK;
 }

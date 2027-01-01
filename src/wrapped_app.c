@@ -73,7 +73,9 @@ int
 Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *prefix)
 {
     char digest[65];
-    if (image_digest(interp, digest) != TCL_OK) return TCL_ERROR;
+    if (!Tcl_SetVar2Ex(interp, "argv0", NULL, Tcl_NewStringObj(Tcl_GetNameOfExecutable(), -1),
+            TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) ||
+            image_digest(interp, digest) != TCL_OK) return TCL_ERROR;
     Tcl_Obj *argv = Tcl_GetVar2Ex(interp, "argv", NULL, TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG);
     Tcl_Obj **words;
     Tcl_Size count;
@@ -92,8 +94,6 @@ Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *prefix)
     }
     if (Tcl_ListObjAppendElement(interp, prefix, Tcl_NewStringObj(route, -1)) != TCL_OK ||
             Tcl_ListObjAppendElement(interp, prefix, Tcl_NewStringObj(digest, 64)) != TCL_OK ||
-            !Tcl_SetVar2Ex(interp, "argv0", NULL, Tcl_NewStringObj(Tcl_GetNameOfExecutable(), -1),
-                TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) ||
             !Tcl_SetVar2Ex(interp, "::tcl::zipfs::wrmax", NULL, Tcl_NewIntObj(0),
                 TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG)) return TCL_ERROR;
 

@@ -2,7 +2,7 @@
 id: machteld/application/host
 type: application
 title: Running and packaging Tcl applications
-summary: Run Tcl scripts and application archives, or build a verified archive or branded Windows executable.
+summary: Run Tcl scripts and application archives, build a verified archive or branded Windows executable, and read why a start failed.
 commands: machteld.exe, machteld pack, machteld wrap, machteld --help, machteld --version, machteld --docs, machteld --check, machteld --manifest
 ---
 
@@ -27,6 +27,40 @@ number that `package require machteld` returns and Windows shows in the file
 properties. The option takes no argument.
 
 The program receives the arguments after its name in Tcl's `argv` list. An attached interactive terminal can start a prompt by running the host with no program. For batch work, pass a UTF-8 program file. The first command is a literal `package require machteld`, optionally with a literal version requirement or `-exact`. The host rejects redirected program input, `-` and an explicit `-encoding` option. A direct application controls its own command-line options.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The program reached its end, or the verb did its work. |
+| 1 | The program could not start, its first script ended with an error, or the verb failed. |
+| 70 | Tcl could not go on, for example because memory ran out. |
+
+A program that calls `exit` chooses its own code. A fault in native code ends
+the process with the number that Windows gives it, such as `0xC0000005`.
+
+## When something goes wrong
+
+Messages go to the error stream. They name the program and the reason.
+
+When nobody can read that stream, the message goes to
+`%LOCALAPPDATA%\Machteld\errors.log` instead. That is so for a program started
+from Explorer or a shortcut, whose error stream does not exist, and for one that
+writes to the null device. When a person started it, a message box shows the
+beginning of the message and the place of the log for at most five minutes.
+Machteld shows no box when another program chose the streams, as `run`,
+`child`, `exec` and `pool` always do, when there is a console, or where Windows
+has no screen, as for services. Use one of these for an unattended start. A log
+of more than 1 MiB is kept as `errors.log.old` and a new one begins.
+
+When Tcl itself cannot go on it calls this a panic. So does Machteld when a C
+library gives up with a failed assertion or `abort()`. The host then writes the
+message and, where it can still be read, the Tcl stack to the error stream and
+to the log and ends at once. It runs no exit handler. For a fault in native code
+it writes the number and the place, without a Tcl stack. Windows' own error
+windows are off for the host and for everything it starts, unless a child turns
+them on again. Windows then keeps no record of such a crash, and the log is the
+only one.
 
 ## Where packages come from
 

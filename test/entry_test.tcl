@@ -429,9 +429,16 @@ after 0 entry_post_start
     check "an existing startup file literally named pack wins over host convenience dispatch" \
         [expr {[dict get $result exit] == 0 && [string match *ENTRY-LITERAL-PACK* [dict get $result text]]}] [dict get $result text]
 
-    set result [host [file join $work does-not-exist.tcl]]
-    check "direct invocation reports a missing startup with status one" \
-        [expr {[dict get $result exit] == 1 && [string length [dict get $result text]] > 0}] [dict get $result text]
+    set absent [file join $work does-not-exist.tcl]
+    set result [host $absent]
+    check "a missing program is named and ends with status one" [expr {[dict get $result exit] == 1 &&
+        [string trimright [dict get $result text] "\r\n"] eq "cannot start \"$absent\": the startup program does not exist"}] \
+        [dict get $result text]
+
+    set result [host $work]
+    check "a folder is not a program, and the message says so" [expr {[dict get $result exit] == 1 &&
+        [string trimright [dict get $result text] "\r\n"] eq "cannot start \"$work\": it is a folder; name the program file in it"}] \
+        [dict get $result text]
 
     set missing [file join $work missing-opt-in.tcl]
     writeText $missing "puts SHOULD-NOT-RUN\n"
