@@ -3,6 +3,7 @@ package require machteld 0.21
 # test/version_resource_test.tcl -- every host carries exact VERSIONINFO derived
 # from the one canonical version, names its publisher, has the icon that
 # tools/draw-icon.tcl draws, and carries no path of the machine that built it.
+# Windows reads its manifest as meant.
 #
 #     machteld.exe test/version_resource_test.tcl RUNTIME ?--cache DIR?
 #
@@ -101,6 +102,38 @@ proc ::vr::checkIcons {runtime cache} {
     try {checkIcon "template of wrapped programs" [bytes //zipfs:/iconCheck/basekit/app.exe] $icon} finally {zipfs unmount iconCheck}
 }
 
+# Windows ignores what it does not understand in a manifest. So a process of the
+# host tells what Windows made of it: 1 is awareness of the system's scaling.
+proc ::vr::checkManifestEffect {runtime} {
+    set script [file tempfile path .tcl]
+    puts $script {package require machteld
+package require cffi
+package require registry
+cffi::Wrapper create user user32.dll
+cffi::Wrapper create kernel kernel32.dll
+cffi::Wrapper create native ntdll.dll
+cffi::Wrapper create controls comctl32.dll
+user function GetThreadDpiAwarenessContext {pointer unsafe nullok} {}
+user function GetAwarenessFromDpiAwarenessContext int {context {pointer unsafe nullok}}
+kernel function GetModuleHandleW {pointer unsafe} {name winstring}
+kernel function GetModuleFileNameW uint {module {pointer unsafe} path {winchars[size] out} size uint}
+native function RtlAreLongPathsEnabled uchar {}
+GetModuleFileNameW [GetModuleHandleW comctl32.dll] path 2000
+set allowed 0
+catch {set allowed [registry get {HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\FileSystem} LongPathsEnabled]}
+puts [list [GetAwarenessFromDpiAwarenessContext [GetThreadDpiAwarenessContext]] $path [RtlAreLongPathsEnabled] $allowed]}
+    close $script
+    try {
+        set result [run -timeout 1m -- $runtime $path]
+        set told [encoding convertfrom -profile replace utf-8 [dict get $result out][dict get $result err]]
+    } finally {file delete $path}
+    lassign [expr {[dict get $result exit] == 0 ? $told : ""}] awareness controls long allowed
+    check "the host draws for the scaling of the system" [expr {$awareness eq "1"}] $told
+    check "the host uses version 6 of the Windows controls" \
+        [string match -nocase {*common-controls_6595b64144ccf1df_6.*} $controls] $told
+    check "the host takes long paths where Windows allows them" [expr {$long ne "" && $long eq $allowed}] $told
+}
+
 proc ::vr::embeddedBuildPaths {path cache} {
     variable root
     set needles {}
@@ -154,6 +187,7 @@ proc ::vr::main {argv} {
 
     checkResource "full executable" $runtime "machteld runtime" machteld machteld.exe $version $numeric
     checkIcons $runtime [expr {$cache eq "" ? [file join $root .cache deps] : $cache}]
+    checkManifestEffect $runtime
     set paths [embeddedBuildPaths $runtime $cache]
     check "full executable carries no repository or dependency-cache path" [expr {[llength $paths] == 0}] [join $paths {, }]
     if {$failures} {

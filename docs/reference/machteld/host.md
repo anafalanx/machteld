@@ -150,6 +150,23 @@ A renamed copy such as `notes.exe` runs an opted-in `notes.tcl` next to it when 
 
 Use `machteld.exe wrap app.dict -o FieldNotes.exe --gui` for a standalone Windows app. The executable always runs its own verified entry, even if a matching `.tcl` file is beside it. Arguments such as `--help` and `--docs` reach that entry. `app launch` adds an internal generation check when starting another instance. The full host carries the searchable offline manual. Wrapped executables carry their licenses and the app's selected assets. Everything above about messages, exit codes, packages and the Windows version holds for them too.
 
+## Display scaling and the look of windows
+
+The host and wrapped programs draw for the scaling of the main display
+themselves, as the stock `wish` does. Letters are sharp, and Tk counts points
+in real dots: at 175 percent `tk scaling` is 2.33. A size in pixels stays that
+number of pixels while letters and points grow. Give sizes in points, such as
+`150p`, and a window keeps its proportions on every display. On a second
+display with another scaling Windows resizes the finished picture.
+
+Message boxes, scrollbars and other controls that Windows draws have the look
+of the Windows they run on.
+
+Libraries inside the process, such as SQLite, accept paths of more than 260
+characters where Windows allows them: the value `LongPathsEnabled` under
+`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\FileSystem` is 1. Tcl's
+own file commands accept them always.
+
 ## Replacing a copy that runs
 
 A running `machteld.exe` can be renamed, and a new one can take its name, on a
