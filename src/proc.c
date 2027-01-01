@@ -1494,7 +1494,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     case WAIT: {
         const char *err = NULL;
         /* This timeout only bounds the wait; the autonomous start deadline is
-         * enforced by the monitor thread. */
+         * enforced by the thread that supervises the child. */
         if (objc != 3 && objc != 5)
             return mt_error(interp, "CHILD", "usage", "child wait token ?-timeout duration?");
         unsigned wait_ms = WJ_INFINITE;
