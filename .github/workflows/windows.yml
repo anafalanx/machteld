@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - main
-      - work/31
-      - dev/22-sqlite3
-      - dev/22-sqlite-gui
 
 permissions:
   contents: read
@@ -15,8 +12,6 @@ jobs:
   native:
     runs-on: windows-2025
     timeout-minutes: 150
-    env:
-      FULL_QUALIFICATION: ${{ github.ref_name == 'main' || github.ref_name == 'work/31' }}
     defaults:
       run:
         shell: pwsh
@@ -90,7 +85,6 @@ jobs:
           if ($actual -ne $expected) { throw "Build runtime SHA-256 mismatch: $actual" }
 
       - name: Provide Windows Media Foundation for the AAC and HLS tests
-        if: env.FULL_QUALIFICATION == 'true'
         shell: powershell
         run: |
           $media = Get-WindowsFeature -Name Server-Media-Foundation -ErrorAction Stop
@@ -102,7 +96,6 @@ jobs:
 
       - name: Build the first clean unsigned candidate
         id: primary_build
-        if: env.FULL_QUALIFICATION == 'true'
         run: |
           $env:Path = "$env:SystemRoot/System32;$env:Path"
           & .\dist\0.21\machteld.exe tools/release.tcl --msys $env:MSYS2_ROOT --output out/candidate/machteld.exe
@@ -111,7 +104,6 @@ jobs:
           "sha256=$digest" >> $env:GITHUB_OUTPUT
 
       - name: Run the full gate and desktop tests
-        if: env.FULL_QUALIFICATION == 'true'
         run: |
           $env:Path = "$env:SystemRoot/System32;$env:Path"
           & .\dist\0.21\machteld.exe tools/gate.tcl --msys $env:MSYS2_ROOT --skip-build --runtime out/candidate/machteld.exe --interactive-gui --progress-jsonl out/candidate/gate.jsonl
@@ -120,7 +112,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Show the last recorded gate steps on failure
-        if: failure() && env.FULL_QUALIFICATION == 'true'
+        if: failure()
         run: |
           if (Test-Path -LiteralPath out/candidate/gate.jsonl) {
             Get-Content -LiteralPath out/candidate/gate.jsonl -Tail 12
@@ -171,34 +163,3 @@ jobs:
             Write-Output '::endgroup::'
             throw "Unsigned executable hashes differ: $gated and $rebuilt"
           }
-
-      - name: Build the candidate on the SQLite development branches
-        if: env.FULL_QUALIFICATION != 'true'
-        id: dev
-        run: |
-          & .\dist\0.21\machteld.exe tools/release.tcl --msys $env:MSYS2_ROOT --output out/candidate/machteld.exe
-          exit $LASTEXITCODE
-
-      - name: Run the fast gate including the SQLite and background job tests
-        if: steps.dev.outcome == 'success'
-        run: |
-          & .\dist\0.21\machteld.exe tools/gate.tcl --group fast --runtime out/candidate/machteld.exe
-          exit $LASTEXITCODE
-
-      - name: Exercise relocated console and GUI wraps
-        if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
-        run: |
-          & .\out\candidate\machteld.exe test/wrap_test.tcl
-          exit $LASTEXITCODE
-
-      - name: Exercise the wrapped SQLite lookup GUI
-        if: ${{ !cancelled() && steps.dev.outcome == 'success' && github.ref_name == 'dev/22-sqlite-gui' }}
-        run: |
-          & .\out\candidate\machteld.exe test/sqlite_lookup_gui_test.tcl
-          exit $LASTEXITCODE
-
-      - name: Check development cache invalidation
-        if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
-        run: |
-          & .\dist\0.21\machteld.exe test/dev_cache_test.tcl --msys $env:MSYS2_ROOT
-          exit $LASTEXITCODE
