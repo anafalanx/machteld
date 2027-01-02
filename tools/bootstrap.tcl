@@ -1,19 +1,18 @@
 package require machteld 0.21
 
 # tools/bootstrap.tcl -- the dependency cache the build stands on: the pinned
-# Tcl/Tk 9.0.4, SQLite and yyjson sources, fetched and checked by SHA-256; Tcl
-# patched with the upstream corrections the lock names; static Tcl/Tk
-# built with the hash-pinned MSYS2 toolchain; SQLite and yyjson staged. An
-# artifact manifest hashes everything the build later reads, and a state file
-# names the inputs it was made from, so a current cache is reused and a stale
-# or damaged one is rebuilt from nothing.
+# Tcl/Tk, SQLite and yyjson sources, fetched and checked by SHA-256; static
+# Tcl/Tk built, unpatched, with the hash-pinned MSYS2 toolchain; SQLite and
+# yyjson staged. An artifact manifest hashes everything the build later reads,
+# and a state file names the inputs it was made from, so a current cache is
+# reused and a stale or damaged one is rebuilt from nothing.
 #
 #     machteld.exe tools/bootstrap.tcl ?--cache DIR? ?--msys DIR? ?--jobs N?
 #         ?--verify-only? ?--sources-only?
 #
 # --verify-only checks a current cache and changes nothing; --sources-only
-# stops before the toolchain is needed: the archives fetched and checked, Tcl
-# patched, SQLite and yyjson staged. The Tcl port (2026-10-28) of
+# stops before the toolchain is needed: the archives fetched and checked,
+# SQLite and yyjson staged. The Tcl port (2026-10-28) of
 # tools/bootstrap.ps1 and tools/bootstrap-deps.sh. Upstream's configure is a
 # shell script, so its steps run in MSYS2's bash; everything around them is Tcl.
 #
@@ -472,22 +471,38 @@ proc ::boot::mixedPath {msys path} {
     firstLine [run -- [file join $msys usr bin cygpath.exe] -m [file nativename $path]]
 }
 
+# How Tcl and Tk are configured and compiled. tools/upstream-tests.tcl makes
+# upstream's test shells with the same words.
+proc ::boot::configureTcl {msys home sourceRoot prefix version} {
+    # Tcl 9 is always threaded; its configure no longer knows --enable-threads.
+    msysRun $msys $home [file join $sourceRoot tcl$version win] \
+        "./configure --enable-64bit --disable-shared --prefix=[shq [unixPath $msys $prefix]]"
+}
+
+proc ::boot::configureTk {msys home sourceRoot prefix version} {
+    msysRun $msys $home [file join $sourceRoot tk$version win] "./configure --enable-64bit --disable-shared\
+        --with-tcl=[shq [unixPath $msys [file join $sourceRoot tcl$version win]]] --prefix=[shq [unixPath $msys $prefix]]"
+}
+
+proc ::boot::optimizeTclTk {msys sourceRoot version} {
+    set map "-ffile-prefix-map=[string map {{ } {\ }} [mixedPath $msys $sourceRoot]]=tcltk-$version"
+    return [shq "CFLAGS_OPTIMIZE=-O2 -fomit-frame-pointer $map"]
+}
+
 # Static Tcl and Tk into the prefix, as tools/bootstrap-deps.sh built them.
-proc ::boot::buildTclTk {msys home sourceRoot prefix jobs} {
-    set tclWin [file join $sourceRoot tcl9.0.4 win]
-    set tkWin [file join $sourceRoot tk9.0.4 win]
+proc ::boot::buildTclTk {msys home sourceRoot prefix jobs version} {
+    set tclWin [file join $sourceRoot tcl$version win]
+    set tkWin [file join $sourceRoot tk$version win]
     if {![file isfile [file join $tclWin configure]] || ![file isfile [file join $tkWin configure]]} {
-        fail "Tcl/Tk 9.0.4 source directories are incomplete under [file nativename $sourceRoot]"
+        fail "Tcl/Tk $version source directories are incomplete under [file nativename $sourceRoot]"
     }
     file mkdir $prefix
-    set prefixUnix [unixPath $msys $prefix]
     # The static runtime has no physical installation after packaging. Tcl's
     # public ::tcl::pkgconfig values therefore describe the paths that really
     # exist in every full and wrapped zipfs, rather than this machine's
     # dependency cache. The source-prefix map keeps __FILE__ reproducible.
     set runtimeRoot //zipfs:/app
-    set map "-ffile-prefix-map=[string map {{ } {\ }} [mixedPath $msys $sourceRoot]]=tcltk-9.0.4"
-    set optimize [shq "CFLAGS_OPTIMIZE=-O2 -fomit-frame-pointer $map"]
+    set optimize [optimizeTclTk $msys $sourceRoot $version]
     set pkgconfig {}
     foreach {name value} [list \
             LIB_INSTALL_DIR_NATIVE $runtimeRoot BIN_INSTALL_DIR_NATIVE $runtimeRoot \
@@ -497,21 +512,22 @@ proc ::boot::buildTclTk {msys home sourceRoot prefix jobs} {
             mandir_native $runtimeRoot/reference] {
         lappend pkgconfig [shq $name=$value]
     }
-    # Tcl 9 is always threaded; its configure no longer knows --enable-threads.
     if {![file isfile [file join $tclWin Makefile]]} {
-        msysRun $msys $home $tclWin "./configure --enable-64bit --disable-shared --prefix=[shq $prefixUnix]"
+        configureTcl $msys $home $sourceRoot $prefix $version
     }
     # Only the core static runtime, headers, stubs and script libraries are
     # build inputs; upstream's all/install also build bundled extensions and
     # install manuals, neither of which is linked or packaged.
     msysRun $msys $home $tclWin "mingw32-make -j $jobs binaries $optimize [join $pkgconfig { }]"
     # The virtual runtime paths are not passed to installation: these targets
-    # stage the files already built into the real dependency cache.
-    foreach target {install-binaries install-libraries install-headers} {
+    # stage the files already built into the real dependency cache. Since 9.0.5
+    # install-libraries leaves the time zones and message catalogs, which the
+    # runtime carries, to targets of their own.
+    foreach target {install-binaries install-libraries install-tzdata install-msgs install-headers} {
         msysRun $msys $home $tclWin "mingw32-make $target"
     }
     if {![file isfile [file join $tkWin Makefile]]} {
-        msysRun $msys $home $tkWin "./configure --enable-64bit --disable-shared --with-tcl=[shq [unixPath $msys $tclWin]] --prefix=[shq $prefixUnix]"
+        configureTk $msys $home $sourceRoot $prefix $version
     }
     msysRun $msys $home $tkWin "mingw32-make -j $jobs binaries $optimize"
     foreach target {install-binaries install-libraries} {
@@ -548,6 +564,14 @@ proc ::boot::main {argv} {
     set cache [file normalize $cache]
     set lockPath [file join $root tools dependencies.lock.json]
     set lock [json decode [readText $lockPath]]
+    foreach entry [dict get $lock archives] {
+        dict set archives [dict get $entry id] $entry
+    }
+    # Tcl and Tk are released together. Their directories carry the version.
+    set tclVersion [dict get $archives tcltk version]
+    if {[dict get $archives tk version] ne $tclVersion} {
+        fail "dependency lock must pin Tcl and Tk of one release"
+    }
 
     set notices [dict get $lock bundledNotices]
     if {[llength $notices] != 2 || [join [lsort [lmap n $notices {dict get $n id}]] ,] ne "tcl-libtommath,tcl-zlib"} {
@@ -557,7 +581,7 @@ proc ::boot::main {argv} {
     foreach notice $notices {
         set source [dict get $notice source]
         if {$source eq "" || [file pathtype $source] ne "relative" || [regexp {(^|[/\\])\.\.([/\\]|$)} $source] ||
-                ![string match tcl9.0.4/* $source]} {
+                ![string match tcl$tclVersion/* $source]} {
             fail "invalid bundled-notice source path: $source"
         }
         set distribution [dict get $notice distribution]
@@ -591,9 +615,6 @@ proc ::boot::main {argv} {
     variable downloads [file join $cache downloads]
     set statePath [file join $cache lock.sha256]
     variable manifestPath [file join $cache artifacts.sha256]
-    foreach entry [dict get $lock archives] {
-        dict set archives [dict get $entry id] $entry
-    }
 
     if {!$sourcesOnly} {
         set msys [msysRoot $msysRequested]
@@ -635,13 +656,13 @@ proc ::boot::main {argv} {
 
     set tclArchive [getDownload [dict get $archives tcltk]]
     set tkArchive [getDownload [dict get $archives tk]]
-    set extract [file join $sourceRoot tcltk-9.0.4]
+    set extract [file join $sourceRoot tcltk-$tclVersion]
     set temp [file join $sourceRoot .tcltk-extract-[binary encode hex [hash random 16]]]
     assertUnderCache $temp
     try {
         unpack $tclArchive $temp
         unpack $tkArchive $temp
-        if {![file isfile [file join $temp tcl9.0.4 win configure]] || ![file isfile [file join $temp tk9.0.4 win configure]]} {
+        if {![file isfile [file join $temp tcl$tclVersion win configure]] || ![file isfile [file join $temp tk$tclVersion win configure]]} {
             fail "Tcl/Tk archives are incomplete after extraction"
         }
         renameWaiting $temp $extract
@@ -657,14 +678,12 @@ proc ::boot::main {argv} {
         assertHash [file join $extract {*}[split [dict get $notice source] /]] [dict get $notice sha256] "[dict get $notice id] source notice"
         assertHash [file join $root {*}[split [dict get $notice distribution] /]] [dict get $notice sha256] "[dict get $notice id] distributed notice"
     }
-    applyLockedFilePatch $lock $extract tcl-windows-acl-normalize
-    applyLockedFilePatch $lock $extract tcl-windows-delete-symlinks
 
     if {!$sourcesOnly} {
         # bash's HOME: an empty folder of this build, deleted with src.
         set home [file join $sourceRoot .home]
         file mkdir $home
-        buildTclTk $msys $home $extract $prefix $jobs
+        buildTclTk $msys $home $extract $prefix $jobs $tclVersion
     }
 
     set sqlite [dict get $archives sqlite]
@@ -685,6 +704,7 @@ proc ::boot::main {argv} {
     foreach name {sqlite3.c sqlite3.h} {
         file copy -force [file join [file dirname $sqliteC] $name] [file join $cache sqlite $name]
     }
+    applyLockedFilePatch $lock $cache sqlite-direct-only
 
     set upstreamBinding [getDownload $binding]
     file copy -force $upstreamBinding [file join $cache sqlite tclsqlite.c]

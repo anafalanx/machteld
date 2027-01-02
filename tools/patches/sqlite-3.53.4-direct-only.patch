@@ -1,0 +1,27 @@
+--- a/sqlite/sqlite3.c
++++ b/sqlite/sqlite3.c
+@@ -109415,6 +109415,7 @@
+   (void)argc;
+   (void)argv;
+   (void)pzErr;
++  sqlite3_vtab_config(db, SQLITE_VTAB_DIRECTONLY); /* as dbstat does */
+   rc = sqlite3_declare_vtab(db, azSchema[isTabUsed]);
+   if( rc==SQLITE_OK ){
+     pNew = sqlite3_malloc( sizeof(*pNew) );
+@@ -264515,7 +264516,7 @@
+     if( zSql==0 ){
+       rc = SQLITE_NOMEM;
+     }else{
+-      int f = SQLITE_PREPARE_PERSISTENT;
++      int f = SQLITE_PREPARE_PERSISTENT|SQLITE_PREPARE_FROM_DDL; /* as FTS3 does */
+       if( eStmt>FTS5_STMT_LOOKUP2 ) f |= SQLITE_PREPARE_NO_VTAB;
+       p->pConfig->bLock++;
+       rc = sqlite3_prepare_v3(pC->db, zSql, -1, f, &p->aStmt[eStmt], 0);
+@@ -269397,6 +269398,7 @@
+   (void)argc;
+   (void)argv;
+   (void)pzErr;
++  sqlite3_vtab_config(db, SQLITE_VTAB_DIRECTONLY); /* as dbstat does */
+   rc = sqlite3_declare_vtab(db,
+      "CREATE TABLE x(sql,ncol,ro,busy,nscan,nsort,naidx,nstep,"
+                     "reprep,run,mem)");

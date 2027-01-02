@@ -656,7 +656,7 @@ proc ::et::hostModeTests {version versionRe} {
     check "--help is a host mode" [expr {[dict get $help exit] == 0 && [string length $out] > 0}] [dict get $help err]
     check "--help identifies the complete Machteld, Tcl, and Tk reference" \
         [expr {[string trimright [lindex [split $out \n] 0] \r] eq "# Machteld $version" &&
-               [string first "complete offline reference covers Machteld $version, Tcl 9.0.4, Tk 9.0.4 " $out] >= 0 &&
+               [string first "complete offline reference covers Machteld $version, Tcl 9.0.5, Tk 9.0.5 " $out] >= 0 &&
                [regexp -nocase -- {--docs} $out] && [regexp -nocase {search} $out]}] [dict get $help text]
     check "--help shows archive and standalone packaging" [expr {
         [string first {machteld.exe pack app-directory -o app.machteld} $out] >= 0 &&
@@ -678,7 +678,7 @@ proc ::et::hostModeTests {version versionRe} {
         [expr {[dict get $status exit] == 0 && [envelopeOk $decoded]}] [dict get $status text]
     check "embedded reference status names exact runtime versions" \
         [expr {[envelopeOk $decoded] && [regexp $versionRe [dict get $status out]] &&
-               [regexp {9\.0\.4} [dict get $status out]] && [regexp -nocase {sha256} [dict get $status out]]}] \
+               [regexp {9\.0\.5} [dict get $status out]] && [regexp -nocase {sha256} [dict get $status out]]}] \
         [dict get $status text]
 
     set result [host --docs]
@@ -686,7 +686,7 @@ proc ::et::hostModeTests {version versionRe} {
     check "--docs with no operation returns the agent documentation bootstrap" \
         [expr {[dict get $result exit] == 0 && [regexp {(?n)^# Agent documentation bootstrap} $out] &&
                [regexp -nocase {complete, exact-version offline\s+references} $out] &&
-               [regexp {Tcl 9\.0\.4} $out] && [regexp {Tk 9\.0\.4} $out] &&
+               [regexp {Tcl 9\.0\.5} $out] && [regexp {Tk 9\.0\.5} $out] &&
                [string match {*docs status*} $out] && [string match {*docs get*} $out] &&
                [string match {*docs search*} $out] && [string match {*docs extract*} $out]}] [dict get $result text]
 

@@ -256,6 +256,82 @@ check {hardware playback alone needs the existing runtime and opens its endpoint
         ![::gate::needs $audioSettings msys] && ![::gate::needs $audioSettings tclsh] &&
         [lmap step $audioPlan {lmap word [lrange [dict get $step argv] 1 end] {file tail $word}}] eq
         {{audio_test.tcl --device} {hls_test.tcl --device}}}]
+set upstreamSettings [settings {--group upstream-tests}]
+set upstreamPlan [::gate::plan $upstreamSettings]
+check {the suites of Tcl and Tk run alone, on the gate's cache and compiler and without a runtime} \
+    [expr {![dict get $upstreamSettings build] && [::gate::needs $upstreamSettings msys] &&
+        ![::gate::needs $upstreamSettings runtime] && "upstream-tests.tcl" ni [scripts $releasePlan] &&
+        [lmap step $upstreamPlan {lrange [dict get $step argv] 1 end}] eq [list [list \
+            [file join $root tools upstream-tests.tcl] --cache [file normalize [file join $root .cache deps]] \
+            --msys C:/fake-msys]]}]
+source -encoding utf-8 [file join $root tools upstream-tests.tcl]
+set listed [::upstream::readList [file join $root tools upstream-tests.list]]
+check {each test that upstream's suites leave out or may fail stands in the list once, with a reason} \
+    [expr {[llength $listed] && [llength [lsort -unique [lmap entry $listed {lrange $entry 2 5}]]] == [llength $listed]}]
+set said [file join $::env(TEMP) machteld-gate-upstream-[pid].out]
+set channel [open $said w]
+puts -nonewline $channel {==== Test with ThreadLevel 0 ====
+++++ a-1 PASSED
+++++ a-2 SKIPPED: unix
+==== a-3 a description
+of two lines FAILED
+---- Result was:
+==== something of its own
+==== a-3 FAILED
+
+==== a-4 another one FAILED
+==== a-4 FAILED
+++++ a-5 PASSED
+}
+close $channel
+set half [::upstream::readOutcome $said]
+set channel [open $said a]
+puts $channel "a.test:\tTotal\t5\tPassed\t2\tSkipped\t1\tFailed\t2"
+close $channel
+set whole [::upstream::readOutcome $said]
+file delete $said
+check {what a test file said is read by name, whatever else it prints, and its end is noticed} \
+    [expr {[dict get $whole passed] eq {a-1 a-5} && [dict get $whole skipped] eq {a-2} &&
+        [dict get $whole failed] eq {a-3 a-4} && [dict get $whole finished] && ![dict get $half finished] &&
+        [string match "*of two lines FAILED*" [dict get $whole text]]}] $whole
+proc ::upstream::say {line} {}
+proc heard {outcome} {
+    set ::upstream::problems {}
+    set ::upstream::totals [dict create tcl [dict create files 0 passed 0 skipped 0 known 0 varies 0]]
+    set listed {}
+    foreach {kind name} {fails a-3 varies a-4 fails a-9} {
+        lappend listed [dict create outcome $kind suite tcl name $name reason {for this test}]
+    }
+    ::upstream::report $listed 1 {suite tcl file a.test output a.out} [dict merge {seconds 1 ended ""} $outcome]
+    list [dict get $::upstream::totals tcl] $::upstream::problems
+}
+check {failures that are listed are counted, and nothing else is let through} \
+    [expr {[heard $whole] eq {{files 1 passed 2 skipped 1 known 1 varies 1} {}} &&
+        [lindex [heard [dict replace $whole failed {a-3 a-4 a-7}]] 1] eq {{tcl a-7 failed}} &&
+        [lindex [heard [dict replace $whole passed {a-1 a-9}]] 1] eq {{tcl a-9 passed, though the list says it fails}} &&
+        [lindex [heard [dict replace $whole finished 0 ended {exit code 3}]] 1] eq {{tcl a.test did not come to its end: exit code 3}} &&
+        [lindex [heard [dict replace $whole ended {exit code 3}]] 1] eq {{tcl a.test came to its end, and then: exit code 3}}}] \
+    [heard [dict replace $whole failed {a-3 a-4 a-7}]]
+# Two files: one fails a test at first and not alone, the other fails both times.
+rename ::upstream::runFiles runFilesForReal
+proc ::upstream::runFiles {queue jobs report} {
+    lappend ::runs [list $jobs [lmap job $queue {dict get $job output}]]
+    foreach job $queue {
+        set failed [expr {[dict get $job file] eq "b.test" ? {b-1} : $jobs > 1 ? {a-7} : {}}]
+        {*}$report $job [dict create passed {x y} skipped {} failed $failed text "" finished 1 seconds 1 ended ""]
+    }
+}
+set runs {}
+set ::upstream::totals [dict create tcl [dict create files 0 passed 0 skipped 0 known 0 varies 0]]
+set once [::upstream::runAndRepeat {} {{suite tcl file a.test directory d/a output d/a.out}
+    {suite tcl file b.test directory d/b output d/b.out} } 3]
+check {a file that differs runs once more, alone, and only what differs again is a problem} \
+    [expr {$once eq {{tcl a-7 failed}} && $::upstream::problems eq {{tcl b-1 failed}} &&
+        $runs eq {{3 {d/a.out d/b.out}} {1 {d/a-again.out d/b-again.out}}} &&
+        [dict get $::upstream::totals tcl files] == 2 && [dict get $::upstream::totals tcl passed] == 4}] \
+    [list $once $::upstream::problems $runs $::upstream::totals]
+rename ::upstream::runFiles {}
+rename runFilesForReal ::upstream::runFiles
 foreach {mode normal} [list default $releasePlan hosted-GUI $guiPlan] {
     set media [lmap step $normal {
         set cmd [dict get $step argv]
@@ -317,7 +393,8 @@ proc mentions {path name} {
 set inner [dict create gui_model_fairness_test.tcl test/gui_model_test.tcl \
     protocol_fairness_test.tcl test/protocol_test.tcl \
     application_qualification_test.tcl test/gate_test.tcl \
-    tk_index_format_test.c tools/native-analysis.tcl]
+    tk_index_format_test.c tools/native-analysis.tcl \
+    upstream_guard.c tools/upstream-tests.tcl]
 set unwired {}
 foreach path [lsort [concat [glob -directory [file join $root test] *_test.tcl *.c] \
         [glob -directory [file join $root test fixtures] *.c]]] {

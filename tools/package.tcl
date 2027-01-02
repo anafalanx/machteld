@@ -131,8 +131,8 @@ foreach candidate [list [file join $TC lib tcl9] [file join $TC tcl9]] {
     if {[file isdirectory $candidate]} { set tclModules $candidate; break }
 }
 if {$tclModules eq ""} { error "Tcl module tree not found under dependency prefix: $TC" }
-if {![file exists [file join $tclModules 9.0 msgcat-1.7.1.tm]]} {
-    error "Tcl module tree has no msgcat 1.7.1: $tclModules"
+if {![file exists [file join $tclModules 9.0 msgcat-1.7.2.tm]]} {
+    error "Tcl module tree has no msgcat 1.7.2: $tclModules"
 }
 copy_tree $tclModules [file join $stage tcl9]
 
@@ -165,7 +165,7 @@ if {![file isdirectory $opt(--licenses)]} {
     error "license notice directory not found: $opt(--licenses)"
 }
 set requiredNotices {
-    Tcl-9.0.4.txt Tk-9.0.4.txt Tk-logo-9.0.4.txt zlib-1.3.2.txt LibTomMath-1.3.0.txt
+    Tcl-9.0.5.txt Tk-9.0.5.txt Tk-logo-9.0.5.txt zlib-1.4.txt LibTomMath-1.3.0.txt
     yyjson-0.12.0.txt xxHash-0.8.3.txt cffi-2.0.3.txt tclh-6afd306.txt libffi-3.5.2.txt
     graphviz-16.1.2.txt graphviz-ellipse.txt expat-2.8.1.txt
     Els-MIT.txt
@@ -195,7 +195,7 @@ file copy -force $opt(--apache-license) [file join $stagedLicenses Apache-2.0.tx
 set logoReadme [file join $stage tk_library images README]
 if {[file exists $logoReadme]} {
     set original [open $logoReadme rb]
-    set notice [open [file join $stagedLicenses Tk-logo-9.0.4.txt] rb]
+    set notice [open [file join $stagedLicenses Tk-logo-9.0.5.txt] rb]
     try {if {[read $original] ne [read $notice]} {error "Tk logo permission differs from its tracked notice"}} \
         finally {close $original; close $notice}
     file delete $logoReadme

@@ -68,6 +68,49 @@ instrumented. No address-sanitizer, leak-sanitizer, or thread-sanitizer
 coverage is claimed. Process counters and explicit ownership assertions
 complement, but do not replace, those missing tools.
 
+## The test suites of Tcl and Tk
+
+Tcl and Tk bring their own tests. They run on the static libraries of the
+dependency cache, the same files that every Machteld executable links:
+
+```powershell
+.\dist\0.21\machteld.exe tools\gate.tcl --group upstream-tests
+```
+
+The group is for a new Tcl, Tk, toolchain or build recipe. It takes about ten
+minutes on the build PC, of which three make the shells for a new cache, so it
+is no part of a release run. It needs MSYS2 and the cache but no runtime.
+
+Start it when nobody works at the PC. Tk's tests make hundreds of windows at a
+time. They stand on hidden desktops, but Windows' window manager is busy with
+them all the same, and the screen that a person sees stands still meanwhile.
+`tools/upstream-tests.tcl`, which also runs alone, makes upstream's two test
+shells once for a cache: the sources from the pinned archives, configured and
+compiled in the way of `tools/bootstrap.tcl`, and linked with `libtcl90.a` and
+`libtcl9tk90.a` as they are. Each test file then runs in a process of its own,
+on a private desktop of its own, three at a time.
+
+These are some 70,000 tests written elsewhere, and a person works at the PC. So
+the shells carry a guard in front of the libraries
+(`test/fixtures/upstream_guard.c`). Servers listen on loopback only, and no
+connection or question about a name leaves the PC. Nothing sounds, and nothing
+appears in the notification area. The clipboard of the person stays closed: its
+tests run on a window station of their own. The registry is for reading, and the
+tests of the `registry` command have a key of their own for a root. No keyboard
+layout is loaded, since one stays in the Windows session after its program has
+ended. Windows' dialog for files and folders does not open, so a change to Tk's
+part in it needs a look by a person.
+
+`tools/upstream-tests.list` says what is left out and which tests fail on this
+kind of PC, each with its reason. Most of the failures move the mouse or type
+keys, which Windows allows only on the desktop that the person sees. The run
+fails when another test fails, when a file does not come to its end, and when a
+test that the list calls failing passes. Some tests count milliseconds, which a
+busy PC does not give them, so a file that differs from the list runs once more,
+alone. What failed only the first time does not fail the run, but the run names
+it. A new entry needs a reason that was looked into and that lies outside the
+libraries.
+
 ## Findings addressed
 
 - Child cleanup formerly looked up pipes by reusable Tcl channel names. Closing

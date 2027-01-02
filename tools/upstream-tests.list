@@ -1,0 +1,59 @@
+# What tools/upstream-tests.tcl leaves out, and which of upstream's tests fail on
+# this kind of PC: Windows 11, a user without special rights, and a private
+# desktop. One line each, as a Tcl list: outcome suite name reason.
+#
+#   out     a test file, or a pattern of test names, that is not run
+#   fails   the test fails, for a reason that lies outside the libraries
+#   varies  the test passes or fails
+#
+# A new entry needs a reason that was looked into. "It fails here" is none.
+
+# Out: what reaches beyond this PC or to the person at it.
+out tcl httpPipeline.test {its server is test-tcl-http.kerlin.org}
+out tcl httpProxy.test {it fetches www.google.com through a proxy}
+out tcl filesystem-1.20 {it looks for a PC called "name" on the network}
+out tcl filesystem-1.22 {it looks for a PC called "name" on the network}
+out tk systray.test {icons and messages in the notification area of the person at the PC}
+out tk winMsgbox.test {Windows plays a sound for each of its own message boxes}
+out tk event-8.\[5-9\] {they load keyboard layouts, and those stay in the Windows session of the person; all but 8.9 also type with SendInput}
+
+# Out: what does nothing here.
+out tcl clock-no-tzdata.test {it repeats clock.test without the time zone files, and only on request; the runtime has them}
+out tcl fileSystemEncoding.test {it returns at once on Windows}
+out tcl safe-stock86.test {it returns at once outside Tcl 8.6}
+
+# Out: what takes minutes and tests little more.
+out tcl socket_*-2.13 {720,000 bytes sent one by one, six minutes for each of the two here; whole lines are sent by socket_*-2.12}
+out tcl mutex-*-\[246\] {threads that give up their turn up to a million times, and on a busy PC each time costs a time slice; 1, 3 and 5 are the same without that}
+
+# Out: Windows' own dialog for files and folders. It loads the extensions of the
+# person's Explorer, shows their folders, some of which can be on a network, and
+# keeps its size for each program in their registry. On a private desktop it
+# opens and closes by Cancel, but not by OK after a name was set, and it falls
+# in comdlg32.dll when its owner goes while it is still opening. What the tests
+# around these check without the dialog does run.
+out tk winDialog-3.1 {it opens Windows' file dialog}
+out tk winDialog-4.1 {it opens Windows' file dialog}
+out tk winDialog-5.\[135789\] {it opens Windows' file dialog}
+out tk winDialog-5.7.* {it opens Windows' file dialog}
+out tk winDialog-5.1\[1-9\]* {it opens Windows' file dialog}
+out tk winDialog-5.2?* {it opens Windows' file dialog}
+out tk winDialog-9.\[1357\] {it opens Windows' folder dialog}
+
+# Fails: the mouse and the keyboard belong to the desktop that the person sees.
+# Windows lets no other desktop move the pointer or send input.
+fails tk bind-34.\[1-5\] {it moves the mouse pointer by -warp and asks where it is}
+fails tk bind-36.1 {it moves the mouse pointer by -warp under a grab}
+fails tk event-8.4 {it types with SendInput}
+fails tk event-9.* {it moves the mouse pointer by -warp and waits for the crossing events}
+fails tk event-86299fe7ce {it moves the mouse pointer by -warp and waits for the crossing events}
+fails tk event-c3f5c85322 {it moves the mouse pointer by -warp and waits for the crossing events}
+fails tk menubutton-11.1 {it types F10 and Escape with SendInput}
+fails tk tk-6.5 {"tk inactive reset" sends a mouse movement with SendInput}
+fails tk wm-iconbadge-1.8 {it puts a badge on the taskbar, and a private desktop has none}
+
+# Varies.
+varies tcl exec-11.6 {three processes that each sleep a second have 100 ms more to start and end, and a busy PC needs longer}
+varies tk wm-geometry-2.4 {where the display is not at 100 %, Windows gives a window that it scales another size when it comes back zoomed}
+varies tk winWm-7.4 {Tk keeps the focus only for the window that Windows calls the foreground one, and a private desktop has none while Windows lets no program come to the front}
+varies tk button-14.2 {a button answers the space bar after 100 ms and the two others at once; on a busy PC these can be later}

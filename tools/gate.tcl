@@ -47,6 +47,12 @@ package require machteld 0.21
 #   release              alone: the build, then every group above (the default)
 #   audio-device         explicit hardware qualification of an existing runtime:
 #                        silent PCM and local HLS playback on a Windows endpoint
+#   upstream-tests       explicit, for a new Tcl, Tk or toolchain: Tcl's and Tk's
+#                        own test suites on the static libraries of the
+#                        dependency cache, held against the list of known
+#                        failures (tools/upstream-tests.tcl). It needs no runtime,
+#                        and nobody who works at the PC: its many windows make the
+#                        screen stand still, though they are on hidden desktops.
 #
 # Off by default, each behind its own option, none of it in a release run:
 #
@@ -122,7 +128,7 @@ proc ::gate::parse {argv} {
         }
     }
     set selected {}
-    set known [concat $groups audio-device release]
+    set known [concat $groups audio-device upstream-tests release]
     foreach name $requested {
         if {$name ni $known} {
             fail "unknown group $name (known: [join $known {, }])"
@@ -168,7 +174,7 @@ proc ::gate::needs {settings what} {
         }
         msys {
             expr {[dict get $settings build] || [dict get $settings gui] ||
-                [anyOf {integration packaging native-validation} $chosen]}
+                [anyOf {integration packaging native-validation upstream-tests} $chosen]}
         }
         tclsh {
             anyOf {fast packaging reference-generator} $chosen
@@ -224,6 +230,10 @@ proc ::gate::plan {settings} {
             audio-device {
                 addLane steps $runtime audio-device "WASAPI device lifecycle (silence)" audio_test.tcl --device
                 addLane steps $runtime audio-device "HLS through a Windows audio endpoint (silence)" hls_test.tcl --device
+            }
+            upstream-tests {
+                addStep steps upstream-tests "Tcl's and Tk's own test suites" [list $driver \
+                    [file join $root tools upstream-tests.tcl] --cache $cache --msys $msys]
             }
             fast {
                 addStep steps fast "reference coverage" [list $tclsh [file join $root tools check_reference.tcl]]

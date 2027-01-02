@@ -88,7 +88,7 @@ try {
     # Exercise the actual packager with deliberately tiny dependency fixtures.
     set prefix [file join $work prefix]
     bytes [file join $prefix lib tcl9.0 init.tcl] {# fixture}
-    bytes [file join $prefix lib tcl9 9.0 msgcat-1.7.1.tm] {# fixture}
+    bytes [file join $prefix lib tcl9 9.0 msgcat-1.7.2.tm] {# fixture}
     bytes [file join $prefix lib tk9.0 tk.tcl] {# fixture}
     set prelude [file join $work prelude.tcl]
     bytes $prelude "namespace eval ::machteld \{\n    variable version $runtime\n\}\n"

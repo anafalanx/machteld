@@ -1,12 +1,12 @@
 ---
 id: machteld/package/sqlite3
 type: package
-title: SQLite connections, inspection, typed queries and FTS5
-summary: Inspect statements, bind parameters, read storage-class-tagged values and query FTS5 indexes through the shared SQLite engine.
-commands: sqlite3, package require sqlite3, sqlite3 eval, sqlite3 eval -parameters, sqlite3 eval -typed, sqlite3 inspect, sqlite3 readonly, FTS5, trigram, ::sqlite3
+title: SQLite connections, inspection, typed queries, changesets and FTS5
+summary: Inspect statements, bind parameters and lists, read all rows at once or storage-class-tagged values, record and undo changes, and use every capability of the shared SQLite engine.
+commands: sqlite3, package require sqlite3, sqlite3 eval, sqlite3 eval -parameters, sqlite3 eval -typed, sqlite3 rows, sqlite3 rows -typed, sqlite3 inspect, sqlite3 readonly, sqlite3 changeset, sqlite3 preupdate, carray, FTS5, FTS4, rtree, geopoly, percentile, trigram, ::sqlite3
 ---
 
-# SQLite connections, inspection, typed queries and FTS5
+# SQLite connections, inspection, typed queries, changesets and FTS5
 
 ## Open a database
 
@@ -41,6 +41,7 @@ its connection there.
 | `readonly` | SQLite's statement-level read-only flag. This describes direct database writes. Functions and virtual tables may have additional effects. |
 | `explain` | 0 for ordinary SQL, 1 for EXPLAIN, 2 for EXPLAIN QUERY PLAN. |
 | `columns` | Result column labels from left to right, including duplicates. |
+| `origins` | One element for each of these columns: a list of the schema, the table and the column that the value comes from, or an empty list for an expression. |
 | `parameters` | One list element per slot, through the largest slot number. Element zero describes slot 1. SQLite supplies names such as `?3`, `:name`, `@name` or `$name`. Empty entries can represent either a bare `?` or a gap before a numbered slot. Repeated names share a slot. |
 
 When `statement` is 0, the two flags are 0 and the lists are empty. Invalid SQL, a NUL in SQL or a denied prepare raises `MACHTELD SQLITE inspect`. Some PRAGMAs take effect during preparation. Apply the connection authorizer **before** inspecting SQL that is subject to application policy. Inspection leaves parameter values unbound. A later execution prepares or reuses its own statement and can fail if the database has changed.
@@ -65,10 +66,13 @@ A binding maps the positive decimal slot number to a typed Tcl list. Write `?1`,
 | `{real value}` | Floating-point number, excluding NaN |
 | `{text value}` | Valid Unicode encoded as UTF-8, preserving embedded NUL |
 | `{blob bytes}` | Binary data, including an empty bytearray |
+| `{integers list}`, `{reals list}`, `{texts list}`, `{blobs list}` | An array for the table-valued function `carray`. Each element must be of the kind, and a text in an array cannot contain NUL. |
 
 `-typed` returns every result cell in the same tagged form. SQLite supplies its actual storage class for each row and column. The result of `db eval -typed {SELECT NULL, '', X'', 7, 7.0}` is the list `null {text {}} {blob {}} {integer 7} {real 7.0}`. The cell `null` is a one-element Tcl list. An integer is a signed 64-bit Tcl integer, a real is a Tcl double, text is valid UTF-8 decoded to Tcl (including embedded NUL) and a blob is a Tcl bytearray. The connection's `nullvalue` setting affects ordinary evaluation. Typed callbacks receive these tagged cells in the usual row variables. To retain duplicate column labels by position, use the flat result and the `columns` list from inspection.
 
-Malformed UTF-8 in a SQLite TEXT value raises `MACHTELD SQLITE text` before that row's callback. To retrieve its original bytes, select `CAST(column AS BLOB)`. A conversion error can occur after earlier rows have run their callbacks. Use an explicit transaction when writes must roll back together.
+An array binding gives a whole list to a query: `db rows -parameters {1 {integers {3 5 8}}} {SELECT name FROM item WHERE id IN carray(?1)}`. Outside `carray` such a value is SQL NULL.
+
+With `-typed`, malformed UTF-8 in a SQLite TEXT value raises `MACHTELD SQLITE text` before that row's callback. Ordinary evaluation makes the best of such bytes. To retrieve its original bytes, select `CAST(column AS BLOB)`. A conversion error can occur after earlier rows have run their callbacks. Use an explicit transaction when writes must roll back together.
 
 ```tcl
 package require sqlite3
@@ -82,6 +86,75 @@ try {
 ```
 
 FTS5 can index its own content or share row IDs with application tables through an external-content index. The application maintains or rebuilds an external-content index when rows change. The file, SQLite engine and FTS5 implementation are shared with `store`. Each API uses a separate connection.
+
+## All rows at once
+
+`db rows ?-parameters bindings? ?-typed? sql` runs SQL and returns all rows as a list of lists. It is the fast way to bring a result into Tcl. Values stand in column order, so that equal column names do no harm, and `db inspect` gives the names. Bindings and named variables work as in `db eval`. Without `-typed` a row holds plain values, with SQL NULL as the connection's `nullvalue`. With `-typed` each value is a tagged cell. Several statements run one after the other and add their rows to the one list.
+
+The command returns every row or raises an error. When a statement fails, a value is no valid UTF-8, or `interrupt` or a progress callback stops the query, no row is returned. What statements before the error have changed stays changed, as with `db eval`. Use a transaction where that matters.
+
+```tcl
+set found [db rows -parameters {1 {text bolt} 2 {integer 10}} {
+    SELECT id, name, price FROM item WHERE name=?1 ORDER BY id LIMIT ?2
+}]
+foreach row $found {lassign $row id name price}
+```
+
+The whole result is in memory at once. For a result without a bound use a row script or pages with `LIMIT`.
+
+## Record, undo and apply changes
+
+A changeset is a value that says which rows were inserted, updated and deleted. It can be kept, sent to another copy of the database, applied there, or turned around to undo.
+
+| Command | Result |
+| --- | --- |
+| `db changeset record tables script` | Runs the script and returns the changeset of what this connection changed meanwhile in the named tables of `main`. Cascades and triggers count. An empty bytearray means that nothing changed. |
+| `db changeset invert changeset` | The changeset that takes these changes back. |
+| `db changeset apply ?-conflict abort\|omit\|replace? changeset` | Makes the changes in `main`, all of them or none, and returns the number of conflicts. |
+
+```tcl
+set step [db changeset record {item stock} {
+    db eval {UPDATE item SET price=price*1.1; DELETE FROM stock WHERE n=0}
+}]
+db changeset apply [db changeset invert $step]   ;# undo
+db changeset apply $step                         ;# redo
+```
+
+- `record` names ordinary tables. A name that is no table, a view or a virtual table raises `MACHTELD SQLITE table`. A table without a primary key is recorded by its rowid, and raises the same error when it has a column named `_rowid_`, which hides that. A row whose primary key holds NULL is passed over. When the script raises an error, that is the result, and its changes stay as the script left them.
+- A conflict is a change that does not find the row as it was, or that a constraint or a trigger refuses. With `abort`, the default, it raises `MACHTELD SQLITE conflict` and nothing is changed. `omit` leaves such changes out. `replace` lets them win where a row is in the way or has other values, leaves out those whose row is not there, and raises the error for what a constraint or a trigger refuses.
+- Some errors leave nothing changed under every policy. A trigger with `RAISE(ROLLBACK)`, a constraint with `ON CONFLICT ROLLBACK` and changes that would break foreign keys raise `MACHTELD SQLITE conflict`. A table that is missing or has other columns raises `MACHTELD SQLITE table`. Bytes that are no changeset, an interrupt and a commit that fails raise `MACHTELD SQLITE changeset`. As with any statement, a rollback or an interrupt can take the transaction around the command with it.
+- Triggers run while changes are applied. When rows exchange the values of a unique column, all changes are taken back and applied once more, and SQLite then deletes such a row and inserts it with its new values. What the triggers wrote the first time is taken back too, but a function of the application that they call runs again. When the changeset holds what the triggers did too, turn them off meanwhile with `db config enable_trigger 0`.
+- Recording uses the connection's preupdate hook, so a recording and `db preupdate hook` exclude each other.
+
+Applying a changeset writes to the database. Take one only from where you would take the rows.
+
+## What the engine has
+
+| Capability | How SQL reaches it |
+| --- | --- |
+| Full-text search | `fts5` with its `trigram` tokenizer. `fts4` and `fts3`, with `AND`, `OR`, `NOT` and parentheses, for databases that have such tables. |
+| Ranges and shapes | `rtree` and `rtree_i32` for boxes in one to five dimensions, `geopoly` for polygons. |
+| Mathematics | `sin`, `exp`, `ln`, `log`, `pow`, `sqrt`, `ceil`, `floor`, `mod`, `pi` and the others of SQLite's list. |
+| Statistics | `median`, `percentile`, `percentile_cont` and `percentile_disc`. |
+| Lists from Tcl | `carray`, with an array binding. |
+| JSON | `json_extract`, `json_each`, `jsonb` and the others. |
+| Similar names | `soundex`. |
+| Space and work | The tables `dbstat` (pages of each table and index) and `sqlite_stmt` (prepared statements and their counters), and the functions `bytecode(sql)`, `tables_used(sql)` and `sqlite_offset(column)`. Only SQL of the application reads these tables: a view, a trigger or a full-text index over one of them raises an error, since each can come with a file from someone else. |
+
+These are left off:
+
+| Left off | Why |
+| --- | --- |
+| Loadable extensions, `fts3_tokenizer`, `sqlite_dbpage` | SQL text could run code, hand over an address or overwrite raw pages. |
+| Shared cache and with it `unlock_notify`, the deprecated interfaces | SQLite advises against them. |
+| `STAT4` | After `ANALYZE` a statement's plan would depend on the values bound to it. |
+| Counters for each step of a statement, comments in `EXPLAIN` | They slow down every statement. |
+| Unknown functions in `EXPLAIN` | The plan of a misspelt function would pass for one. |
+| `DELETE ... LIMIT`, `WITHIN GROUP` | The amalgamation's parser is generated without them. Use a subquery with `LIMIT`, and `percentile_cont(value, 0.5)`. |
+| `generate_series`, `decimal`, ICU, the formatter of `db format` | They are not part of the amalgamation. A recursive query counts, and `db function` and `db collate` add what an application needs. |
+| Snapshots, resumable bulk updates, normalized SQL | Only C reaches them. |
+
+SQLite advises to open a file from someone else with `-defensive 1` and then `db config trusted_schema 0`, so that views and triggers in the file cannot call the application's own functions. An FTS5 table in it can still name one of these for its `rank`. Write `ORDER BY bm25(table)` there, and not `ORDER BY rank`.
 
 ## Connection operations
 
@@ -99,7 +172,7 @@ FTS5 can index its own content or share row IDs with application tables through 
 | `authorizer`, `commit_hook`, `rollback_hook`, `update_hook`, `wal_hook`, `trace_v2` | Install callbacks on this connection. Use `trace_v2 ?callback? ?mask?` for statement tracing and profiling. |
 | `close` | Delete the command and release the connection. |
 
-The build omits loadable extensions, shared cache and deprecated SQLite interfaces. Use `trace_v2` for trace and profile events. Legacy `trace` and `profile` may accept a callback without delivering events. The compatibility operations `-key` and `rekey` do not encrypt data. The `format` (query result formatter), `preupdate`, `unlock_notify` and `enable_load_extension` operations report that the requested feature is unavailable in this build.
+Use `trace_v2` for trace and profile events. Legacy `trace` and `profile` may accept a callback without delivering events. The compatibility operations `-key` and `rekey` do not encrypt data. The `format` (query result formatter), `unlock_notify` and `enable_load_extension` operations report that the requested feature is unavailable in this build.
 
 ## Connection callbacks
 
@@ -111,6 +184,7 @@ The connection calls Tcl synchronously. Use a fully qualified command prefix whe
 | `db commit_hook script` | None | Return integer 0 to allow the commit. A nonzero integer or Tcl error rolls the transaction back. |
 | `db rollback_hook script` | None | Notification after rollback. The hook has no veto. |
 | `db update_hook prefix` | `operation schema table rowid` for changes to rowid tables. The operation is `INSERT`, `UPDATE` or `DELETE`. | Notification only. SQLite omits some changes, including those to WITHOUT ROWID tables. |
+| `db preupdate hook prefix` | `operation schema table oldRowid newRowid` before each change to an ordinary table. In a WITHOUT ROWID table the rowids mean nothing. | Notification only. Inside the callback `db preupdate count` gives the number of columns, `db preupdate old n` and `db preupdate new n` the values of column `n` from 0 on, and `db preupdate depth` how deep in triggers the change lies. There is no old row for an `INSERT` and no new one for a `DELETE`. The callback must not use the connection otherwise. |
 | `db wal_hook prefix` | `schema frameCount` after a write commits in WAL mode. The count is the number of frames in the WAL. | Return integer 0 for success. A SQLite error code can reach the caller after the transaction has committed. |
 | `db busy prefix` | `attempt`, starting at zero | Return 0 to retry the lock or a nonzero integer to give up. Installing `db timeout milliseconds` replaces this handler. |
 | `db progress n script` | None, about every `n` SQLite virtual-machine instructions | Return 0 to continue. A nonzero integer or Tcl error interrupts the query. |

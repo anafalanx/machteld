@@ -123,7 +123,7 @@ try {
     case "root handoff is checked" [dict create HANDOFF.md {Machteld 0.21}] {*HANDOFF.md:1 claims 0.21*}
     case "numeric arguments after an archive name belong to the application" [dict create README.md {machteld.exe sum.machteld 20 22}] {}
     case "nested example README is checked" [dict create examples/deep/tool/README.md {package require machteld 23-}] {*examples/deep/tool/README.md:1 requires 23-*}
-    case "dependency and link versions are not runtime claims" [dict create README.md {Tcl/Tk 9.0.4, yyjson 0.12.0, SQLite 3.53.4, [license](yyjson-0.12.0.txt).}] {}
+    case "dependency and link versions are not runtime claims" [dict create README.md {Tcl/Tk 9.0.5, yyjson 0.12.0, SQLite 3.53.4, [license](yyjson-0.12.0.txt).}] {}
     case "app versions and measured numbers are not runtime claims" [dict create README.md {The sample uses -appversion 0.42 and application version 7. It takes 25 seconds on build 26200, x64.}] {}
     case "example version-first heading belongs to the application" [dict create examples/tool/README.md "## 0.42 sample application\n## 7 sample application\n"] {}
     case "fenced inert app manifest version is not runtime prose" [dict create README.md "```tcl\nversion 1.0\nversion 7\n```\n"] {}

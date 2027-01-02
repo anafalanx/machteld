@@ -18,7 +18,7 @@ applications written in Tcl/Tk, and for the tools beside them. A program is
 ordinary Tcl 9 whose first executable command explicitly requires `machteld`;
 the runtime adds a self-describing command palette and can package that
 program as one file.
-The Machteld distribution embeds the complete Tcl/Tk 9.0.4 reference alongside
+The Machteld distribution embeds the complete Tcl/Tk 9.0.5 reference alongside
 Machteld's own exact command reference.
 
 - [Overview](overview.md) - product boundary and a first program.
