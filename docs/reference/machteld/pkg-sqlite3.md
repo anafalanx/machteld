@@ -118,10 +118,10 @@ db changeset apply [db changeset invert $step]   ;# undo
 db changeset apply $step                         ;# redo
 ```
 
-- `record` names ordinary tables. A name that is no table, a view or a virtual table raises `MACHTELD SQLITE table`. A table without a primary key is recorded by its rowid. A row whose primary key holds NULL is passed over. When the script raises an error, that is the result, and its changes stay as the script left them.
-- A conflict is a change that does not find the row as it was. With `abort`, the default, it raises `MACHTELD SQLITE conflict` and nothing is changed. `omit` leaves such changes out. `replace` lets them win where a row is in the way or has other values, and leaves the others out.
-- A table that is missing or has other columns raises `MACHTELD SQLITE table`. Changes that would break foreign keys are refused under every policy. Bytes that are no changeset raise `MACHTELD SQLITE changeset`.
-- Triggers run while changes are applied. When the changeset holds what they did too, turn them off meanwhile with `db config enable_trigger 0`.
+- `record` names ordinary tables. A name that is no table, a view or a virtual table raises `MACHTELD SQLITE table`. A table without a primary key is recorded by its rowid, and raises the same error when it has a column named `_rowid_`, which hides that. A row whose primary key holds NULL is passed over. When the script raises an error, that is the result, and its changes stay as the script left them.
+- A conflict is a change that does not find the row as it was, or that a constraint or a trigger refuses. With `abort`, the default, it raises `MACHTELD SQLITE conflict` and nothing is changed. `omit` leaves such changes out. `replace` lets them win where a row is in the way or has other values, leaves out those whose row is not there, and raises the error for what a constraint or a trigger refuses.
+- Some errors leave nothing changed under every policy. A trigger with `RAISE(ROLLBACK)`, a constraint with `ON CONFLICT ROLLBACK` and changes that would break foreign keys raise `MACHTELD SQLITE conflict`. A table that is missing or has other columns raises `MACHTELD SQLITE table`. Bytes that are no changeset, an interrupt and a commit that fails raise `MACHTELD SQLITE changeset`. As with any statement, a rollback or an interrupt can take the transaction around the command with it.
+- Triggers run while changes are applied, and more than once for a change that is tried again after others. Where rows exchange the values of a unique column, SQLite deletes one and inserts it again, and the triggers see that. When the changeset holds what the triggers did too, turn them off meanwhile with `db config enable_trigger 0`.
 - Recording uses the connection's preupdate hook, so a recording and `db preupdate hook` exclude each other.
 
 Applying a changeset writes to the database. Take one only from where you would take the rows.

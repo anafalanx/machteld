@@ -275,8 +275,10 @@ interrupt and text that is no UTF-8 leave no result.
 
 `db changeset record $tables $script` returns what the script changed in these
 tables as a value. `db changeset invert` turns it around and `db changeset apply`
-makes the changes, all or none. A conflict raises `{MACHTELD SQLITE conflict}`
-unless `-conflict omit` or `-conflict replace` says what to do with it.
+makes the changes, all or none, also when a trigger rolls back or an interrupt
+comes. A row that is not as it was, or that a trigger refuses, is a conflict. It
+raises `{MACHTELD SQLITE conflict}` unless `-conflict omit` or `-conflict
+replace` says what to do with it.
 
 `package require machteld::sqlite` provides `::machteld::sqlite::backup db destination`.
 It takes an online snapshot of the main database, converts the private copy

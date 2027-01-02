@@ -351,10 +351,10 @@
       "reason": "Inspect SQLite-prepared statements, return all rows at once and storage-class-tagged results, read text behind a NUL, bind typed numbered parameters and arrays, record and apply changesets, give preupdate values in their own form, and verify optional connection safeguards at open.",
       "regression": "test/sqlite3_test.tcl",
       "file": "patches/sqlite-3.53.4-tcl-parameters-profile.patch",
-      "sha256": "831bdeb63fc5d59a52d50146c23d8d973edb08e72adddca977f247d1ec151dd5",
+      "sha256": "cd0ddaaad794b660fd95a196227e57861569b84856d706c88d2613b80e9a6fc9",
       "target": "sqlite/tclsqlite.c",
       "beforeSha256": "036e8a6e692122a815e4b4bb0b1e18ad0aeb828d584571622611707d8225ceb6",
-      "afterSha256": "ee3b90234cb1599682f58f6aca79f2d906ff2fd03d343a02a72bb0e49def2225"
+      "afterSha256": "86758aa7aed335cabff571a43d37d85e8ea47336ed8a230c3eeb9bdab8bed826"
     }
   ]
 }

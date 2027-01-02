@@ -379,10 +379,15 @@ namespace eval ::sqltest {
                 [db changeset apply -conflict replace $back] == 1 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 100}]
             check "nothing changed is an empty changeset, and applying it is nothing" [expr {
                 [db changeset record {p k} {}] eq {} && [db changeset apply {}] == 0}]
-            foreach tables {{p nosuch} words words_data seen sqlite_schema {}} {
+            # The session extension knows a row without a key by its _rowid_.
+            db eval {CREATE TABLE hidden(x, _RowId_); CREATE TABLE shown(x PRIMARY KEY, _rowid_)}
+            foreach tables {{p nosuch} words words_data seen sqlite_schema {shown hidden} {}} {
                 check "recording refuses what it could not follow: [list $tables]" [expr {
                     [lindex [failure {db changeset record $tables {error "ran"}}] 0] eq {MACHTELD SQLITE table}}]
             }
+            check "a column named _rowid_ beside a key does no harm" [expr {
+                [db changeset apply [db changeset invert [db changeset record shown {db eval {INSERT INTO shown VALUES(1,7)}}]]] == 0 &&
+                [db rows {SELECT * FROM shown}] eq {}}]
             check "an error in the script is the error" [expr {
                 [failure {db changeset record p {error stop}}] eq {NONE stop}}]
             set unchanged [state]
@@ -434,6 +439,123 @@ namespace eval ::sqltest {
                     [lindex [failure {db changeset {*}$arguments}] 0] eq {TCL WRONGARGS}}]
             }
         } finally {db close}
+    }
+
+    # Applies what a script changed in five rows, after something was added to
+    # the schema. Returns the result and the rows, or "unchanged" in their place
+    # if they are as before and no transaction was left open.
+    proc applying {change addition {options {}} {wrap {uplevel #0}}} {
+        catch {db close}
+        sqlite3 ::sqltest::db :memory:
+        db eval {
+            CREATE TABLE item(id INTEGER PRIMARY KEY, place UNIQUE);
+            INSERT INTO item VALUES(1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e');
+        }
+        set changes [db changeset record item {db eval $change}]
+        db changeset apply [db changeset invert $changes]
+        db eval $addition
+        set command [list ::sqltest::db changeset apply {*}$options $changes]
+        if {[catch {{*}$wrap $command} result options]} {set result [list [lindex [dict get $options -errorcode] 2] $result]}
+        set rows [db eval {SELECT place FROM item ORDER BY id}]
+        list $result [expr {$rows eq {a b c d e} && ![catch {db eval {BEGIN; COMMIT}}] ? "unchanged" : $rows}]
+    }
+
+    # After an interrupt SQLite refuses every statement as long as another one
+    # runs, and with them the ROLLBACK for a changeset that failed.
+    proc whileReading {command} {
+        db function stop {::sqltest::db interrupt}
+        db eval {SELECT 1 UNION ALL SELECT 2} {return [{*}$command]}
+    }
+    proc inTransaction {command} {
+        db transaction {catch {whileReading $command} result options}
+        return -options $options $result
+    }
+    # Stops what is at work after so many steps of SQLite's virtual machine, or
+    # that and everything after it.
+    proc stoppedAfter {steps again command} {
+        set ::sqltest::left $steps
+        db progress 1 "expr {\[incr ::sqltest::left -1\] == 0 || ($again && \$::sqltest::left < 0)}"
+        try {return [{*}$command]} finally {db progress 0 {}}
+    }
+
+    proc allOrNone {} {
+        try {
+            # Each row gets the place of the next one, which is taken until that
+            # row has moved.
+            set turn {
+                UPDATE item SET place='-'||place;
+                UPDATE item SET place=CASE id WHEN 1 THEN 'b' WHEN 2 THEN 'c' WHEN 3 THEN 'd' WHEN 4 THEN 'e' ELSE 'a' END;
+            }
+            set mark {UPDATE item SET place=place||'!'}
+            check "rows that exchange unique values do so in a changeset too" [expr {
+                [applying $turn {}] eq {0 {b c d e a}} &&
+                [applying $turn {CREATE TRIGGER seen AFTER UPDATE ON item BEGIN SELECT 1; END}] eq {0 {b c d e a}}}]
+            # Which row comes first in a changeset is up to SQLite, so each has its turn.
+            foreach id {1 2 3 4 5} {
+                set when "BEFORE UPDATE ON item WHEN new.id=$id BEGIN SELECT"
+                set others [lreplace {a! b! c! d! e!} $id-1 $id-1 [lindex {a b c d e} $id-1]]
+                check "a trigger that refuses row $id is not passed by" [expr {
+                    [applying $mark "CREATE TRIGGER closed $when RAISE(ABORT,'this one is closed'); END"] eq
+                        {{conflict {cannot update item: this one is closed}} unchanged} &&
+                    [applying $mark "CREATE TRIGGER closed $when RAISE(ABORT,'this one is closed'); END" {-conflict omit}] eq
+                        [list 1 $others]}]
+                set rollback "CREATE TRIGGER closed $when RAISE(ROLLBACK,'not this one'); END"
+                check "a trigger that rolls back at row $id leaves nothing changed, whatever is done about conflicts" [expr {
+                    [applying $mark $rollback] eq {{conflict {the transaction was rolled back: not this one}} unchanged} &&
+                    [applying $mark $rollback {-conflict omit}] eq {{conflict {the transaction was rolled back: not this one}} unchanged} &&
+                    [string match {{conflict {the transaction was rolled back: *}} unchanged} [applying $turn $rollback]] &&
+                    [string match {{conflict {the transaction was rolled back: *}} unchanged} [applying $turn $rollback {-conflict replace}]]}]
+                set stop "CREATE TRIGGER stop AFTER UPDATE ON item WHEN new.id=$id BEGIN SELECT stop(); END"
+                check "nor does an interrupt at row $id, with a row loop around it or a transaction too" [expr {
+                    [applying $mark $stop {} whileReading] eq {{changeset interrupted} unchanged} &&
+                    [lindex [applying $mark $stop {} inTransaction] 1] eq {unchanged}}]
+            }
+            check "nor does a constraint that rolls back" [expr {
+                [applying $turn {
+                    CREATE TABLE strict(id INTEGER PRIMARY KEY, place UNIQUE ON CONFLICT ROLLBACK);
+                    INSERT INTO strict SELECT * FROM item;
+                    DROP TABLE item;
+                    ALTER TABLE strict RENAME TO item;
+                }] eq {{conflict {the transaction was rolled back: UNIQUE constraint failed: item.place}} unchanged}}]
+
+            # SQLite deletes a row before it puts another one in its place.
+            set instead [applying {INSERT INTO item VALUES(6,'f')} {INSERT INTO item VALUES(6,'g'),(7,'f')} {-conflict replace}]
+            check "a row stays when what is to replace it meets a constraint" [expr {
+                [string match {{conflict {cannot insert into item: *}} {a b c d e g f}} $instead]}]
+            foreach again {0 1} {
+                set outcomes {}
+                for {set ::sqltest::left 0; set steps 1} {$::sqltest::left <= 0} {incr steps} {
+                    dict incr outcomes [applying $mark {} {} [list stoppedAfter $steps $again]]
+                }
+                check "at whichever step a progress callback stops it, it is done or nothing is" [expr {
+                    $steps > 50 && [lsort [dict keys $outcomes]] eq {{0 {a! b! c! d! e!}} {{changeset interrupted} unchanged}}}]
+            }
+
+            applying $mark {}
+            set changes [db changeset record item {db eval {UPDATE item SET place='x' WHERE id=1}}]
+            db changeset apply [db changeset invert $changes]
+            set ::sqltest::commits 0
+            db commit_hook {incr ::sqltest::commits; expr {1}}
+            set refused [failure {db changeset apply $changes}]
+            db commit_hook {incr ::sqltest::commits; expr {0}}
+            check "a changeset is one commit, and a commit hook can refuse it" [expr {
+                [lindex $refused 0] eq {MACHTELD SQLITE changeset} && $::sqltest::commits == 1 &&
+                [db onecolumn {SELECT place FROM item WHERE id=1}] eq "a!" && [db changeset apply $changes] == 0 &&
+                $::sqltest::commits == 2 && [db onecolumn {SELECT place FROM item WHERE id=1}] eq "x"}]
+            db commit_hook {}
+            db authorizer {apply {{action args} {
+                expr {$action in {SQLITE_TRANSACTION SQLITE_SAVEPOINT} ? "SQLITE_DENY" : "SQLITE_OK"}
+            }}}
+            set again [failure {db changeset apply $changes}]
+            set back [db changeset apply [db changeset invert $changes]]
+            db authorizer {}
+            check "an authorizer that forbids scripts a transaction does not leave one open" [expr {
+                [lindex $again 0] eq {MACHTELD SQLITE conflict} && $back == 0 &&
+                ![catch {db eval {BEGIN; COMMIT}}] && [db onecolumn {SELECT place FROM item WHERE id=1}] eq "a!"}]
+        } finally {
+            db close
+            unset -nocomplain ::sqltest::commits ::sqltest::left
+        }
     }
 
     proc features {work} {
@@ -655,6 +777,7 @@ namespace eval ::sqltest {
         capabilities
         preupdate
         changesets
+        allOrNone
         set work [file tempdir]
         try {
             documentedCallbacks $work
