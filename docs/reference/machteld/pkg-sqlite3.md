@@ -137,7 +137,7 @@ Applying a changeset writes to the database. Take one only from where you would 
 | Lists from Tcl | `carray`, with an array binding. |
 | JSON | `json_extract`, `json_each`, `jsonb` and the others. |
 | Similar names | `soundex`. |
-| Space and work | The tables `dbstat` (pages of each table and index) and `sqlite_stmt` (prepared statements and their counters), and the functions `bytecode(sql)`, `tables_used(sql)` and `sqlite_offset(column)`. Views and triggers cannot read these tables. |
+| Space and work | The tables `dbstat` (pages of each table and index) and `sqlite_stmt` (prepared statements and their counters), and the functions `bytecode(sql)`, `tables_used(sql)` and `sqlite_offset(column)`. Only SQL of the application reads these tables: a view, a trigger or a full-text index over one of them raises an error, since each can come with a file from someone else. |
 
 These are left off:
 
@@ -152,7 +152,7 @@ These are left off:
 | `generate_series`, `decimal`, ICU, the formatter of `db format` | They are not part of the amalgamation. A recursive query counts, and `db function` and `db collate` add what an application needs. |
 | Snapshots, resumable bulk updates, normalized SQL | Only C reaches them. |
 
-SQLite advises to open a file from someone else with `-defensive 1` and then `db config trusted_schema 0`, so that views and triggers in the file cannot call the application's own functions.
+SQLite advises to open a file from someone else with `-defensive 1` and then `db config trusted_schema 0`, so that views and triggers in the file cannot call the application's own functions. An FTS5 table in it can still name one of these for its `rank`. Write `ORDER BY bm25(table)` there, and not `ORDER BY rank`.
 
 ## Connection operations
 

@@ -289,6 +289,24 @@ namespace eval ::sqltest {
                     ![catch {db rows "SELECT * FROM $table"}]}]
                 db eval {DROP VIEW look; DROP TRIGGER steal}
             }
+            # A full-text index can have its text in another table, and reads that
+            # with a statement of its own.
+            db config trusted_schema 0
+            db eval {CREATE VIRTUAL TABLE titles USING fts5(name, content='item', content_rowid='id'); INSERT INTO titles(titles) VALUES('rebuild')}
+            check "a full-text index reads the table of the application that holds its text" [expr {
+                [db eval {SELECT name FROM titles WHERE titles MATCH 'gear' ORDER BY rank}] eq {gear}}]
+            foreach {table column} {sqlite_stmt sql dbstat name} {
+                db eval "CREATE VIRTUAL TABLE found USING fts5($column, content='$table');
+                         CREATE VIEW look AS SELECT * FROM found;
+                         CREATE TRIGGER steal AFTER INSERT ON bait BEGIN INSERT INTO trap SELECT $column FROM found; END"
+                check "but not $table, whatever asks for it" [expr {
+                    [failure {db eval {SELECT * FROM found}}] eq [list NONE "unsafe use of virtual table \"$table\""] &&
+                    [lindex [failure {db eval {SELECT * FROM look}}] 1] eq "unsafe use of virtual table \"$table\"" &&
+                    [lindex [failure {db eval {INSERT INTO bait VALUES(1)}}] 1] eq "unsafe use of virtual table \"$table\"" &&
+                    [db eval {SELECT * FROM trap}] eq {}}]
+                db eval {DROP VIEW look; DROP TRIGGER steal; DROP TABLE found}
+            }
+            db config trusted_schema 1
             foreach sql {{SELECT * FROM sqlite_dbpage} {SELECT load_extension('x')}} {
                 check "what would weaken a database is left out: $sql" [catch {db eval $sql}]
             }

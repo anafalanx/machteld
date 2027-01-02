@@ -336,13 +336,13 @@
       "id": "sqlite-direct-only",
       "appliesTo": "sqlite@3.53.4",
       "kind": "machteld",
-      "reason": "Keep sqlite_stmt, bytecode and tables_used from views and triggers, as SQLite does with dbstat. A trigger in a file from someone else could write the program's statements into that file.",
+      "reason": "Keep sqlite_stmt, bytecode and tables_used from views and triggers, as SQLite does with dbstat, and all four from an FTS5 index that takes its text from another table, as FTS3 does. A trigger in a file from someone else could write the statements of the program into that file.",
       "regression": "test/sqlite3_test.tcl",
       "file": "patches/sqlite-3.53.4-direct-only.patch",
-      "sha256": "0ad4495be392043e30112f74479088d2ed1a96f307fbeb0a542f0c4b83aa241e",
+      "sha256": "7b630f34d703d71e4db0c6af3cb686a8fab8f29d3e80a36e9bb0ac60d00be2f1",
       "target": "sqlite/sqlite3.c",
       "beforeSha256": "b1dd5d74ec7f29055a6684fa06fb3c2f6821c87dd38f9a458dfd2e8a1db28189",
-      "afterSha256": "3343ff298336561dbe530667cf628890ded928c45409d5afda832b4b2e4e0b7b"
+      "afterSha256": "712c49e9a95d14141a3c604bf808a6fe3fabc4a9ff4a44930048a67f7df6e807"
     },
     {
       "id": "sqlite-tcl-parameters-profile",
