@@ -106,6 +106,9 @@ static void tell(const char *changes) {
     finish(at, ERROR_SUCCESS);
 }
 static DWORD WINAPI tell_later(void *changes) {
+    /* The read waits for a quarter of a second. On a busy PC an ordinary thread
+     * can sleep longer than that. */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     Sleep(60);
     tell((const char *)changes);
     return 0;
