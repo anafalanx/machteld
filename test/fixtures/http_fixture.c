@@ -136,7 +136,7 @@ static int serve_one(SOCKET client) {
         status = 200;
     }
 
-    /* 3xx endpoints for the redirect canary (plan-machteld-015 H1/H2):
+    /* 3xx endpoints for the redirect canary:
      * /redir/NNN/rel answers NNN with a relative Location (/ok);
      * /redir/NNN/abs answers NNN with the absolute target from argv. */
     char location[600] = "";
@@ -177,7 +177,7 @@ static int serve_one(SOCKET client) {
 }
 
 int wmain(int argc, wchar_t **argv) {
-    /* Two modes (plan-machteld-015 H1):
+    /* Two modes:
      *   http_fixture PORT-FILE REQUEST-COUNT ?ABS-LOCATION?
      *     - the classic exact-count server; ABS-LOCATION arms the
      *       /redir/NNN/abs endpoints.

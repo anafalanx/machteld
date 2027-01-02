@@ -2314,7 +2314,8 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
         }
         Tcl_SetObjResult(interp, text != NULL ? text : Tcl_NewObj());
         return TCL_OK;
-    }    case CLOSE:
+    }
+    case CLOSE:
         if (objc != 3) return mt_error(interp, "PTY", "usage", "pty close token");
         if (pty_free(ctx, p) != 0)
             return mt_error(interp, "PTY", "oserror", "pty teardown failed");

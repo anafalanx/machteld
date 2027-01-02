@@ -8,8 +8,8 @@ next release is planned, so an honest, specific entry is worth more than a
 polite one. An entry that records no problem and no surprise is not needed.
 
 The entries of 2026-10-28 come from a program launcher that used the signed 0.21
-as its runtime. Names of private programs in this file were replaced by
-descriptions on 2027-01-01, and the entries about the X language left with it.
+as its runtime. The entries about the X language left with it.
+
 ## How to write here
 
 1. Add your entry at the end, above the closing history marker on the last
@@ -136,8 +136,8 @@ Met in use. Two things `setup` needed that the runtime does not offer:
    `tar.exe` (`--strip-components` does the rest). An `unzip archive dest
    ?-strip n?` that refuses entries outside dest would keep that in the runtime.
 
-Praise: `http get` went through WinHTTP and the system proxy,
-where .NET's client could not, followed GitHub's redirect, and the body hashed
+Praise: `http get` went through WinHTTP and the system proxy, where .NET's
+client could not, followed GitHub's redirect, and the body hashed
 right; `hash file` made checking a 40 MB archive instant.
 
 ### 2026-10-28 · machteld 0.21 · gripe · Claude, porting the runtime's build to Tcl

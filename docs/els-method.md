@@ -6,9 +6,8 @@ tags: [machteld, els, method, tcl, tk, c, windows]
 ---
 
 > This guide was written between June and September 2026 and lives here,
-> embedded as `machteld/guide/els-method`. Its text is unchanged apart from the
-> names of private programs, which were replaced by descriptions on 2027-01-01.
-> Where it describes Machteld, it describes the runtime as it was then: for this
+> embedded as `machteld/guide/els-method`. Its text is unchanged apart from a few
+> names. Where it describes Machteld, it describes the runtime as it was then: for this
 > runtime's behavior, the [command reference](reference/machteld/index.md) and
 > `manifest` decide. It was proven with Tcl/Tk 9.0.4. Machteld builds 9.0.5,
 > where the recipe of section 2 needs two more targets for Tcl,
@@ -67,8 +66,8 @@ runs out of its own file.
 
 **Why this shape.** The deployment story is the whole argument: the artefact is
 one file that runs on a machine with *nothing* installed — no Tcl, no runtime
-redistributable, no installer, no registry writes. Copy it to an SMB share and a
-colleague double-clicks it. The runtime is version-exact by construction (the
+redistributable, no installer, no registry writes. Copy it to an SMB share and
+somebody double-clicks it. The runtime is version-exact by construction (the
 app can never meet a different Tcl than the one it was tested with), and there
 is no DLL to go missing or be planted. els ships this way; so does machteld;
 so did tclkit/starpacks for two decades before them — this is the modern,

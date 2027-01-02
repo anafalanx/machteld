@@ -1,6 +1,6 @@
 /*
  * json.c -- ::machteld::json encode|decode. The READER stands on the pinned
- * yyjson core (plan-machteld-015); the EMITTER is machteld's own, unchanged --
+ * yyjson core; the EMITTER is machteld's own, unchanged --
  * its byte choices (escape table, lowercase \u%04x, the postcode rule) are
  * contract behavior no vendored writer is asked to reproduce. Checked against
  * the JSONTestSuite corpus kept under test/.
@@ -24,10 +24,9 @@
  * booleans and nulls do not round-trip in PLAIN mode. Both are documented in
  * the contract; the typed mode exists for programs that need more.
  *
- * One ruled tightening against the old hand parser (plan-machteld-015, the J1
- * table): an unpaired \uD800-class surrogate escape used to decode to U+FFFD;
- * it is now a parse error. machteld does not manufacture replacement
- * characters from broken input, the wire never legally carries lone
+ * One ruled tightening against the old hand parser: an unpaired \uD800-class
+ * surrogate escape used to decode to U+FFFD; it is now a parse error.
+ * machteld does not manufacture replacement characters from broken input, the wire never legally carries lone
  * surrogates, and the affected JSONTestSuite cases are implementation-defined
  * by the suite's own charter.
  */
@@ -209,7 +208,7 @@ static Tcl_Obj *yy_to_tcl(yyjson_val *v, int depth, int *depthErr) {
     }
 }
 
-/* ---- typed values (plan-machteld-015) -----------------------------------
+/* ---- typed values -------------------------------------------------------
  *
  * A typed value is an opaque Tcl_Obj carrying real JSON identity. Containers
  * are DOCUMENT-BACKED: one constructor pass builds an immutable subtree in a

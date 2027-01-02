@@ -95,7 +95,7 @@ check "JSON native round-trip" [expr {
 check "JSON rejects trailing input" [expr {
     [errcode_of {json decode {{}x}}] eq {MACHTELD JSON parse}}]
 # Depth applies to VALID JSON too deep for the contract; an unclosed flood
-# is a parse error (the J1-table ruling, plan-machteld-015).
+# is a parse error (a ruling).
 check "JSON reports depth separately from syntax" [expr {
     [errcode_of [list json decode \
         "[string repeat \[ 600][string repeat \] 600]"]] eq {MACHTELD JSON depth}}]
@@ -231,7 +231,7 @@ set result [child wait $server -timeout 8s]
 check "local HTTP fixture exits cleanly" [expr {[dict get $result status] eq "ok"}]
 child close $server
 
-# The redirect canary (plan-machteld-015 H1/H2). Server B is the CANARY: it
+# The redirect canary. Server B is the CANARY: it
 # listens for a bounded window and writes a hit file on ANY connection - the
 # provable zero. Server A answers 301/302/303/307/308 with relative and
 # absolute Locations; the absolute ones point at B (a different port: the

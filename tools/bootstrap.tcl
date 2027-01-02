@@ -16,7 +16,7 @@ package require machteld 0.21
 # tools/bootstrap.ps1 and tools/bootstrap-deps.sh. Upstream's configure is a
 # shell script, so its steps run in MSYS2's bash; everything around them is Tcl.
 #
-# What is tracked, the candidate's hardening (machteld 19cb582): a bootstrap
+# What is tracked, the candidate's hardening: a bootstrap
 # refuses to start while a variable that steers a compiler, make, bash or Tcl
 # from outside the recipe is set; bash runs without profile or rc files in an
 # environment this file names; the state records the effective toolchain's

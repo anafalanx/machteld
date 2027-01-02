@@ -306,8 +306,8 @@ database. Both use a five-second busy timeout. `version` reports the SQLite vers
 [contract](contract.md) for the cross-host guarantee. For SQL, use the
 built-in [`sqlite3` Tcl package](contract.md).
 
-These commands are synchronous. HTTP's phase timeouts and SQLite's busy timeout
-are not general cancellation or total GUI-response guarantees. Directory walks,
+Apart from `http stream`, these commands are synchronous. HTTP's phase timeouts
+and SQLite's busy timeout are not general cancellation or total GUI-response guarantees. Directory walks,
 large hashes, database operations, and packaging can also block. Put slow work
 in an owned child when a Tk callback must stay responsive.
 

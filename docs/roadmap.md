@@ -12,8 +12,8 @@ delivery of applications.
 
 ## 31
 
-In preparation. This release adds little. It removes X, gives Machteld one
-number, moves to Tcl/Tk 9.0.5 and repairs what is known to be wrong.
+In preparation. It removes X, gives Machteld one number, moves to Tcl/Tk 9.0.5
+and repairs what is known to be wrong.
 [Release notes](release-notes.md)
 
 ### Repairs
@@ -42,8 +42,8 @@ are still to come.
 
 ### Checks
 
-- Real windows are opened on a private desktop and photographed at 100 and 175
-  percent.
+- Real windows are opened on a private desktop and photographed at 100 percent
+  and at the scaling of the main display.
 - A skipped check is counted and shown, and every step has a deadline.
 - The release tools live in `tools/`, and every release leaves a record in
   `docs/releases/`.
@@ -284,8 +284,8 @@ the test used a hardware device or the Windows software renderer.
 The sections below retain earlier decisions, defects, and measurements at their
 original versions. They are not current capability claims or fresh benchmark
 results. In particular, all engine/Lua functionality described in the early
-sections was removed. Local tag dates below use Europe/Brussels and are not
-claims about GitHub publication timestamps.
+sections was removed. Tag dates below are in local time and are not claims
+about GitHub publication timestamps.
 
 <!-- machteld-version-history: begin -->
 
@@ -362,14 +362,12 @@ The admission story, kept visible: the prior roadmap conditioned
 primitives on "a re-profile showing kernels dominate the pipeline"; the
 owner waived that gate on 2026-08-22, making primitives the release
 headline and moving the evidence into registered predictions. The
-predictions were then graded in the open (plan-machteld-013 in the workspace
-repository): sums at the memory wall; the fused form 13-17x over the pinned
+predictions were then graded in the open: sums at the memory wall; the fused form 13-17x over the pinned
 Lua loop, admitted after an honestly recorded miss of the composed
 form; one `col` thread 3.3x faster than the twelve-shard Lua path, so
 arithmetic no longer shards; the 0.12.0 demo question from 2.9 ms to
 0.083 ms engine-side. One 0.12.0 defect (a first-touch sharded view
-race) was found by the plan's review panel and fixed ahead of the
-benches. A 0.12.0 entry line still starts under Tcl's version rules.
+race) was found and fixed ahead of the benches. A 0.12.0 entry line still starts under Tcl's version rules.
 
 ## 0.14.0 — the dictionary and the GUI verbs
 
@@ -398,9 +396,8 @@ of the then-current engine contract:
   stats occupancy gauges - a long-lived engine no longer has a cliff to
   fall off, and the gauges show the water line.
 
-The admission story, kept visible (plan-machteld-014 in the workspace repository):
-every number was a registered prediction graded in the open; three
-adversarial review panels folded fourteen findings before code was
+The admission story, kept visible: every number was a registered prediction
+graded in the open; fourteen findings were folded in before code was
 written (among them a liveness law, a fixture whose bar sat above an
 arithmetic ceiling, and a debounce bypass); the honestly recorded
 misses stand unre-banded - the worst-case sorted header click (~1 s,
@@ -412,9 +409,8 @@ A 0.13.0 entry line still starts under Tcl's version rules.
 
 ## 0.15.0 — first-class JSON (cut 2026-08-30)
 
-**First-class JSON** (plan-machteld-015 in the workspace repository; driven by
-real WebSocket and CDP field
-work): the palette's json reader stands on a vendored yyjson 0.12.0
+**First-class JSON**, driven by real WebSocket and CDP field work: the
+palette's json reader stands on a vendored yyjson 0.12.0
 core with the plain mode byte-faithful and its emitter deliberately
 unchanged; a TYPED mode gives real JSON identity - document-backed
 opaque values, an all-leaves-explicit constructor law, a fail-closed
@@ -427,8 +423,7 @@ porting exercise found and fixed a three-release-old wire bug
 
 Also in 0.15.0: **the pty redirected-parent fix** - a pty child's
 stdio now binds to the ConPTY even when the parent's own stdio is a
-pipe or file (found by the platform-plan review panel probing this
-roadmap's own claims; gated headless by a canary fixture, proven red
+pipe or file (found while this roadmap's own claims were checked; gated headless by a canary fixture, proven red
 then green). This was cut as a clean state; the merge it anticipated was
 later withdrawn (see below).
 
@@ -541,12 +536,12 @@ Consolidated:
   `SQLITE_OMIT_SHARED_CACHE`.
 - One MSYS2 discovery, `tools/toolchain.ps1`, shared by bootstrap, build, and
   test; `dev.tcl` follows the same order and no longer carries a hardcoded
-  estate path. `--enable-threads` is gone from the Tcl/Tk configure lines
+  path. `--enable-threads` is gone from the Tcl/Tk configure lines
   (Tcl 9 is always threaded and warned about the unknown option).
 - `tools/check_version.tcl` joined the release gate, checking version-like
   numerals outside the roadmap and refusing a literal launcher pin. Its broad
   numeric matching was not a semantic check and excluded this entire roadmap;
-  the current development checker replaces that policy (see above).
+  the current development checker replaces that policy.
 - The Tk package registration, the reference corpus check, and the `help`
   banner read the linked library's `TK_PATCH_LEVEL`, recorded by the host as
   `::machteld::tk_patchlevel`, instead of two hand-maintained `9.0.4`
@@ -650,9 +645,7 @@ The 22 baseline retained the explicit wrap inventory (`--manifest`), preview
 (`--plan`) and optional custom Windows metadata and icons for console and GUI
 wrappers. In that baseline, wrappers with no custom identity inherited the host's resources. In 0.30, they use the output name and Windows' generic application icon.
 
-Evidence and remaining limits of the stabilization are recorded in
-`tools/stabilization.json` in the source checkout; exact artifact receipts live
-in ignored `out/` files. Local stabilization ran on Windows 11 Pro x64 build
+Local stabilization ran on Windows 11 Pro x64 build
 26200, not every contracted Windows target. Tests do not establish a sandbox,
 full sanitizer coverage, or unbounded concurrency. The store remains narrow,
 several APIs remain synchronous, and native extensions still need manual
@@ -698,26 +691,15 @@ foreign-function interface, numbered 30.9.
    on the candidate. Exercise application-owned profile migrations, restore,
    updates and sign-in. Before
    publication, verify the exact signed 0.50 executable on the supported
-   Windows targets and a start from the desktop. The owner decides
+   Windows targets, with a start from the desktop. The owner decides
    when to publish.
 
 ### What the application ports established on 0.22
 
-Two existing Tcl/Tk applications passed their own self-tests as packaged
-GUI executables on the unsigned candidate at `2198bc2`. The game exercised
-its rules and rendered a frame. The document generator rendered its form
-and produced the same PDF bytes twice. Both used a private desktop.
-Attended keyboard, window and file-viewer checks remain open.
-
-The timer application parsed four shipped sequences, stored them using its
-own Tcl code, and reopened the database read-only with a successful integrity
-check. A file catalog's current schema also loaded. The larger desktop
-application passed 85 selected offline model tests using a test-only Tcl
-adapter. All five archive migrations ran on a synthetic database. Its
-numbered SQL parameters needed adaptation to Tcl bindings, and a backup
-probe overwrote an existing destination. A launcher and a radio
-directory both use FTS5 trigram indexes. Creating such an index on the
-candidate failed with `no such module: fts5`.
+Existing Tcl/Tk applications ran as packaged GUI executables on the unsigned
+candidate at `2198bc2`, on a private desktop, and passed their own self-tests.
+Their ports showed what the runtime still lacked: FTS5 with trigram indexes,
+numbered SQL parameters, and a backup that never overwrites an existing file.
 
 Use these cases for integrated release qualification. For full-text search (30.5),
 exercise the consumers' external-content trigram indexes through the
@@ -843,12 +825,9 @@ corpus matches the runtime. Graphviz stays immediately after full SQL.
 - **Console control ownership** remains a candidate for future work. A program
   handing its console to a child needs a way to let that child handle
   Ctrl-C. The proposal in `docs/proposals/console-ctrl/` describes
-  `console ctrl ignore|default` and a query for the current mode. The
-  beta's `child start -console none` suppresses the console for opted-in
-  helpers. Milestone 22.4 covers the remaining captured-child behavior
-  when the host has no console.
-- The timeout selectivity study (cross-industry lineage,
-  `study-cross-industry.md` in the workspace repository).
+  `console ctrl ignore|default` and a query for the current mode.
+  `child start -console none` suppresses the console for opted-in helpers, and
+  since 31 a console program under a host without a console opens no window.
 
 ## Roads examined and not taken (2026-08, the runtime tour)
 
@@ -868,8 +847,8 @@ built tool. Recorded so these are reopened by argument, not by forgetting:
   antivirus posture, and inability to participate honestly in build gates.
 - **llama.cpp and DuckDB as machinery**: examined, unruled; the
   assessments (local models as organs-not-brains with
-  grammar-constrained JSON; DuckDB as the analytics gap-filler) live
-  in the estate ledger for whenever a driving program appears.
+  grammar-constrained JSON; DuckDB as the analytics gap-filler) wait
+  for a driving program.
 - A porting benchmark (Perl's Math::Polygon to Tcl and Lua,
   oracle-exact in ~40 seconds each) priced the doctrine: algorithmic
   needs are ported on demand; only semantic mass ever argued for an
@@ -915,7 +894,7 @@ design work:
 
 ## Candidate additions
 
-Windows registry, services, event log, network facts, users, host facts, and
+Windows services, the event log, network facts, users, host facts, and
 selected WMI queries remain candidates. None is built into the current runtime or has
 an assigned release. Each needs a concrete program, a narrow Tcl-shaped contract,
 structured failures, manifest metadata, and tests on real Windows behavior

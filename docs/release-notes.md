@@ -13,17 +13,17 @@ Lines that begin with **Changed** can stop a program that ran on 0.51 or 0.21.
 
 ## The runtime as a whole
 
-- **The X language is gone.** `machteld.exe project`, `--project`, the package
+- **Changed: the X language is gone.** `machteld.exe project`, `--project`, the package
   `application-compiler` and its manual are in no release after 0.51. A program
   that 0.51 packed from X sources carries generated Tcl and keeps running. To
   change its sources, use 0.51.
-- **One number.** The product, the Windows file properties and the Tcl package
-  all say 31. `version -product` and `machteld.exe --version --api` are gone;
+- **Changed: one number.** The product, the Windows file properties and the Tcl
+  package all say 31. `version -product` and `machteld.exe --version --api` are gone;
   `version` and `machteld.exe --version` give the number. A program whose
-  first line asks for `30-` runs; one that asks for exactly 30 has to be
-  changed.
-- **Windows 11 24H2 or Windows Server 2025 is the oldest Windows.** On an older
-  one Machteld says in one line what it needs.
+  first line asks for `30-` runs; one that asks for exactly 30, or for 0.21 as the
+  pages of 0.21 said, has to be changed.
+- **Changed: Windows 11 24H2 or Windows Server 2025 is the oldest Windows.** On an
+  older one Machteld says in one line what it needs.
 - **The Tcl core is upstream's again.** 0.51 carried two private changes to
   Tcl's bytecode engine for the code that X generated. They are gone. `dict set`
   and `lappend` were always fast and remain so.
@@ -38,8 +38,8 @@ Lines that begin with **Changed** can stop a program that ran on 0.51 or 0.21.
   its path, such as `./pack`.
 - **Changed: packages, modules and libraries come from the executable alone**, in
   child interpreters as well. `TCL_LIBRARY`, `TCLLIBPATH`, `TCL9_0_TM_PATH` and a
-  `lib` folder beside the executable have no effect any more. Add your own
-  folders to `auto_path` or with `::tcl::tm::path add`.
+  `lib` folder beside the one that holds the executable have no effect any more.
+  Add your own folders to `auto_path` or with `::tcl::tm::path add`.
 - **`package require registry` and `package require dde` work.**
 - **A program that cannot start says why.** When nobody can read its error
   stream, the message goes to `%LOCALAPPDATA%\Machteld\errors.log`, and a message
@@ -47,9 +47,9 @@ Lines that begin with **Changed** can stop a program that ran on 0.51 or 0.21.
   an unattended run.
 - **A crash leaves a trace.** When memory runs out or a C library gives up,
   Machteld says what happened, shows the Tcl stack and ends with exit code 70. A
-  fault in native code is written to the error stream and to the log with its
-  number and place. Windows opens no error windows for Machteld and the programs
-  it starts.
+  fault in native code, which can also follow when memory runs out, is written to
+  the error stream and to the log with its number and place. Windows opens no error
+  windows for Machteld and the programs it starts.
 - **A `machteld.exe` that runs from a shared folder can be renamed and
   replaced.**
 - **Windows are drawn for the scaling of the main display**, so letters are sharp
@@ -118,14 +118,14 @@ corrections, which 9.0.5 contains.
   and build tools that leave a server behind.
 - `run -truncate error` raises `{MACHTELD RUN limit}` when captured output does
   not fit, instead of returning only the beginning.
-- `run -console none` starts a console program without a window. Under a program
-  without a console, console programs no longer flash one.
+- Under a program without a console, a console program no longer flashes a window,
+  and `run -console none` starts it without any console.
 - `run -desktop private` and `child start -desktop private` keep all windows of a
   program off the screen and away from the keyboard.
 - `child photo` returns a picture of a program's window as a PNG file, also when
-  nobody can see it. It tells a program that hangs from a Windows that is too busy
-  to draw. With `-source program` the program draws its window itself, which takes
-  some milliseconds on a busy PC too; what DirectX draws is then missing.
+  nobody can see it. Its error says whether the program hangs or Windows is too
+  busy to draw. With `-source program` the program draws its window itself, which
+  takes some milliseconds on a busy PC too; what DirectX draws is then missing.
 - `detach` works on current Windows. The program goes on when the terminal is
   closed. Nothing leaves the job of a child unless you start it with `-breakaway
   allow`; a Machteld program that is to use `detach` has to be started that way.
@@ -156,7 +156,7 @@ corrections, which 9.0.5 contains.
   `dirs` on a file is `DIRS badvalue`.
 - `store`, `sqlite3`, `ATTACH`, `backup`, `watch` and the commands that start
   programs take paths of more than 260 characters.
-- **Archives are checked completely.** An archive with a file that its
+- **Changed: archives are checked completely.** An archive with a file that its
   inventory does not list is refused.
 - `pack` gives the same bytes for the same files, on any day and in any time zone.
 
@@ -189,9 +189,9 @@ corrections, which 9.0.5 contains.
 
 ## SQLite
 
-- **`db rows` reads a whole query result at once** as a list of rows, with `-typed`
-  with the kind of each value: 20,000 rows of 8 typed columns in 47 ms, where a
-  script around `db eval -typed` took 102. It gives every row or an error.
+- **`db rows` reads a whole query result at once** as a list of rows; `-typed` adds
+  the kind of each value. 20,000 rows of 8 typed columns take 47 ms; a script
+  around `db eval -typed` took 102. It gives every row or an error.
 - **SQLite can do more**: mathematics, `median` and percentiles, R*Tree and
   geopoly, FTS4 beside FTS5, `soundex` and `dbstat`. The page
   `machteld/package/sqlite3` lists everything, says what is left off and why, and
@@ -206,8 +206,9 @@ corrections, which 9.0.5 contains.
 ## Calls into Windows
 
 - **Structures work in `cffi`**: by reference, nested and in arrays, and by value
-  where they hold no array. In 0.51 any declaration that named one ended the
-  program. A declaration that is wrong in itself is now a Tcl error.
+  except for unions, packed ones and those that hold an array or a UUID. In 0.51
+  any declaration that named one ended the program. A declaration that is wrong in
+  itself is now a Tcl error.
 
 The repairs still to come in this release are in the [roadmap](roadmap.md).
 

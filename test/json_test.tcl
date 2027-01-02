@@ -112,7 +112,7 @@ foreach doc {
         [json encode $once] eq [json encode $twice]}]
 }
 
-# The emitter's byte choices are contract behavior (plan-machteld-015: the
+# The emitter's byte choices are contract behavior (the
 # reader moved to yyjson, the emitter deliberately did not - these fixtures
 # pin what "byte-identical plain encode" means).
 check "control characters escape as lowercase \\u00xx" [expr {
@@ -133,8 +133,8 @@ foreach width {0 1 127 8192} {
 }
 
 # The depth law applies to VALID JSON that is too deep for the contract; an
-# unclosed bracket flood is invalid JSON and fails as parse (a J1-table
-# ruling, plan-machteld-015: the old hand parser tripped its depth counter
+# unclosed bracket flood is invalid JSON and fails as parse (a
+# ruling: the old hand parser tripped its depth counter
 # before discovering the missing closers - implementation order, not law).
 check "depth is capped, not crashed" [expr {
     [catch {json decode "[string repeat {[} 5000][string repeat {]} 5000]"} m opts] &&
@@ -146,7 +146,7 @@ check "a parse failure is coded"     [expr {
     [catch {json decode {nope}} m opts] &&
     [dict get $opts -errorcode] eq {MACHTELD JSON parse}}]
 
-# ---- typed mode (plan-machteld-015 J2-J5) -----------------------------------
+# ---- typed mode ---------------------------------------------------------------
 
 # J2: the six distinctions, exact on the wire; nested empties; spelling.
 check "typed: the six distinctions hold on the wire" [expr {
@@ -372,7 +372,7 @@ if {![file isdirectory $CORPUS]} {
     foreach p $idefined { if {[lindex $p 1] eq "accept"} { incr acc } }
     puts "note i_ (implementation-defined): $acc accepted, [expr {$ni - $acc}] rejected, of $ni"
 
-    # The ASSERTED i_ table (plan-machteld-015 J1: a gate, not an
+    # The ASSERTED i_ table (a gate, not an
     # observation). Every implementation-defined case is pinned by name;
     # a behavior change here is a failing check demanding a new ruling,
     # never a silent drift. The step-10 boundary audit also rejects malformed

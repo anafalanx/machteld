@@ -6,7 +6,7 @@ description: Native safety regressions, analysis coverage, instrumentation limit
 
 # Native validation
 
-Step 10 of stabilization adds repeatable, headless checks at the native
+Native validation is a set of repeatable, headless checks at the native
 boundaries. These are development checks, not a claim of memory safety or
 a release approval. The measurements below record earlier stabilization runs.
 Run fresh native validation for every release.

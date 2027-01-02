@@ -1,4 +1,4 @@
-# json_bench.tcl -- J8 (plan-machteld-015): plain-decode throughput of the
+# json_bench.tcl -- plain-decode throughput of the
 # yyjson reader vs the old hand parser, two legs. NOT a gate: numbers.
 #   machteld.exe test/json_bench.tcl
 # The benchmark document is generated deterministically and pinned by hash;
