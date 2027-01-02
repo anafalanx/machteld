@@ -1,8 +1,9 @@
 /* Linked into the test shells of Tcl's and Tk's own suites, in front of the
- * libraries under test (tools/upstream-tests.tcl). Some 70,000 tests written
- * elsewhere run there, so the shell itself keeps them from what a check on a
- * person's PC must not touch: every host but this one, the loudspeaker, the
- * clipboard, the notification area and the registry outside a key of its own.
+ * libraries under test, and into the DLL that holds Tk's test commands
+ * (tools/upstream-tests.tcl). Some 70,000 tests written elsewhere run there, so
+ * the shell itself keeps them from what a check on a person's PC must not
+ * touch: every host but this one, the loudspeaker, the clipboard, the keyboard,
+ * the notification area and the registry outside a key of its own.
  *
  * The libraries reach Windows through the import pointers __imp_NAME. Those
  * defined here stand in for the ones of the import libraries. The libraries
@@ -112,6 +113,17 @@ guard_OpenClipboard(HWND window)
     return REAL(L"user32.dll", OpenClipboard)(window);
 }
 
+/* A keyboard layout that is loaded belongs to the whole Windows session. It
+ * stays there when the program ends, and the person finds it among their own. */
+static HKL WINAPI
+guard_LoadKeyboardLayoutW(LPCWSTR name, UINT flags)
+{
+    (void)name;
+    (void)flags;
+    SetLastError(ERROR_ACCESS_DENIED);
+    return NULL;
+}
+
 static BOOL WINAPI
 guard_Shell_NotifyIconW(DWORD message, PNOTIFYICONDATAW data)
 {
@@ -174,6 +186,7 @@ __typeof__(connect) *__imp_connect = guard_connect;
 __typeof__(NetGetDCName) *__imp_NetGetDCName = NetGetDCName;
 __typeof__(MessageBeep) *__imp_MessageBeep = guard_MessageBeep;
 __typeof__(OpenClipboard) *__imp_OpenClipboard = guard_OpenClipboard;
+__typeof__(LoadKeyboardLayoutW) *__imp_LoadKeyboardLayoutW = guard_LoadKeyboardLayoutW;
 __typeof__(Shell_NotifyIconW) *__imp_Shell_NotifyIconW = guard_Shell_NotifyIconW;
 __typeof__(RegOpenKeyExW) *__imp_RegOpenKeyExW = guard_RegOpenKeyExW;
 __typeof__(RegCreateKeyExW) *__imp_RegCreateKeyExW = guard_RegCreateKeyExW;

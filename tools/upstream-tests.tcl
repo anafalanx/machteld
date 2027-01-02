@@ -11,8 +11,8 @@ package require machteld 0.21
 # archives, configured and compiled as tools/bootstrap.tcl does it, and linked
 # with libtcl90.a and libtcl9tk90.a as they are in the cache. In front of them
 # comes test/fixtures/upstream_guard.c, which keeps the tests from the network,
-# the loudspeaker, the clipboard, the notification area and the person's
-# registry.
+# the loudspeaker, the clipboard, the keyboard, the notification area and the
+# person's registry.
 #
 # Each test file runs in a process of its own, on a private desktop of its own
 # (test/fixtures/desktop_runner.c) and with a deadline. Run it when nobody works
@@ -117,8 +117,9 @@ proc ::upstream::buildShells {cache msys jobs work lock} {
     }
     # The libraries of the cache go where make expects its own, and -o tells
     # make not to remake them. Made once as upstream links it, each shell is
-    # then linked again with the guard in front. The rule of tcltests.exe needs
-    # tclsh.res.o without saying so.
+    # then linked again with the guard in front. So is the DLL that holds Tk's
+    # test commands, since it has import pointers of its own. The rule of
+    # tcltests.exe needs tclsh.res.o without saying so.
     set optimize [::boot::optimizeTclTk $msys $work $version]
     set guarded [::boot::shq "CC=gcc \"[::boot::mixedPath $msys $guard]\""]
     ::boot::configureTcl $msys $home $work $prefix $version
@@ -132,7 +133,7 @@ proc ::upstream::buildShells {cache msys jobs work lock} {
         file copy -force [file join $prefix lib $library] $tkWin
     }
     set make "mingw32-make -j $jobs -o libtcl9tk90.a -o libtkstub.a $optimize"
-    ::boot::msysRun $msys $home $tkWin "$make tktests.exe && rm tktests.exe && $make $guarded tktests.exe"
+    ::boot::msysRun $msys $home $tkWin "$make tktests.exe && rm tktests.exe tktest*.dll && $make $guarded tktests.exe"
     foreach {library directory} [list libtcl90.a $tclWin libtclstub.a $tclWin libtcl9tk90.a $tkWin libtkstub.a $tkWin] {
         if {[hash file sha256 [file join $directory $library]] ne [hash file sha256 [file join $prefix lib $library]]} {
             fail "make replaced $library, so the shells would not hold the libraries under test"
@@ -141,10 +142,11 @@ proc ::upstream::buildShells {cache msys jobs work lock} {
     close [open $ready w]
 }
 
-# The guard stands in for the calls that this Tcl makes. A later one could make
-# others and pass it unseen, so a few calls show each time that it still holds.
-# None of them would leave the PC without it.
-proc ::upstream::proveGuard {shell work environment} {
+# The guard stands in for the calls that this Tcl and Tk make. Later ones could
+# make others and pass it unseen, so a few calls show each time that it still
+# holds. None of them would leave the PC without it, or change the keyboard,
+# since the layout that they ask for is the one in use.
+proc ::upstream::proveGuard {tcltests tktests runner work environment} {
     set path [file join $work guard.tcl]
     set channel [open $path w]
     puts $channel {
@@ -168,9 +170,25 @@ proc ::upstream::proveGuard {shell work environment} {
         refused {WINDOWS 53} {registry set \\\\[info hostname]\\$key name value}
     }
     close $channel
-    set result [run -timeout 60s -env $environment -- $shell $path]
-    if {[dict get $result status] ne "ok" || [dict get $result out] ne ""} {
-        fail "the guard does not hold: [encoding convertfrom -profile replace utf-8 [dict get $result out][dict get $result err]]"
+    set result [run -timeout 60s -env $environment -- $tcltests $path]
+    set said [dict get $result out]
+    if {[dict get $result status] eq "ok"} {
+        set path [file join $work guard-tk.tcl]
+        set output [file join $work guard-tk.out]
+        set channel [open $path w]
+        puts $channel {
+            set layout [testsendinput layout]
+            if {![catch {testsendinput layout $layout}]} {puts "a keyboard layout: $layout"}
+            exit
+        }
+        close $channel
+        file delete $output
+        # Tk needs a desktop, and the runner writes what it says to a file.
+        set result [run -timeout 90s -env $environment -- $runner --suite $output --timeout-seconds 60 $tktests $path]
+        if {[file exists $output]} {append said [::boot::readText $output]}
+    }
+    if {[dict get $result status] ne "ok" || $said ne ""} {
+        fail "the guard does not hold: [encoding convertfrom -profile replace utf-8 $said[dict get $result err]]"
     }
 }
 
@@ -336,7 +354,8 @@ proc ::upstream::main {argv} {
     foreach name {TCLLIBPATH TCLTEST_OPTIONS ERROR_ON_FAILURES TCL_TZ TZ LANG LC_ALL LC_MESSAGES CI} {
         unset -nocomplain ::env($name)
     }
-    proveGuard [file join $tcl win tcltests.exe] $work $environment
+    proveGuard [file join $tcl win tcltests.exe] [file join $tk win tktests.exe] [file join $work desktop_runner.exe] \
+        $work $environment
     set queue {}
     set left 0
     foreach suite $suites {

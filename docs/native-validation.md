@@ -94,9 +94,10 @@ the shells carry a guard in front of the libraries
 connection or question about a name leaves the PC. Nothing sounds, and nothing
 appears in the notification area. The clipboard of the person stays closed: its
 tests run on a window station of their own. The registry is for reading, and the
-tests of the `registry` command have a key of their own for a root. Windows'
-dialog for files and folders does not open, so a change to Tk's part in it needs
-a look by a person.
+tests of the `registry` command have a key of their own for a root. No keyboard
+layout is loaded, since one stays in the Windows session after its program has
+ended. Windows' dialog for files and folders does not open, so a change to Tk's
+part in it needs a look by a person.
 
 `tools/upstream-tests.list` says what is left out and which tests fail on this
 kind of PC, each with its reason. Most of the failures move the mouse or type
@@ -107,6 +108,7 @@ busy PC does not give them, so a file that differs from the list runs once more,
 alone. What failed only the first time does not fail the run, but the run names
 it. A new entry needs a reason that was looked into and that lies outside the
 libraries.
+
 ## Findings addressed
 
 - Child cleanup formerly looked up pipes by reusable Tcl channel names. Closing

@@ -15,6 +15,7 @@ out tcl filesystem-1.20 {it looks for a PC called "name" on the network}
 out tcl filesystem-1.22 {it looks for a PC called "name" on the network}
 out tk systray.test {icons and messages in the notification area of the person at the PC}
 out tk winMsgbox.test {Windows plays a sound for each of its own message boxes}
+out tk event-8.\[5-9\] {they load keyboard layouts, and those stay in the Windows session of the person; all but 8.9 also type with SendInput}
 
 # Out: what does nothing here.
 out tcl clock-no-tzdata.test {it repeats clock.test without the time zone files, and only on request; the runtime has them}
@@ -43,7 +44,7 @@ out tk winDialog-9.\[1357\] {it opens Windows' folder dialog}
 # Windows lets no other desktop move the pointer or send input.
 fails tk bind-34.\[1-5\] {it moves the mouse pointer by -warp and asks where it is}
 fails tk bind-36.1 {it moves the mouse pointer by -warp under a grab}
-fails tk event-8.\[4-8\] {it types with SendInput}
+fails tk event-8.4 {it types with SendInput}
 fails tk event-9.* {it moves the mouse pointer by -warp and waits for the crossing events}
 fails tk event-86299fe7ce {it moves the mouse pointer by -warp and waits for the crossing events}
 fails tk event-c3f5c85322 {it moves the mouse pointer by -warp and waits for the crossing events}
