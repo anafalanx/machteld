@@ -45,7 +45,9 @@ public-network and visible-GUI acceptance remain separate opt-ins.
 | Wrapped application resources | The trapped driver stamps disposable copies, validates Windows version fields and icon images, and checks malformed inputs. The packaging tests also read the resources from finished executables. | Visual appearance on the owner's desktop |
 | Authored native code | GCC `-fanalyzer`, warnings as errors, required use-after-free diagnostic canary | Complete path coverage or absence of defects |
 | Command-line construction | Golden vectors, allocation-failure injection, Unicode/CRT round trips, malformed argument checks | Every third-party application's private argument parser |
-| Hash token allocation | Synthetic last-token/exhaustion test under undefined-behavior traps | Exhausting billions of tokens through the public interface |
+| Hash contexts | Two interpreters in one process, lengths beyond what the providers take, and teardown with live contexts, under undefined-behavior traps | Every provider and every length |
+| `mtps kill -tree` | Made-up processes with reused numbers, unknown ages and refused access, under undefined-behavior traps | Processes that start others faster than a snapshot is taken |
+| Directory watch | Made-up changes in every order, lost ones, a full queue, failures and broken records, under undefined-behavior traps | What a file server or a filter driver reports |
 | JSON | Existing JSONTestSuite plus fixed-seed malformed-byte mutations, NUL/Unicode keys and strings, depth composition, retained child values and repeated error paths | Unbounded fuzzing or heap-safety instrumentation |
 | Filesystem/publication | Malformed path refusal preserves candidate/destination, exact Unicode filenames, synthetic final-path capacity boundary, checked allocation arithmetic; publication with each Windows call failing, and with the process ended after each step | A transaction against hostile concurrent namespace changes; a power failure |
 | Store/HTTP ownership | Injected SQLite step/finalization errors and repeated-header key destruction; where a redirect may lead, decided on URLs of both schemes; a whole Windows sign-in, with request bodies of one piece and of several | Instrumented SQLite internals or general database functionality |
@@ -59,7 +61,7 @@ capabilities each time it runs and records unavailable ones as
 instrumentation: a clean canary must succeed, while signed-overflow and
 array-bounds negative canaries must trap. Every native-validation run checks
 that canary and then runs, under those traps, the command-line/Unicode tests,
-JSON plus yyjson, the included hash/directory/store/HTTP boundary code. GCC's analyzer, the
+JSON plus yyjson, the included hash/process-tree/watch/directory/store/HTTP boundary code. GCC's analyzer, the
 sanitizer probes, and the Tk and Unicode-path checks below run in the full
 analysis, the group's last step. Tcl/Tk and SQLite dependencies are not
 instrumented. No address-sanitizer, leak-sanitizer, or thread-sanitizer
@@ -94,8 +96,9 @@ complement, but do not replace, those missing tools.
   masquerades as an absent key.
 - Duplicate JSON object members and repeated HTTP headers now release redundant
   temporary Tcl key objects that the destination dictionary does not retain.
-- Hash-context token exhaustion is refused before incrementing past the signed
-  counter's limit, preserving existing tokens and one-shot hashing.
+- Each interpreter counted its handles for itself, so a token that strayed into
+  another interpreter could name one there. Tokens are now numbered once for the
+  whole process.
 
 Malformed UTF-8 refusal is an intentional tightening of invalid-input behavior,
 not a change to valid JSON. Existing implementation-defined corpus expectations
@@ -104,18 +107,20 @@ were corrected to describe the actual bytes being parsed.
 ## Measurements and decisions
 
 The bounded baseline on this Windows host showed that channel-mode children
-cost roughly four host threads each (a native monitor plus Tcl pipe helpers),
-and capture-mode children roughly three. At 32 idle children, host thread
-counts were about 135 and 103 respectively; private bytes were roughly 8.6 MiB
-and 72 MiB. These are whole-host snapshots, not per-worker allocation promises.
-Idle cycle counts increased with width; CPU-time counters sometimes rounded to
-zero or a single 15.6 ms tick, so zero observed CPU time is not zero overhead.
+cost roughly four host threads each (one that supervises the child plus Tcl pipe
+helpers), and capture-mode children one. At 32 idle children, host thread
+counts were about 135 and 39 respectively; private bytes were roughly 10 MiB
+and 78 MiB. These are whole-host snapshots, not per-worker allocation promises.
+CPU-time counters sometimes rounded to
+zero or a single 15.6 ms tick, so zero observed CPU time is not zero overhead;
+the cycle counts are more telling.
 The runner records fresh values on each invocation rather than enforcing a
 machine-dependent timing threshold.
 
-The current monitor design remains in place. The measurements make its thread
-and capture-buffer cost explicit; a completion-port or other monitor redesign
-requires a workload that justifies the added complexity and its own tests.
+One thread supervises each child. It sleeps until the child writes, reads, or
+ends, or its deadline comes. So 32 idle children cost the host as many cycles as
+none. An earlier design with a monitor that looked every few milliseconds and
+two reader threads took about two hundred times as many.
 
 Two earlier toolchain observations now have direct checks in the full
 analysis. The real linked Tk `TkTextPrintIndex` formats positions through

@@ -8,7 +8,7 @@ namespace eval ::machteld::manifest {}
 
 # Internal commands are registered for cooperation with the Tcl prelude, but
 # are intentionally absent from the public manifest.
-set ::machteld::manifest::private {AppDataRoot BrowserPeer BrowserStart BrowserStartupOwner DirectoryStage EntryCheck LogFile PayloadRoot Publish PublishBytes StampIdentity ValidateIdentity WrapTemplate}
+set ::machteld::manifest::private {AppDataRoot BrowserPeer BrowserStart BrowserStartupOwner DirectoryStage EntryCheck EventLoops LogFile PayloadRoot Publish PublishBytes ScopeChildren StampIdentity TokenNumber ValidateIdentity WrapTemplate}
 
 set ::machteld::manifest::native {
     surface {
@@ -39,9 +39,10 @@ set ::machteld::manifest::native {
         kind c domain CHILD
         doc machteld/command/child
         codes {badvalue launch nohandle notfound oserror usage}
-        options {-arg0 -channels -class -console -cpu -dir -env -mem -onexit -stdin -timeout -window}
+        options {-arg0 -breakaway -channels -class -console -cpu -desktop -dir -env -mem -onexit -stdin -timeout -title -window}
         subcommands {
-            start {options {-arg0 -channels -console -cpu -dir -env -mem -onexit -stdin -timeout -window} doc machteld/command/child#start}
+            start {options {-arg0 -breakaway -channels -console -cpu -desktop -dir -env -mem -onexit -stdin -timeout -window} doc machteld/command/child#start}
+            photo {options {-class -title} doc machteld/command/child#photo}
             present {options {-class} returns {cloaked foreground iconic onScreen status visible} doc machteld/command/child#present}
             wait  {options -timeout returns {err exit out pid status truncated} doc machteld/command/child#wait}
             shutdown {options {} returns {stdin windows} doc machteld/command/child#shutdown}
@@ -169,22 +170,23 @@ set ::machteld::manifest::native {
         kind c domain PTY
         doc machteld/command/pty
         codes {badvalue launch limit nohandle notfound oserror usage}
-        options {-arg0 -cpu -dir -env -mem -timeout}
+        options {-arg0 -breakaway -cpu -dir -env -mem -timeout -winsize}
         subcommands {
-            spawn {options {-arg0 -cpu -dir -env -mem} doc machteld/command/pty#spawn}
+            spawn {options {-arg0 -breakaway -cpu -dir -env -mem -winsize} doc machteld/command/pty#spawn}
             send  {options {} doc machteld/command/pty#send}
             read  {options -timeout doc machteld/command/pty#read}
+            resize {options {} doc machteld/command/pty#resize}
             close {options {} doc machteld/command/pty#close}
             list  {options {} doc machteld/command/pty#list}
-            info  {options {} returns {pending pid running token} doc machteld/command/pty#info}
+            info  {options {} returns {exit pending pid running token winsize} doc machteld/command/pty#info}
         }
     }
     run {
         kind c domain RUN codes {badvalue launch limit notfound oserror usage}
         doc machteld/command/run
-        options {-arg0 -cpu -dir -env -inherit -mem -onerr -onout -stdin -timeout}
+        options {-arg0 -breakaway -console -cpu -desktop -dir -env -inherit -mem -onerr -onout -stdin -timeout -truncate -wait}
         returns {err exit out pid status truncated}
-        limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 8192}
+        limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 65536}
     }
     store {
         kind c domain STORE codes {badvalue busy denied notfound notopen oserror sqlite} options {}
@@ -200,11 +202,11 @@ set ::machteld::manifest::native {
         }
     }
     wait {
-        kind c domain WAIT codes {badvalue nohandle oserror usage} options -any
+        kind c domain WAIT codes {nohandle oserror usage} options -any
         doc machteld/command/wait
     }
     watch {
-        kind c domain WATCH codes {badvalue nohandle notfound oserror usage}
+        kind c domain WATCH codes {badvalue denied nohandle notfound oserror usage}
         doc machteld/command/watch
         options {-raw -recursive -timeout}
         subcommands {

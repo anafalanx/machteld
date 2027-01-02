@@ -10,7 +10,7 @@
 # the missing piece -- stock Tcl has it -- so the entire reason this is a verb is
 # the half Tcl cannot supply: every worker here is born in a job object, dies
 # with its parent, is tree-killed rather than asked to stop, can be capped with
-# -mem, and is reaped by `scope` at the closing brace.
+# -mem, and ends with a pool that `scope` closes at the closing brace.
 #
 # `chan event` does the multiplexing without polling. After each bounded read,
 # the channel is paused through an idle turn before rearming: continuously
@@ -27,7 +27,6 @@
 
 namespace eval ::machteld {
     variable POOL {}
-    variable POOL_SEQ 0
 }
 
 set ::machteld::POOL_ERRCAP 65536   ;# per pool, so a chatty worker cannot grow without bound
@@ -42,7 +41,6 @@ proc ::machteld::PoolBound {domain option value} {
 
 proc ::machteld::pool {args} {
     variable POOL
-    variable POOL_SEQ
     set subs {create submit batch call result wait info close}
 
     if {![llength $args]} {
@@ -100,7 +98,6 @@ proc ::machteld::pool {args} {
 
 proc ::machteld::PoolCreate {argl} {
     variable POOL
-    variable POOL_SEQ
     set width 4
     set maxtries 1
     set limits [dict create maxframe 16777216 maxitems 10000 maxbatch 67108864 maxresults 67108864]
@@ -132,8 +129,8 @@ proc ::machteld::PoolCreate {argl} {
     set cmd [lrange $argl $i end]
     if {![llength $cmd]} { Fail POOL usage "pool create: no command given" }
 
-    set tok pool#[incr POOL_SEQ]
-    dict set POOL $tok [dict create cmd $cmd launch $launch width $width maxtries $maxtries \
+    set tok pool#[TokenNumber]
+    dict set POOL $tok [dict create scope [ScopeCurrent] cmd $cmd launch $launch width $width maxtries $maxtries \
         limits $limits pending {} results {} inflight {} workers {} readers {} resumes {} nextid 0 \
         batchbytes 0 resultbytes 0 dead 0 requeued 0 errbuf "" fatal "" fatalcode {} \
         done 1 submitted 0 submitted_once 0 retrieved 1 waiting 0 batchToken {} callback {} notice {}]
@@ -150,11 +147,14 @@ proc ::machteld::PoolCreate {argl} {
 # pipes. Returns the child token.
 proc ::machteld::PoolSpawn {tok} {
     variable POOL
+    variable SCOPES
     set cmd [dict get $POOL $tok cmd]
     set launch [dict get $POOL $tok launch]
-    if {[catch {child start -channels {*}$launch -- {*}$cmd} c]} {
-        Fail POOL launch "pool: cannot start a worker: $c"
-    }
+    # A worker is its pool's and ends with it, whichever scope runs just now.
+    lappend SCOPES [list 0 {} [EventLoops]]
+    set failed [catch {child start -channels {*}$launch -- {*}$cmd} c]
+    set SCOPES [lrange $SCOPES 0 end-1]
+    if {$failed} { Fail POOL launch "pool: cannot start a worker: $c" }
     set ci [child info $c]
     set in  [dict get $ci stdin]
     set out [dict get $ci stdout]
@@ -259,7 +259,6 @@ proc ::machteld::PoolDiagnostic {tok message} {
 
 proc ::machteld::PoolSubmit {tok items callback} {
     variable POOL
-    variable POOL_SEQ
     if {[dict get $POOL $tok fatal] ne ""} {
         return -code error -errorcode [dict get $POOL $tok fatalcode] [dict get $POOL $tok fatal]
     }
@@ -307,7 +306,7 @@ proc ::machteld::PoolSubmit {tok items callback} {
     dict set POOL $tok tries {}
     dict set POOL $tok retrieved 0
     dict set POOL $tok callback $callback
-    set batch batch#[incr POOL_SEQ]
+    set batch batch#[TokenNumber]
     dict set POOL $tok batchToken $batch
     dict set POOL $tok batchbytes $bytes
     dict set POOL $tok submitted_once 1
@@ -609,10 +608,8 @@ proc ::machteld::PoolStop {tok} {
             foreach k {stdout stderr} {
                 if {[dict exists $ci $k]} { chan event [dict get $ci $k] readable {} }
             }
-            # Closing stdin is what gives a well-behaved worker its EOF, so it
-            # exits on its own and `child close` has nothing to kill.
-            if {[dict exists $ci stdin]} { chan close [dict get $ci stdin] }
         }
+        # This ends the worker at once, whatever it is doing.
         catch {child close $c}
     }
     dict set POOL $tok workers {}

@@ -3,7 +3,7 @@ id: machteld/command/child
 type: command
 title: child
 summary: Own and supervise asynchronous process trees through opaque handles.
-commands: child, child start, child present, child wait, child shutdown, child kill, child info, child list, child close
+commands: child, child start, child present, child photo, child wait, child shutdown, child kill, child info, child list, child close
 ---
 
 # child
@@ -16,6 +16,7 @@ the same Job Object supervision used by `run`.
 ```tcl
 child start ?launch options? ?--? command ?arg ...?
 child present token ?-class name?
+child photo token ?-class name? ?-title pattern?
 child wait token ?-timeout duration?
 child shutdown token
 child kill token ?exitCode?
@@ -28,7 +29,9 @@ child close token
 
 Launch options are `-timeout`, `-mem`, `-cpu`, `-dir`, `-env`, `-arg0`,
 `-stdin`, `-channels`, `-onexit commandPrefix`, `-console default|none`,
-and `-window default|visible|hidden|normal`. The start-time `-timeout` is an
+`-window default|visible|hidden|normal`, `-desktop default|private`, and
+`-breakaway deny|allow`. The
+start-time `-timeout` is an
 autonomous lifetime deadline. `-channels` exposes all three pipes. `-channels`
 and `-stdin` are mutually exclusive. Observation timeout belongs only to
 `child wait`.
@@ -40,7 +43,8 @@ result dict. `info` returns at least `token`, `pid`, and `running`, plus `exit`
 after reap and `stdin`, `stdout`, and `stderr` channel names in channel mode.
 `list` returns owned tokens. `kill` and `close` return the empty value.
 `present` returns a snapshot of a window owned by the child or one of its
-supervised descendants.
+supervised descendants. `photo` returns a picture of one, as the bytes of a PNG
+file.
 
 ## Errors
 
@@ -97,7 +101,8 @@ timeout, and close do not roll back side effects.
 
 `child start ?-timeout d? ?-mem size? ?-cpu d? ?-dir path? ?-env dict?
 ?-arg0 word? ?-stdin bytes? ?-channels? ?-console default|none?
-?-window default|visible|hidden|normal? ?-onexit commandPrefix? ?--? command ?arg ...?`
+?-window default|visible|hidden|normal? ?-desktop default|private?
+?-breakaway deny|allow? ?-onexit commandPrefix? ?--? command ?arg ...?`
 
 #### Arguments and options
 
@@ -106,30 +111,41 @@ no deadline or resource cap, captured output, and stdin connected to `NUL`.
 `-channels` creates binary Tcl channels; otherwise output capture is bounded to
 1 MiB per stream.
 
-With captured output, cleanup waits for the last pipe writer to close. An
-independent process holding a writer can extend that wait beyond the supervised
-tree's lifetime. Keep capture handles within the tree when designing a helper.
+The captured output is that of the tree: it is complete when the last process of
+the tree has ended. A program outside it that still holds the pipe is not waited
+for.
 
-`-console default` (the default) uses ordinary Windows console attachment.
-`-console none` starts the target without attaching or allocating a console.
-Windows calls this creation mode `DETACHED_PROCESS`. Use it for a console
-helper started by a GUI. Input, captured output, channel
-mode, and ownership of the process tree work as usual. A program can still
-create its own windows or console and choose how it launches descendants.
+`-console default` (the default) lets a console program share the console of
+this one. Where this one has none, as a program that only has windows, the child
+gets a console without a window, which the console programs it starts share:
+nothing flashes on the screen. Windows runs a small process for that console. It
+belongs to the job and ends with the last program that uses it.
 
-On a desktop without an attached console, Windows can start a console host
-in the job. Completion waits for that host even after the target exits.
-For a background helper, use `-console none`. If the helper launches
-another console program, it must also choose that program's console mode
-and pass along the standard handles needed for capture.
+`-console none` starts the target without any console.
+Windows calls this creation mode `DETACHED_PROCESS`. It is the lighter choice
+for a helper that only uses its standard streams. Input, captured output, channel
+mode, and ownership of the process tree work as usual. A console program that
+such a helper starts itself can open a window, unless the helper is a Machteld
+program or asks Windows for none.
 
 `-window visible` requests a normal initial window and enables `child present`
 for this token. `normal` is an alias for `visible`. Use `-window hidden` for
 a helper that should start with its first window hidden. The default,
 `-window default`, leaves the initial show state to the application. All
-settings work with either console setting. Windows passes the request to the
+settings work with either console setting. Under a host without a console,
+`-window visible` also leaves a console program the window of its console.
+Windows passes the request to the
 launched process. The application controls later window changes and the
 initial state of processes it launches itself.
+
+`-desktop private` puts the windows of the program, and of what it starts, on a
+desktop that is on no screen: nobody sees them, and they never take the
+keyboard. The page of `run` tells, under "A private desktop", what this does and
+does not keep from the user. It cannot be combined with `-window visible`.
+
+`-breakaway allow` lets the program, and what it starts, start processes that
+leave the job, as for `run`. Such a process no longer belongs to this child:
+`wait`, `kill` and `close` do not see it. The default is `deny`.
 
 With `-onexit`, the owning interpreter's event loop invokes
 `{*}$commandPrefix $token $result` once when the whole job exits and native
@@ -238,6 +254,63 @@ foreground activation and may signal attention through the taskbar.
 
 `machteld/command/child#start`, `machteld/command/child#info`.
 
+<a id="photo"></a>
+### photo
+
+#### Synopsis
+
+`child photo token ?-class name? ?-title pattern?`
+
+#### Arguments and options
+
+Without options the window in front is taken, of those that the program and what it
+started have open; tooltips and the like are passed over. `-class` selects by the
+whole name of the window class, in any case. `-title` selects by the title, with a
+pattern for `string match`. With either one every visible window counts, also a
+tooltip or a menu (its class is `#32768`).
+
+#### Results
+
+Returns the bytes of a PNG file. It shows the window as it looks on the screen, with
+its title bar and in the window's own pixels. Other windows in front of it do not
+matter, nor does `-desktop private`.
+
+#### Errors
+
+`CHILD notfound` means that there is no such window: not yet, or not any more. A
+minimized window does not count. `CHILD oserror` means that the program does not
+answer, or that Windows cannot draw the window. A bad class name reports
+`CHILD badvalue`.
+
+#### Lifetime and timeouts
+
+A picture takes some hundredths of a second. For a program that hangs the call
+gives up after 5 seconds, 15 at most. Nothing changes in the program.
+
+#### Examples
+
+```tcl
+set c [child start -desktop private -- editor.exe document.txt]
+set limit [expr {[clock seconds] + 20}]
+while {[catch {child photo $c -title "document.txt*"} picture options]} {
+    if {[dict get $options -errorcode] ne {MACHTELD CHILD notfound} || [clock seconds] > $limit} {
+        return -options $options $picture
+    }
+    after 50
+}
+publish bytes editor.png $picture
+child close $c
+```
+
+#### Constraints
+
+A window can be there before the program has drawn all of it. Have a program of your
+own say when it is ready. What a program protects from being recorded is black.
+
+#### See also
+
+`machteld/command/child#start`, `machteld/command/child#shutdown`.
+
 <a id="wait"></a>
 ### wait
 
@@ -289,8 +362,9 @@ Pass the token for a supervised child.
 
 #### Results
 
-Returns a dict. `windows` counts the ordinary top-level windows on the
-caller's desktop to which Machteld posted `WM_CLOSE`. They must belong to
+Returns a dict. `windows` counts the ordinary top-level windows, on the
+caller's desktop or the private one of this child, to which Machteld posted
+`WM_CLOSE`. They must belong to
 the token's job, including its descendants. `stdin` is true if Machteld
 closed the token's open channel-mode stdin. Closing follows Tcl's normal
 flushing rules. The stdout and stderr channels remain available.
@@ -342,7 +416,8 @@ responsive while waiting.
 
 #### Results
 
-Returns empty after requesting termination of the complete job.
+Returns empty after requesting termination of the complete job. Where everything
+in the job has already ended, it does nothing: the result stays what it was.
 
 #### Errors
 
@@ -432,7 +507,8 @@ Listing neither waits nor consumes handles.
 
 #### Constraints
 
-The order is not a scheduling guarantee.
+The order is not a scheduling guarantee. The workers of a pool are in the list
+too, but they are the pool's: leave them to it.
 
 #### See also
 

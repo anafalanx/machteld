@@ -1,15 +1,17 @@
 ---
 type: proposal
 title: Console control ownership
-description: A console verb that lets an inherited child own Ctrl-C, and no window for captured children.
+description: A console verb that lets an inherited child own Ctrl-C.
 tags: [machteld, process, console, windows]
 ---
 
 # Console control ownership
 
-Two related gaps in the execution model, both about the console a launch
-does or does not get. Written up here with working code so the slice can be
-taken whole into a release; neither is committed to a version yet.
+A gap in the execution model about the console that a launch shares. Written up
+here with working code so the slice can be taken whole into a release; it is not
+committed to a version yet. A second gap described here, the window that flashed
+for a console program under a host without a console, is closed: see
+`-console` on the `run` and `child` pages.
 
 ## The Ctrl-C gap
 
@@ -40,24 +42,6 @@ console ctrl            ;# the mode in force
 Only `CTRL_C_EVENT` is affected; Ctrl-Break and window-close keep their
 default handling, which matches the narrow behaviour being replaced.
 
-## The stray-window gap
-
-`wj_launch` passes no creation flag that suppresses a console. When the
-host itself has no console — a hidden shell, a service, an editor's tool
-runner — every captured `run` or `child start` of a console program
-allocates a **new visible console window** for the child's lifetime. A
-program that launches many short children makes windows blink across the
-screen, once observed as several hundred empty terminals during a harness
-run.
-
-The fix is `CREATE_NO_WINDOW` for launches whose stdio is a pipe or `NUL`
-(captured `run`, `child start`, `detach`); the child still gets a console
-object, just no window. `-inherit` must keep passing no flag so an
-interactive child stays attached to the parent's console, and the ConPTY
-path must not be touched. `CREATE_NO_WINDOW` may not be combined with
-`DETACHED_PROCESS` or `CREATE_NEW_CONSOLE`, so the detach path needs a
-look rather than a blind flag.
-
 ## What is here
 
 - `console.c.txt` — the verb, built and gated in a since-abandoned
@@ -69,9 +53,8 @@ look rather than a blind flag.
   entry, the index mention, and the process-lane tests from that
   experiment. Its last hunk also fixes a test that called the process
   fixture's `ok` mode without its required payload argument.
-- `upstream-attempt.diff` — an unfinished, ungated attempt at both gaps in
-  this repository, including the `CREATE_NO_WINDOW` work. A sketch, not
-  reviewed code.
+- `upstream-attempt.diff` — an unfinished, ungated attempt in this repository.
+  Its `CREATE_NO_WINDOW` part is superseded. A sketch, not reviewed code.
 
 ## Why it is written down rather than done
 

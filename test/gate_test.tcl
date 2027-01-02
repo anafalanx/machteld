@@ -137,7 +137,7 @@ check {the release packaging group verifies standalone wrapping as well as legac
 set nvPlan [::gate::plan [settings {--group native-validation}]]
 check {the native-validation group compiles the process fixture, the telemetry probe and the trapped drivers} \
     [expr {[lrange [compiled $nvPlan] 0 2] eq {{fixture process_fixture.c} {fixture native_probe.c} {UB-trap canary}} &&
-        [llength [lsearch -all [compiled $nvPlan] {trapped *: compile}]] == 15 &&
+        [llength [lsearch -all [compiled $nvPlan] {trapped *: compile}]] == 17 &&
         {trapped PCM output lifetime} in [labels $nvPlan]}]
 check {the reference-generator group compiles nothing} \
     [expr {[compiled [::gate::plan $generator]] eq {}}]
@@ -161,6 +161,10 @@ check {wrapped application window and icon checks use the release's private desk
 check {the release exercises supervised child window startup and Tk callbacks on its private desktop} [expr {
     [lmap arg [dict get $windowStep argv] {file tail $arg}] eq
     {desktop_runner.exe machteld.exe child_window_test.tcl window_fixture.exe}}]
+set desktopStep [lindex $releasePlan [lsearch -exact $releaseLabels {isolated child desktop and photographs}]]
+check {the release keeps the windows of the desktop tests off the screen even when that feature fails} [expr {
+    [lmap arg [dict get $desktopStep argv] {file tail $arg}] eq
+    {desktop_runner.exe --timeout-seconds 300 machteld.exe child_desktop_test.tcl window_fixture.exe}}]
 check {release compiles the process fixture once, first} \
     [expr {[lsearch -all $releaseLabels {fixture process_fixture.c}] eq {0}}]
 check {release plans the groups in order} \
@@ -236,11 +240,11 @@ foreach step $nvPlan {
     if {![string match {trapped *} [dict get $step label]] || [string match {*: compile} [dict get $step label]]} continue
     lappend driven [lmap word [lrange [dict get $step argv] 0 1] {file tail $word}]
 }
-check {the trapped drivers run the native, branding, audio, filesystem, encoding and networking boundaries} \
+check {the trapped drivers run the native, process, branding, audio, filesystem, encoding and networking boundaries} \
     [expr {$driven eq [list cmdline-trap.exe cmdline-allocation-trap.exe wintext-trap.exe \
         {identity-trap.exe identity_native_test.tcl} \
         {json-trap.exe json_test.tcl} {json-trap.exe native_adversarial_test.tcl} \
-        native-boundary-trap.exe hash-boundary-trap.exe audio-output-trap.exe files-provider-trap.exe \
+        native-boundary-trap.exe hash-boundary-trap.exe process-tree-trap.exe watch-trap.exe audio-output-trap.exe files-provider-trap.exe \
         {publish-recovery-trap.exe publish_recovery.tcl} \
         nts-crypto-trap.exe nts-lifetime-trap.exe udp-trap.exe network-trap.exe \
         {encoding-trap.exe system} {encoding-trap.exe missing} {encoding-trap.exe incomplete}]}] $driven

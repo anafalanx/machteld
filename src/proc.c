@@ -4,16 +4,17 @@
  * Machteldproc_Init establishes the host-owned root KILL_ON_JOB_CLOSE job for
  * every supervised launch and registers the execution-core verbs:
  *
- *   ::machteld::run   ?-timeout t -mem b -cpu t -dir d? ?--? cmd ?arg...?
- *       blocking one-shot -> dict {exit status out err pid truncated}
- *   ::machteld::child start|wait|kill|info|list|close|present ...
- *       async supervised children, addressed by an opaque token
- *   ::machteld::wait  ?-any? token ...
- *       block until all (or any) of the given children exit
+ *   ::machteld::run    blocking one-shot -> dict {exit status out err pid truncated}
+ *   ::machteld::child  async supervised children, addressed by an opaque token
+ *   ::machteld::detach a program that outlives this one
+ *   ::machteld::pty    a child on a terminal of its own
+ *   ::machteld::watch  the changes in a directory
+ *   ::machteld::wait   block until all (or any) of some children and watches are ready
  *
  * A child is launched born-in-job into the root and a per-command job (tree-kill
- * + limits); the host owns but never joins the root. stdout/stderr are captured
- * on drain threads (no pipe-buffer deadlock). `run` and `child start` share one
+ * + limits); the host owns but never joins the root. One thread per child takes
+ * its output, gives it its input and waits for its end (no pipe-buffer deadlock).
+ * `run` and `child start` share one
  * launch/reap core -- run just reaps immediately. Native failures use
  * -errorcode {MACHTELD <DOMAIN> <code>}; a nonzero child exit remains a normal
  * result.
@@ -80,133 +81,123 @@ static long long parse_bytes(const char *s) {
     return (long long)(value * mul);
 }
 
-/* ---- deterministic program resolution --------------------------------- */
+/* ---- pipes to a child --------------------------------------------------- *
+ *
+ * Our end of such a pipe is overlapped. So one thread can wait for its data, for
+ * the end of the child and for a deadline, all at once. And it can stop
+ * waiting: that matters when everything of the child is gone but some other
+ * program still holds the far end. The child gets an ordinary handle. */
 
-static int has_extension(const char *prog) {
-    const char *base = prog;
-    for (const char *c = prog; *c; c++) {
-        if (*c == '/' || *c == '\\') base = c + 1;
-    }
-    return strchr(base, '.') != NULL;
-}
-
-static char *resolve_exe(const char *prog) {
-    wchar_t *wp = mt_utf8_to_wide(prog);
-    if (wp == NULL) return NULL;
-
-    /* A bare command name (no path separator) resolves from PATH ONLY -- not the
-     * current directory -- so a cwd-local "cmd.exe" can't hijack a bare name. A
-     * name containing a separator (absolute, or .\relative) is searched as given.
-     * Extension-less names resolve against the executable extensions
-     * (cmd -> cmd.exe); the bare name itself is never matched (it could hit a
-     * non-executable in the search path). */
-    int bare = (wcschr(wp, L'\\') == NULL && wcschr(wp, L'/') == NULL);
-    wchar_t *pathEnv = NULL;
-    if (bare) {
-        DWORD need = GetEnvironmentVariableW(L"PATH", NULL, 0);
-        if (need == 0) { free(wp); return NULL; }
-        pathEnv = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
-        if (pathEnv == NULL || GetEnvironmentVariableW(L"PATH", pathEnv, need) == 0) {
-            free(pathEnv); free(wp); return NULL;
-        }
-    }
-
-    wchar_t buf[MAX_PATH * 2];
-    wchar_t *fpart = NULL;
-    char *result = NULL;
-    const wchar_t *exts[4];
-    int ne = 0;
-    if (has_extension(prog)) {
-        exts[ne++] = NULL;
-    } else {
-        exts[ne++] = L".exe";
-        exts[ne++] = L".com";
-        exts[ne++] = L".bat";
-        exts[ne++] = L".cmd";
-    }
-    for (int e = 0; e < ne; e++) {
-        DWORD n = SearchPathW(bare ? pathEnv : NULL, wp, exts[e],
-                              (DWORD)(sizeof(buf) / sizeof(buf[0])), buf, &fpart);
-        if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) {
-            DWORD attr = GetFileAttributesW(buf);
-            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                result = mt_wide_to_utf8(buf, -1);
-                break;
-            }
-        }
-    }
-    free(pathEnv);
-    free(wp);
-    return result;
-}
-
-/* ---- pipe reader thread (drains fully; stores up to cap) --------------- */
+enum { PIPE_CHUNK = 64 * 1024 };
 
 typedef struct {
-    HANDLE read;
-    char  *buf;
-    size_t cap;
-    size_t len;
-    int    truncated;
-    DWORD  error;
-} reader_t;
+    HANDLE     h;     /* our end; NULL when there is none, or none any more */
+    OVERLAPPED ov;    /* hEvent is signaled when the operation under way is done */
+    int        busy;  /* an operation is under way, or done and not looked at yet */
+    DWORD      error; /* what broke the pipe, unless the other side closed its end */
+} pipe_end;
 
-static DWORD WINAPI reader_thread(LPVOID arg) {
-    reader_t *r = (reader_t *)arg;
-    char tmp[8192];
-    DWORD got = 0;
-    for (;;) {
-        if (!ReadFile(r->read, tmp, sizeof(tmp), &got, NULL)) {
-            DWORD e = GetLastError();
-            if (e != ERROR_BROKEN_PIPE && e != ERROR_PIPE_NOT_CONNECTED) r->error = e;
-            break;
-        }
-        if (got == 0) break;
-        if (r->len < r->cap) {
-            size_t space = r->cap - r->len;
-            size_t take = ((size_t)got < space) ? (size_t)got : space;
-            memcpy(r->buf + r->len, tmp, take);
-            r->len += take;
-            if (take < (size_t)got) r->truncated = 1;
-        } else {
-            r->truncated = 1;
-        }
+/* Cancels what is under way. Its buffer is ours again only when Windows has let
+ * go of it, hence the wait, which cannot be long. */
+static void pipe_close(pipe_end *p) {
+    DWORD moved;
+    if (p->busy) {
+        CancelIoEx(p->h, &p->ov);
+        (void)GetOverlappedResult(p->h, &p->ov, &moved, TRUE);
+        p->busy = 0;
     }
-    return 0;
+    if (p->h != NULL) CloseHandle(p->h);
+    if (p->ov.hEvent != NULL) CloseHandle(p->ov.hEvent);
+    p->h = p->ov.hEvent = NULL;
 }
 
-typedef struct {
-    HANDLE write;
-    char  *buf;
-    size_t len;
-    volatile LONG stop;
-    DWORD  error;
-} writer_t;
+static void pipe_ended(pipe_end *p, DWORD reason) {
+    if (reason != ERROR_BROKEN_PIPE && reason != ERROR_NO_DATA && reason != ERROR_PIPE_NOT_CONNECTED)
+        p->error = reason;
+    p->busy = 0;
+    pipe_close(p);
+}
 
-static DWORD WINAPI writer_thread(LPVOID arg) {
-    writer_t *w = (writer_t *)arg;
-    size_t off = 0;
-    while (off < w->len) {
-        if (InterlockedCompareExchange(&w->stop, 0, 0) != 0) {
-            w->error = ERROR_OPERATION_ABORTED;
-            break;
-        }
-        size_t left = w->len - off;
-        DWORD want = left > (size_t)(64 * 1024) ? (64 * 1024) : (DWORD)left;
-        DWORD wrote = 0;
-        BOOL ok = WriteFile(w->write, w->buf + off, want, &wrote, NULL);
-        if (!ok || wrote == 0) {
-            w->error = ok ? ERROR_WRITE_FAULT : GetLastError();
-            break;
-        }
-        off += wrote;
+/* An anonymous pipe cannot be overlapped, so this one has a name. It is used
+ * once: only the first instance is accepted, from this computer only, and both
+ * ends are open before the name means anything to anybody. The handles are not
+ * inheritable; the launcher makes the copies that the child gets. */
+static int pipe_open(pipe_end *p, HANDLE *theirs, int reading) {
+    static LONG64 serial;
+    wchar_t name[96];
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    swprintf(name, sizeof(name) / sizeof(name[0]), L"\\\\.\\pipe\\machteld-%lu-%lld-%llx",
+             (unsigned long)GetCurrentProcessId(), (long long)InterlockedIncrement64(&serial),
+             (unsigned long long)now.QuadPart);
+    p->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ours = p->ov.hEvent == NULL ? INVALID_HANDLE_VALUE
+        : CreateNamedPipeW(name, (reading ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) |
+                                 FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                           PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                           1, PIPE_CHUNK, PIPE_CHUNK, 0, NULL);
+    if (ours == INVALID_HANDLE_VALUE) return 0;
+    p->h = ours;
+    /* The same rights that CreatePipe gives: a program may change the mode of the
+     * end it reads from. */
+    HANDLE other = CreateFileW(name, reading ? GENERIC_WRITE : GENERIC_READ | FILE_WRITE_ATTRIBUTES,
+                             0, NULL, OPEN_EXISTING, 0, NULL);
+    if (other == INVALID_HANDLE_VALUE) return 0;
+    *theirs = other;
+    return 1;
+}
+
+/* Start an operation. Its event is signaled when it is done, which may be at once. */
+static void pipe_start(pipe_end *p, BOOL done) {
+    if (done || GetLastError() == ERROR_IO_PENDING) p->busy = 1;
+    else pipe_ended(p, GetLastError());
+}
+
+static void pipe_read(pipe_end *p, void *buf, DWORD size) {
+    ResetEvent(p->ov.hEvent);
+    pipe_start(p, ReadFile(p->h, buf, size, NULL, &p->ov));
+}
+
+static void pipe_write(pipe_end *p, const void *buf, DWORD size) {
+    ResetEvent(p->ov.hEvent);
+    pipe_start(p, WriteFile(p->h, buf, size, NULL, &p->ov));
+}
+
+static int pipe_ready(const pipe_end *p, DWORD patience) {
+    return p->busy && WaitForSingleObject(p->ov.hEvent, patience) == WAIT_OBJECT_0;
+}
+
+/* The bytes that the finished operation moved. At the end of the pipe that is 0,
+ * and p->h is NULL. */
+static DWORD pipe_result(pipe_end *p) {
+    DWORD moved = 0;
+    p->busy = 0;
+    if (!GetOverlappedResult(p->h, &p->ov, &moved, FALSE)) {
+        pipe_ended(p, GetLastError());
+        return 0;
     }
-    CloseHandle(w->write);
-    w->write = NULL;
-    return 0;
+    return moved;
 }
 
 /* ---- a supervised child ------------------------------------------------ */
+
+/* Of each captured stream the first MiB is kept. */
+enum { CAPTURE_BYTES = 1024 * 1024 };
+
+/* When the tree has ended, its pipes end too, within a moment. One that does not
+ * is held by a program outside the tree, which may go on writing for ever. What
+ * the tree itself wrote is at most the chunk that has arrived and the one in the
+ * pipe, so this many more chunks, and this many milliseconds on an empty pipe,
+ * lose nothing of it. */
+enum { LAST_CHUNKS = 4, LAST_WAIT = 250 };
+
+typedef struct {
+    pipe_end pipe;
+    char    *buf;        /* the captured bytes, and room for one chunk beyond the limit */
+    size_t   len;
+    int      truncated;
+    int      by_line;    /* a callback takes it, on the interpreter's thread; buf is one chunk */
+} stream_t;
 
 typedef struct {
     Tcl_Event header;
@@ -216,34 +207,35 @@ typedef struct {
 static int child_completed(Tcl_Event *event, int flags);
 
 typedef struct child_s {
-    char            token[24];   /* "child#N"; empty for a run's transient child */
+    char            token[32];   /* "child#N"; empty for a run's transient child */
     wj_job         *job;         /* per-command job (tree-kill + limits) */
     void           *proc;        /* process handle; NULL once reaped */
     int             pid;
-    HANDLE          outR, errR;  /* pipe read ends */
-    HANDLE          tOut, tErr;  /* reader threads */
-    reader_t        ro, re;      /* captured stdout/stderr */
-    HANDLE          tIn;         /* finite -stdin writer */
-    writer_t        wi;
+    stream_t        out, err;    /* unless its stdio is inherited or handed to Tcl */
+    struct {                     /* -stdin, which the supervisor writes */
+        pipe_end pipe;
+        char    *buf;
+        size_t   len, sent;
+    } in;
+    SRWLOCK         lock;        /* for what the supervisor adds to out and err */
     HANDLE          doneEv;      /* whole job exited and owned I/O drained */
-    HANDLE          monitor;     /* enforces deadline without Tcl observation */
+    HANDLE          supervisor;  /* the thread that sees to it, and to the deadline */
     Tcl_ThreadId    owner;
     Tcl_Interp     *interp;      /* accessed on the owner thread only */
     Tcl_Obj        *onexit;      /* retained callback prefix */
-    completion_event *notification; /* queued once by the monitor */
+    completion_event *notification; /* queued once by the supervisor */
     const char     *reap_error;  /* static message, also returned on subsequent waits */
-    int             stream;      /* callbacks pump output on interpreter thread */
-    volatile LONG   monitor_failed;
+    volatile LONG   failed;      /* the supervision itself broke down */
+    int             root_only;   /* the end of the program itself ends the tree */
+    int             channels;    /* -channels was given */
+    HANDLE          chan[3];     /* then our ends of stdin, stdout and stderr, until Tcl has them */
     /* Names alone are not identities: Tcl can recycle a closed channel's name.
      * Close handlers clear the corresponding pointer before Tcl frees it. */
-    int             channels;    /* -channels was given */
-    int             inherit;     /* -inherit: stdio is the parent's, not pipes */
-    HANDLE          inherit_in, inherit_out, inherit_err;  /* BORROWED: ours, never closed here */
-    HANDLE          inW;         /* stdin write end, kept open (channel mode) */
     char            chIn[24], chOut[24], chErr[24];
     Tcl_Channel     owned_channels[3]; /* live only until its close handler fires */
     ULONGLONG       deadline;    /* GetTickCount64() by which it must be done */
     wj_window_mode  window;
+    wj_desktop     *desktop;     /* where its windows are; NULL: where ours are */
     wj_presentation presentation;
     unsigned        shutdown_windows;
     int             shutdown_stdin;
@@ -252,6 +244,7 @@ typedef struct child_s {
     volatile LONG   killed;      /* was tree-killed by machteld (child kill) */
     volatile LONG   timeout;     /* specifically: killed because -timeout elapsed */
     long long       exit_code;
+    Tcl_WideInt     scope;       /* the `scope` whose body started it, 0 when none did */
     struct child_s *next;        /* registry chain */
 } child_t;
 
@@ -262,12 +255,10 @@ typedef struct child_s {
 typedef struct {
     Tcl_Interp *interp;
     wj_job  *root;
+    wj_desktop *desktop;  /* for -desktop private: one for all, from the first use on */
     child_t *children;    /* singly-linked list of tracked children */
-    int      counter;     /* child token sequence */
     struct pty_s *ptys;   /* singly-linked list of open ptys */
-    int      pty_counter; /* pty token sequence */
     struct watch_s *watches; /* singly-linked list of open directory watches */
-    int      watch_counter;  /* watch token sequence */
 } proc_ctx;
 
 /* `wait` multiplexes over EVERY handle kind, not just children, so it resolves a
@@ -284,6 +275,14 @@ typedef struct {
 } waitable;
 
 static int watch_waitable(proc_ctx *ctx, const char *token, waitable *w);
+
+/* Tokens are unique in the whole process, for children, ptys, watches, pools and
+ * batches alike. One that strays into another interpreter names nothing there,
+ * instead of something of that interpreter's own. */
+static long long next_token(void) {
+    static LONG64 last;
+    return InterlockedIncrement64(&last);
+}
 
 static child_t *registry_find(proc_ctx *ctx, const char *token) {
     for (child_t *c = ctx->children; c; c = c->next) {
@@ -310,15 +309,20 @@ typedef struct {
     const char        *dir;
     Tcl_Obj           *stdin_obj;  /* the -stdin value; NULL => child stdin is the null device */
     Tcl_Obj           *env_obj;    /* the -env {K V ...} list, or NULL to inherit */
-    void              *env_block;  /* built UTF-16 env block (borrowed; the command owns the buffer) */
+    wchar_t           *env_block;  /* what came of it, in UTF-16; the command that launches frees it */
     Tcl_Obj           *onout;      /* -onout prefix: each stdout line appended + evaluated (run only) */
     Tcl_Obj           *onerr;      /* -onerr prefix: each stderr line appended + evaluated (run only) */
-    Tcl_Obj           *onexit;
+    Tcl_Obj           *onexit;     /* each of these three is a list of one word at least */
     wj_window_mode     window;
-    int                no_console; /* -console none: start without a Windows console */
+    int                no_console; /* -console none: start without any console */
+    int                private_desktop; /* -desktop private: its windows are on no screen */
+    int                breakaway;  /* -breakaway allow: it may start processes that leave our jobs */
+    int                root_only;  /* -wait root: the end of the program itself ends the whole tree */
+    int                all_output; /* -truncate error: output that does not fit is an error */
     int                channels;   /* -channels: hand the pipes over as Tcl channels */
     int                inherit;    /* -inherit: the child gets OUR stdio, not pipes */
     const char        *arg0;       /* -arg0: what the child reads as argv[0], if not its own path */
+    COORD              winsize;    /* -winsize: columns and rows of a pseudoconsole */
     int                cmd_index;  /* objv index where the command begins */
 } run_opts;
 
@@ -336,7 +340,12 @@ enum {
     OPT_INHERIT  = 1u << 10,
     OPT_CONSOLE  = 1u << 11,
     OPT_WINDOW   = 1u << 12,
-    OPT_ONEXIT   = 1u << 13
+    OPT_ONEXIT   = 1u << 13,
+    OPT_BREAKAWAY = 1u << 14,
+    OPT_WAIT     = 1u << 15,
+    OPT_TRUNCATE = 1u << 16,
+    OPT_WINSIZE  = 1u << 17,
+    OPT_DESKTOP  = 1u << 18
 };
 
 /* The domain names the public command, not the internal helper. */
@@ -346,363 +355,325 @@ static int mt_error(Tcl_Interp *interp, const char *domain, const char *code, co
     return TCL_ERROR;
 }
 
-/* Build a UTF-16 environment block into buf (cap wchars): the inherited
- * environment with the given key/value overrides applied (case-insensitive key;
- * the override wins). pairs is a Tcl list {K V K V ...}. Returns 0 (buf holds a
- * double-NUL-terminated block) or -1 and sets *err on bad input / overflow. buf
- * is the caller's (stack) buffer -- valid only for that frame, which suffices
- * because CreateProcess copies the block into the child at launch. */
-static const char *obj_no_nul(Tcl_Obj *obj, Tcl_Size *len) {
-    const char *s = Tcl_GetStringFromObj(obj, len);
-    return memchr(s, '\0', (size_t)*len) == NULL ? s : NULL;
+static int mt_error_obj(Tcl_Interp *interp, const char *domain, const char *code, Tcl_Obj *message) {
+    Tcl_SetObjResult(interp, message);
+    Tcl_SetErrorCode(interp, "MACHTELD", domain, code, (char *)NULL);
+    return TCL_ERROR;
+}
+#define mt_errorf(interp, domain, code, ...) mt_error_obj(interp, domain, code, Tcl_ObjPrintf(__VA_ARGS__))
+
+/* wj_find_program did not find it; say where it looked. */
+static int no_program(Tcl_Interp *interp, const char *domain, const char *name) {
+    return strpbrk(name, "/\\:") != NULL
+               ? mt_errorf(interp, domain, "notfound", "no program \"%s\"", name)
+               : mt_errorf(interp, domain, "notfound", "no program \"%s\" in the folders of PATH", name);
 }
 
+/* The text of a value, or NULL when it contains U+0000. Windows' strings end
+ * there, so the rest would be lost without a word. Tcl keeps that character as
+ * the two bytes C0 80. */
+static const char *text_of(Tcl_Obj *value) {
+    Tcl_Size length;
+    const char *text = Tcl_GetStringFromObj(value, &length);
+    return strstr(text, "\xC0\x80") == NULL && strlen(text) == (size_t)length ? text : NULL;
+}
+
+/* One entry of a child's environment, NAME=VALUE. `order` keeps entries of the
+ * same name in the order they came in, what -env sets before what is inherited. */
 typedef struct {
     const wchar_t *text;
-    size_t text_len;
-    size_t name_len;
+    int name_length;
+    size_t order;
     wchar_t *owned;
 } env_item;
 
 /* Ordinary entries are NAME=VALUE. Windows' per-drive current-directory
  * entries are exceptional: =C:=C:\path has the name =C:, so its separator is
  * the second '='. They must be copied and sorted with the ordinary entries. */
-static size_t env_name_len(const wchar_t *entry) {
-    size_t n = entry[0] == L'=' ? 1 : 0;
+static int env_name_length(const wchar_t *entry) {
+    int n = entry[0] == L'=' ? 1 : 0;
     while (entry[n] != L'\0' && entry[n] != L'=') n++;
     return n;
 }
 
 /* Windows requires environment names in case-insensitive Unicode ordinal
- * order, without locale influence. A zero return is an API failure; otherwise
- * the result is one of CSTR_LESS_THAN, CSTR_EQUAL, CSTR_GREATER_THAN. */
-static int env_name_compare(const wchar_t *a, size_t na,
-                            const wchar_t *b, size_t nb) {
-    if (na > INT_MAX || nb > INT_MAX) return 0;
-    return CompareStringOrdinal(a, (int)na, b, (int)nb, TRUE);
+ * order, without locale influence. */
+static int env_name_order(const env_item *a, const env_item *b) {
+    return CompareStringOrdinal(a->text, a->name_length, b->text, b->name_length, TRUE) - CSTR_EQUAL;
 }
 
-static int build_env_block(Tcl_Interp *interp, Tcl_Obj *pairs, wchar_t *buf, size_t cap, const char **err) {
-    Tcl_Size np;
-    Tcl_Obj **pv;
-    if (Tcl_ListObjGetElements(interp, pairs, &np, &pv) != TCL_OK) { *err = "bad -env value"; return -1; }
-    if (np % 2 != 0) { *err = "-env needs key/value pairs"; return -1; }
-    if (np / 2 > INT_MAX) { *err = "environment too large"; return -1; }
-    int nover = (int)(np / 2);
+static int env_item_order(const void *a, const void *b) {
+    const env_item *x = (const env_item *)a, *y = (const env_item *)b;
+    int order = env_name_order(x, y);
+    return order != 0 ? order : x->order < y->order ? -1 : x->order > y->order;
+}
 
-    wchar_t **okey = (wchar_t **)calloc((size_t)(nover ? nover : 1), sizeof(wchar_t *));
-    size_t *okey_len = (size_t *)calloc((size_t)(nover ? nover : 1), sizeof(size_t));
-    if (okey == NULL || okey_len == NULL) {
-        free(okey);
-        free(okey_len);
-        *err = "out of memory";
-        return -1;
+/* The UTF-16 environment block for a child: ours with the {NAME VALUE ...} of
+ * -env on top. Windows limits neither the block nor a variable in it, so its
+ * size is whatever it takes. malloc'd; NULL with the error in the interpreter. */
+static wchar_t *build_env_block(Tcl_Interp *interp, const char *dom, Tcl_Obj *pairs) {
+    Tcl_Size words;
+    Tcl_Obj **word;
+    /* The values can be passwords, so no message here shows one. */
+    if (Tcl_ListObjGetElements(NULL, pairs, &words, &word) != TCL_OK || words % 2 != 0) {
+        mt_error(interp, dom, "badvalue", "bad -env: expected a dictionary, a list with a value after each name");
+        return NULL;
     }
-    int rc = 0;
-    const char *e2 = NULL;
-    for (int j = 0; j < nover; j++) {
-        Tcl_Size nk = 0;
-        const char *key = obj_no_nul(pv[2 * j], &nk);
-        if (key == NULL || nk == 0 || memchr(key, '=', (size_t)nk) != NULL) {
-            rc = -1;
-            e2 = "environment keys must be nonempty and contain neither NUL nor '='";
-            break;
-        }
-        okey[j] = mt_utf8_to_wide(key);
-        if (okey[j] == NULL) { rc = -1; e2 = "bad -env entry"; break; }
-        okey_len[j] = wcslen(okey[j]);
-        for (int k = 0; k < j; k++) {
-            int comparison = env_name_compare(okey[k], okey_len[k], okey[j], okey_len[j]);
-            if (comparison == 0) {
-                rc = -1;
-                e2 = "cannot compare environment keys";
-                break;
-            }
-            if (comparison == CSTR_EQUAL) {
-                rc = -1;
-                e2 = "duplicate environment key";
-                break;
-            }
-        }
-        if (rc != 0) break;
+    size_t set = (size_t)words / 2, count = set, room = 2;
+    wchar_t *inherited = GetEnvironmentStringsW(), *block = NULL;
+    for (wchar_t *e = inherited; e != NULL && *e != L'\0'; e += wcslen(e) + 1) count++;
+    env_item *items = (env_item *)calloc(count + 1, sizeof(*items));
+    if (inherited == NULL || items == NULL) {
+        mt_error(interp, dom, "oserror", "cannot copy the environment: out of memory");
+        goto done;
     }
+    for (size_t i = 0; i < set; i++) {
+        const char *name = text_of(word[2 * i]), *value = text_of(word[2 * i + 1]);
+        if (name == NULL || name[0] == '\0' || strchr(name, '=') != NULL) {
+            const char *given = Tcl_GetString(word[2 * i]);
+            int shown = (int)strcspn(given, "=");
+            mt_errorf(interp, dom, "badvalue",
+                      "bad name \"%.*s%s\" in -env: a variable needs a name without \"=\" and NUL",
+                      shown, given, given[shown] != '\0' ? "=..." : "");
+            goto done;
+        }
+        if (value == NULL) {
+            mt_errorf(interp, dom, "badvalue", "the value of \"%s\" in -env contains NUL", name);
+            goto done;
+        }
+        Tcl_Obj *entry = Tcl_ObjPrintf("%s=%s", name, value);
+        items[i].owned = mt_utf8_to_wide(Tcl_GetString(entry));
+        Tcl_BounceRefCount(entry);
+        if (items[i].owned == NULL) {
+            mt_errorf(interp, dom, "badvalue", "\"%s\" in -env is not valid Unicode", name);
+            goto done;
+        }
+        items[i].text = items[i].owned;
+    }
+    size_t at = set;
+    for (wchar_t *e = inherited; *e != L'\0'; e += wcslen(e) + 1) items[at++].text = e;
+    for (size_t i = 0; i < count; i++) {
+        items[i].order = i;
+        items[i].name_length = env_name_length(items[i].text);
+        room += wcslen(items[i].text) + 1;
+    }
+    qsort(items, count, sizeof(*items), env_item_order);
 
-    LPWCH env = NULL;
-    env_item *items = NULL;
-    size_t nitems = 0;
-    size_t pos = 0;
+    block = (wchar_t *)malloc(room * sizeof(wchar_t));
+    if (block == NULL) { mt_error(interp, dom, "oserror", "cannot copy the environment: out of memory"); goto done; }
+    size_t used = 0;
+    const env_item *kept = NULL;
+    for (size_t i = 0; i < count; i++) {
+        if (kept != NULL && kept->owned != NULL && env_name_order(kept, &items[i]) == 0) {
+            if (items[i].owned == NULL) continue; /* -env sets it */
+            mt_errorf(interp, dom, "badvalue", "-env names \"%s\" twice; Windows ignores case here",
+                      Tcl_GetString(word[2 * items[i].order]));
+            free(block);
+            block = NULL;
+            goto done;
+        }
+        kept = &items[i];
+        size_t n = wcslen(kept->text) + 1;
+        wmemcpy(block + used, kept->text, n);
+        used += n;
+    }
+    block[used] = L'\0';
+    if (used == 0) block[1] = L'\0'; /* an empty block still ends in two */
 
-    /* Collect inherited entries, including =X: drive-current-directory state,
-     * but skip an ordinary entry when a caller override names it. Keep pointers
-     * into the inherited block until the sorted block has been emitted. */
-    env = rc == 0 ? GetEnvironmentStringsW() : NULL;
-    if (rc == 0 && env == NULL) { rc = -1; e2 = "cannot read inherited environment"; }
-    size_t inherited_count = 0;
-    for (wchar_t *e = env; e != NULL && *e; e += wcslen(e) + 1) inherited_count++;
-    if (rc == 0 && inherited_count > SIZE_MAX - (size_t)nover) {
-        rc = -1;
-        e2 = "environment too large";
-    }
-    if (rc == 0) {
-        size_t capacity = inherited_count + (size_t)nover;
-        items = (env_item *)calloc(capacity ? capacity : 1, sizeof(*items));
-        if (items == NULL) { rc = -1; e2 = "out of memory"; }
-    }
-    for (wchar_t *e = env; e != NULL && *e && rc == 0; ) {
-        size_t elen = wcslen(e);
-        size_t klen = env_name_len(e);
-        int overridden = 0;
-        for (int j = 0; j < nover; j++) {
-            int comparison = env_name_compare(e, klen, okey[j], okey_len[j]);
-            if (comparison == 0) {
-                rc = -1;
-                e2 = "cannot compare environment keys";
-                break;
-            }
-            if (comparison == CSTR_EQUAL) { overridden = 1; break; }
-        }
-        if (rc == 0 && !overridden) {
-            items[nitems].text = e;
-            items[nitems].text_len = elen;
-            items[nitems].name_len = klen;
-            nitems++;
-        }
-        e += elen + 1;
-    }
-
-    /* Materialize caller overrides as ordinary NAME=VALUE entries. Keys were
-     * already validated and de-duplicated case-insensitively above. */
-    for (int j = 0; j < nover && rc == 0; j++) {
-        Tcl_Size nv = 0;
-        const char *value = obj_no_nul(pv[2 * j + 1], &nv);
-        wchar_t *wv = value ? mt_utf8_to_wide(value) : NULL;
-        size_t lk = okey_len[j], lv = wv ? wcslen(wv) : 0;
-        if (value == NULL) { rc = -1; e2 = "environment values may not contain NUL"; }
-        else if (okey[j] == NULL || wv == NULL) { rc = -1; e2 = "bad -env entry"; }
-        else if (lk >= cap || lv >= cap || lk + lv + 2 > cap) {
-            rc = -1;
-            e2 = "environment too large";
-        }
-        else {
-            size_t entry_len = lk + 1 + lv;
-            wchar_t *entry = (wchar_t *)malloc((entry_len + 1) * sizeof(wchar_t));
-            if (entry == NULL) {
-                rc = -1;
-                e2 = "out of memory";
-            } else {
-                memcpy(entry, okey[j], lk * sizeof(wchar_t));
-                entry[lk] = L'=';
-                memcpy(entry + lk + 1, wv, lv * sizeof(wchar_t));
-                entry[entry_len] = L'\0';
-                items[nitems].text = entry;
-                items[nitems].text_len = entry_len;
-                items[nitems].name_len = lk;
-                items[nitems].owned = entry;
-                nitems++;
-            }
-        }
-        free(wv);
-    }
-
-    /* Stable insertion sort is ample for a block capped at 32K characters and
-     * lets CompareStringOrdinal failures remain reportable. Case-insensitive
-     * equal names retain their inherited order. */
-    for (size_t i = 1; i < nitems && rc == 0; i++) {
-        env_item item = items[i];
-        size_t j = i;
-        while (j > 0) {
-            int comparison = env_name_compare(items[j - 1].text, items[j - 1].name_len,
-                                              item.text, item.name_len);
-            if (comparison == 0) {
-                rc = -1;
-                e2 = "cannot sort environment";
-                break;
-            }
-            if (comparison != CSTR_GREATER_THAN) break;
-            items[j] = items[j - 1];
-            j--;
-        }
-        items[j] = item;
-    }
-
-    for (size_t i = 0; i < nitems && rc == 0; i++) {
-        if (pos >= cap || items[i].text_len > cap - pos - 1) {
-            rc = -1;
-            e2 = "environment too large";
-            break;
-        }
-        memcpy(buf + pos, items[i].text, items[i].text_len * sizeof(wchar_t));
-        pos += items[i].text_len;
-        buf[pos++] = L'\0';
-    }
-    if (rc == 0) {
-        size_t closing_nuls = nitems == 0 ? 2 : 1;
-        if (closing_nuls > cap - pos) { rc = -1; e2 = "environment too large"; }
-        else while (closing_nuls-- > 0) buf[pos++] = L'\0';
-    }
-
-    for (size_t i = 0; i < nitems; i++) free(items[i].owned);
+done:
+    for (size_t i = 0; items != NULL && i < set; i++) free(items[i].owned);
     free(items);
-    if (env != NULL) FreeEnvironmentStringsW(env);
-    for (int j = 0; j < nover; j++) free(okey[j]);
-    free(okey);
-    free(okey_len);
-    if (rc != 0) *err = e2;
-    return rc;
+    if (inherited != NULL) FreeEnvironmentStringsW(inherited);
+    return block;
+}
+
+static const struct { const char *name; unsigned bit; } option_names[] = {
+    { "-arg0", OPT_ARG0 },         { "-breakaway", OPT_BREAKAWAY }, { "-channels", OPT_CHANNELS },
+    { "-console", OPT_CONSOLE },   { "-cpu", OPT_CPU },             { "-desktop", OPT_DESKTOP },
+    { "-dir", OPT_DIR },
+    { "-env", OPT_ENV },           { "-inherit", OPT_INHERIT },     { "-mem", OPT_MEM },
+    { "-onerr", OPT_ONERR },       { "-onexit", OPT_ONEXIT },       { "-onout", OPT_ONOUT },
+    { "-stdin", OPT_STDIN },       { "-timeout", OPT_TIMEOUT },     { "-truncate", OPT_TRUNCATE },
+    { "-wait", OPT_WAIT },         { "-window", OPT_WINDOW },       { "-winsize", OPT_WINSIZE }
+};
+enum { OPTION_COUNT = sizeof(option_names) / sizeof(option_names[0]) };
+
+/* The option a word stands for, or 0 with an error that lists those allowed here. */
+static unsigned option_of(Tcl_Interp *interp, const char *dom, Tcl_Obj *word, unsigned allowed) {
+    const char *text = Tcl_GetString(word);
+    for (int i = 0; i < OPTION_COUNT; i++) {
+        if ((option_names[i].bit & allowed) && strcmp(text, option_names[i].name) == 0)
+            return option_names[i].bit;
+    }
+    Tcl_Obj *message = Tcl_ObjPrintf("unknown option \"%s\": expected ", text);
+    for (int i = 0; i < OPTION_COUNT; i++) {
+        if (option_names[i].bit & allowed) Tcl_AppendStringsToObj(message, option_names[i].name, ", ", (char *)NULL);
+    }
+    Tcl_AppendToObj(message, "or -- before the command", -1);
+    mt_error_obj(interp, dom, "usage", message);
+    return 0;
+}
+
+/* The place of a value in a list of words, or -1 with an error that names them. */
+static int word_of(Tcl_Interp *interp, const char *dom, const char *option, Tcl_Obj *value,
+                   const char *const *words) {
+    for (int i = 0; words[i] != NULL; i++) {
+        if (strcmp(Tcl_GetString(value), words[i]) == 0) return i;
+    }
+    Tcl_Obj *message = Tcl_ObjPrintf("bad %s \"%s\": expected ", option, Tcl_GetString(value));
+    for (int i = 0; words[i] != NULL; i++)
+        Tcl_AppendStringsToObj(message, i == 0 ? "" : words[i + 1] == NULL ? " or " : ", ", words[i], (char *)NULL);
+    return mt_error_obj(interp, dom, "badvalue", message) == TCL_ERROR ? -1 : 0;
+}
+
+/* A duration for which Windows can be asked to wait, in milliseconds; -1 with an error. */
+static long long wait_duration(Tcl_Interp *interp, const char *dom, const char *option, Tcl_Obj *value) {
+    long long ms = parse_duration_ms(Tcl_GetString(value));
+    if (ms >= 0 && (unsigned long long)ms < WJ_INFINITE) return ms;
+    mt_errorf(interp, dom, "badvalue", "bad %s \"%s\": expected a duration such as 500ms, 30s, 5m or 2h, "
+              "of at most 4294967294ms", option, Tcl_GetString(value));
+    return -1;
+}
+
+/* The size of a terminal as Tcl's own consoles give it: columns and rows. */
+static int winsize_of(Tcl_Interp *interp, const char *dom, Tcl_Obj *value, COORD *size) {
+    Tcl_Size n;
+    Tcl_Obj **part;
+    int columns, rows;
+    if (Tcl_ListObjGetElements(NULL, value, &n, &part) != TCL_OK || n != 2 ||
+        Tcl_GetIntFromObj(NULL, part[0], &columns) != TCL_OK || Tcl_GetIntFromObj(NULL, part[1], &rows) != TCL_OK ||
+        columns < 1 || columns > SHRT_MAX || rows < 1 || rows > SHRT_MAX)
+        return mt_errorf(interp, dom, "badvalue", "bad window size \"%s\": expected columns and rows, "
+                         "two integers from 1 to 32767 such as {80 25}", Tcl_GetString(value));
+    *size = (COORD){ .X = (SHORT)columns, .Y = (SHORT)rows };
+    return TCL_OK;
 }
 
 static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
                       Tcl_Obj *const objv[], int i0, unsigned allowed, run_opts *o) {
-    o->timeout_ms = -1;
-    o->mem = 0;
-    o->cpu_100ns = 0;
-    o->dir = NULL;
-    o->stdin_obj = NULL;
-    o->env_obj = NULL;
-    o->env_block = NULL;
-    o->onout = NULL;
-    o->onerr = NULL;
-    o->onexit = NULL;
-    o->channels = 0;
-    o->no_console = 0;
-    o->window = WJ_WINDOW_DEFAULT;
-    /* Initialize every field because this structure lives on the stack. */
-    o->inherit = 0;
-    o->arg0 = NULL;
+    *o = (run_opts){ .timeout_ms = -1, .winsize = { .X = 80, .Y = 25 } };
     int i = i0;
     for (; i < objc; i++) {
-        Tcl_Size alen = 0;
-        const char *a = obj_no_nul(objv[i], &alen);
-        if (a == NULL) return mt_error(interp, dom, "badvalue", "option name may not contain NUL");
-        if (strcmp(a, "--") == 0) { i++; break; }
-        if (a[0] != '-' || a[1] == '\0') break;
-        if (strcmp(a, "-channels") == 0) {
-            if (!(allowed & OPT_CHANNELS)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->channels = 1;
-            continue;
-        }
-        if (strcmp(a, "-inherit") == 0) {
-            if (!(allowed & OPT_INHERIT)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->inherit = 1;
-            continue;
-        }
-        if (i + 1 >= objc) return mt_error(interp, dom, "usage", "option needs a value");
-        Tcl_Obj *value = objv[i + 1];
+        const char *name = Tcl_GetString(objv[i]);
+        if (strcmp(name, "--") == 0) { i++; break; }
+        if (name[0] != '-' || name[1] == '\0') break;
+        unsigned option = option_of(interp, dom, objv[i], allowed);
+        if (option == 0) return TCL_ERROR;
+        if (option == OPT_CHANNELS) { o->channels = 1; continue; }
+        if (option == OPT_INHERIT) { o->inherit = 1; continue; }
+        if (++i >= objc) return mt_errorf(interp, dom, "usage", "option %s needs a value", name);
+        Tcl_Obj *value = objv[i];
+        const char *text = text_of(value);
+        switch (option) {
         /* Options that take a Tcl VALUE rather than text. -stdin follows the
          * byte rule (machteld.h): a byte array is written exactly, anything
          * else as UTF-8; child_launch converts it where the writer's copy is
          * made. Reading the string representation here re-encoded every high
          * byte, so `-stdin $bytes` was never binary-safe. The others stay
          * objects for later evaluation or conversion. */
-        if (strcmp(a, "-stdin") == 0) {
-            if (!(allowed & OPT_STDIN)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->stdin_obj = value;
-            i++;
-            continue;
-        }
-        if (strcmp(a, "-env") == 0) {
-            if (!(allowed & OPT_ENV)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->env_obj = value;
-            i++;
-            continue;
-        }
-        if (strcmp(a, "-onout") == 0) {
-            if (!(allowed & OPT_ONOUT)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->onout = value;
-            i++;
-            continue;
-        }
-        if (strcmp(a, "-onerr") == 0) {
-            if (!(allowed & OPT_ONERR)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            o->onerr = value;
-            i++;
-            continue;
-        }
-        if (strcmp(a, "-onexit") == 0) {
-            if (!(allowed & OPT_ONEXIT)) return mt_error(interp, dom, "usage", "-onexit is supported only by child start");
+        case OPT_STDIN: o->stdin_obj = value; break;
+        case OPT_ENV:   o->env_obj = value; break;
+        /* A value written out in the call, such as {apply {{line} {...}}}, is text
+         * until it is taken as a list here. From then on every call has the same
+         * words, and Tcl compiles the script in them once and not for each line. */
+        case OPT_ONOUT: case OPT_ONERR: case OPT_ONEXIT: {
             Tcl_Size length;
-            if (Tcl_ListObjLength(interp, value, &length) != TCL_OK || length == 0)
-                return mt_error(interp, dom, "badvalue", "-onexit expects a nonempty command prefix");
-            o->onexit = value;
-            i++;
-            continue;
+            if (Tcl_ListObjLength(NULL, value, &length) != TCL_OK || length == 0)
+                return mt_errorf(interp, dom, "badvalue", "bad %s \"%s\": expected a nonempty command prefix",
+                                 name, Tcl_GetString(value));
+            *(option == OPT_ONOUT ? &o->onout : option == OPT_ONERR ? &o->onerr : &o->onexit) = value;
+            break;
         }
-        Tcl_Size vlen = 0;
-        const char *v = Tcl_GetStringFromObj(value, &vlen);
-        int has_nul = memchr(v, '\0', (size_t)vlen) != NULL;
-        if (strcmp(a, "-console") == 0) {
-            if (!(allowed & OPT_CONSOLE)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul || (strcmp(v, "default") != 0 && strcmp(v, "none") != 0))
-                return mt_error(interp, dom, "badvalue", "-console expects default or none");
-            o->no_console = strcmp(v, "none") == 0;
-        } else if (strcmp(a, "-window") == 0) {
-            if (!(allowed & OPT_WINDOW)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (!has_nul && strcmp(v, "default") == 0) o->window = WJ_WINDOW_DEFAULT;
-            else if (!has_nul && (strcmp(v, "visible") == 0 || strcmp(v, "normal") == 0)) o->window = WJ_WINDOW_VISIBLE;
-            else if (!has_nul && strcmp(v, "hidden") == 0) o->window = WJ_WINDOW_HIDDEN;
-            else return mt_error(interp, dom, "badvalue", "-window expects default, visible, hidden or normal");
-        } else if (strcmp(a, "-timeout") == 0) {
-            if (!(allowed & OPT_TIMEOUT)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "duration may not contain NUL");
-            o->timeout_ms = parse_duration_ms(v);
-            if (o->timeout_ms < 0 || (unsigned long long)o->timeout_ms >= WJ_INFINITE)
-                return mt_error(interp, dom, "badvalue", "bad -timeout value");
-        } else if (strcmp(a, "-mem") == 0) {
-            if (!(allowed & OPT_MEM)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "byte size may not contain NUL");
-            long long b = parse_bytes(v);
-            if (b < 0) return mt_error(interp, dom, "badvalue", "bad -mem value");
-            o->mem = (unsigned long long)b;
-        } else if (strcmp(a, "-cpu") == 0) {
-            if (!(allowed & OPT_CPU)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "duration may not contain NUL");
-            long long d = parse_duration_ms(v);
-            if (d < 0 || (unsigned long long)d > (unsigned long long)LLONG_MAX / 10000ULL)
-                return mt_error(interp, dom, "badvalue", "bad -cpu value");
-            o->cpu_100ns = (unsigned long long)d * 10000ULL;
-        } else if (strcmp(a, "-dir") == 0) {
-            if (!(allowed & OPT_DIR)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "working directory may not contain NUL");
-            o->dir = v;
-        } else if (strcmp(a, "-arg0") == 0) {
-            if (!(allowed & OPT_ARG0)) return mt_error(interp, dom, "usage", "option is not supported by this command");
-            if (has_nul) return mt_error(interp, dom, "badvalue", "-arg0 may not contain NUL");
+        case OPT_CONSOLE: case OPT_DESKTOP: case OPT_BREAKAWAY: case OPT_WAIT: case OPT_TRUNCATE: {
+            static const struct { unsigned bit; const char *words[3]; size_t field; } choices[] = {
+                { OPT_CONSOLE,   { "default", "none" }, offsetof(run_opts, no_console) },
+                { OPT_DESKTOP,   { "default", "private" }, offsetof(run_opts, private_desktop) },
+                { OPT_BREAKAWAY, { "deny", "allow" },   offsetof(run_opts, breakaway) },
+                { OPT_WAIT,      { "tree", "root" },    offsetof(run_opts, root_only) },
+                { OPT_TRUNCATE,  { "keep", "error" },   offsetof(run_opts, all_output) }
+            };
+            int which = 0;
+            while (choices[which].bit != option) which++;
+            int word = word_of(interp, dom, name, value, choices[which].words);
+            if (word < 0) return TCL_ERROR;
+            *(int *)((char *)o + choices[which].field) = word;
+            break;
+        }
+        case OPT_WINDOW: {
+            static const wj_window_mode modes[] = { WJ_WINDOW_DEFAULT, WJ_WINDOW_VISIBLE, WJ_WINDOW_HIDDEN,
+                                                    WJ_WINDOW_VISIBLE };
+            int word = word_of(interp, dom, name, value,
+                               (const char *const[]){ "default", "visible", "hidden", "normal", NULL });
+            if (word < 0) return TCL_ERROR;
+            o->window = modes[word];
+            break;
+        }
+        case OPT_TIMEOUT:
+            o->timeout_ms = wait_duration(interp, dom, name, value);
+            if (o->timeout_ms < 0) return TCL_ERROR;
+            break;
+        case OPT_MEM: {
+            long long bytes = parse_bytes(Tcl_GetString(value));
+            if (bytes < 0) return mt_errorf(interp, dom, "badvalue",
+                                            "bad -mem \"%s\": expected a size such as 512K, 128M or 2G",
+                                            Tcl_GetString(value));
+            o->mem = (unsigned long long)bytes;
+            break;
+        }
+        case OPT_CPU: {
+            /* Counted in units of 100 ns, which makes the longest one shorter. */
+            long long ms = parse_duration_ms(Tcl_GetString(value));
+            if (ms < 0 || ms > LLONG_MAX / 10000) return mt_errorf(interp, dom, "badvalue",
+                                            "bad -cpu \"%s\": expected a duration such as 500ms, 30s, 5m or 2h",
+                                            Tcl_GetString(value));
+            o->cpu_100ns = (unsigned long long)ms * 10000ULL;
+            break;
+        }
+        case OPT_WINSIZE:
+            if (winsize_of(interp, dom, value, &o->winsize) != TCL_OK) return TCL_ERROR;
+            break;
+        case OPT_DIR:
+            if (text == NULL) return mt_error(interp, dom, "badvalue", "the folder in -dir contains NUL");
+            o->dir = text;
+            break;
+        case OPT_ARG0:
+            if (text == NULL) return mt_error(interp, dom, "badvalue", "-arg0 contains NUL");
             /* Resolution uses the command name; -arg0 only changes argv[0]. */
-            o->arg0 = v;
-        } else {
-            return mt_error(interp, dom, "usage", "unknown option");
+            o->arg0 = text;
+            break;
         }
-        i++;
     }
     o->cmd_index = i;
     return TCL_OK;
 }
 
-/* -env is built into a caller-owned stack block that stays valid through the
- * launch; CreateProcess copies it into the child. One helper for the four
- * launchers, so the domain-labelled failure and the 32K-character cap cannot
- * drift between run, child start, detach, and pty spawn. */
-#define LAUNCH_ENV_CHARS 32768
-static int launch_env(Tcl_Interp *interp, const char *dom, run_opts *o,
-                      wchar_t *buf, size_t cap) {
-    if (o->env_obj == NULL) return TCL_OK;
-    const char *err = NULL;
-    if (build_env_block(interp, o->env_obj, buf, cap, &err) != 0) {
-        return mt_error(interp, dom, "badvalue", err);
+/* What the four launchers need beyond their options: the program and its
+ * arguments (the caller frees the array, not the words), and the environment of
+ * -env in o->env_block (the caller frees it). NULL with the error set. */
+static const char **launch_words(Tcl_Interp *interp, const char *dom, int objc, Tcl_Obj *const objv[],
+                                 run_opts *o, const char *usage, int *count) {
+    int n = objc - o->cmd_index;
+    if (n <= 0) { mt_errorf(interp, dom, "usage", "usage: %s ?--? command ?arg ...?", usage); return NULL; }
+    const char **words = (const char **)calloc((size_t)n, sizeof(char *));
+    if (words == NULL) { mt_error(interp, dom, "oserror", "out of memory"); return NULL; }
+    for (int i = 0; i < n; i++) {
+        words[i] = text_of(objv[o->cmd_index + i]);
+        if (words[i] == NULL) {
+            free(words);
+            mt_errorf(interp, dom, "badvalue", "word %d of the command contains NUL", i + 1);
+            return NULL;
+        }
     }
-    o->env_block = buf;
-    return TCL_OK;
+    if (o->env_obj != NULL && (o->env_block = build_env_block(interp, dom, o->env_obj)) == NULL) {
+        free(words);
+        return NULL;
+    }
+    *count = n;
+    return words;
 }
 
-/* ---- launch / reap / dict / free (shared core) ------------------------- */
+/* ---- launch / supervise / reap / dict / free (shared core) -------------- */
 
-/* Launch cargv born-in-job with captured stdout/stderr. On success returns the
- * child (reader threads running unless `stream`, not yet reaped); on failure
- * returns NULL and sets *err. `track` registers it under a token; otherwise it
- * is a transient run. `stream` suppresses the reader threads so the caller can
- * pump the pipes itself (run -onout/-onerr).
- *
- * *code distinguishes resolution (`notfound`) from later launch failures. */
 /* Apply -arg0 only after executable resolution. */
 static const char **argv_with_arg0(run_opts *o, int cargc, const char **cargv,
                                    const char **err) {
@@ -714,67 +685,106 @@ static const char **argv_with_arg0(run_opts *o, int cargc, const char **cargv,
     return a;
 }
 
-static int handle_signaled(HANDLE h) {
-    if (h == NULL) return 1;
-    return WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+/* Ask for the next bytes of a captured stream. They land behind those there are,
+ * and beyond the limit in the room that is never looked at. */
+static void stream_read(stream_t *s) {
+    if (s->pipe.h != NULL) pipe_read(&s->pipe, s->buf + s->len, PIPE_CHUNK);
 }
 
-/* A child is complete only when its entire job is empty. The direct process can
- * exit first while a descendant remains alive and holds capture pipes open.
- * This monitor also owns the start-time deadline, so expiry does not depend on
- * a later Tcl command observing the child. */
-static DWORD WINAPI child_monitor_thread(LPVOID arg) {
+static void stream_take(child_t *c, stream_t *s) {
+    DWORD got = pipe_result(&s->pipe);
+    AcquireSRWLockExclusive(&c->lock);
+    s->len += got;
+    if (s->len > CAPTURE_BYTES) {
+        s->len = CAPTURE_BYTES;
+        s->truncated = 1;
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    stream_read(s);
+}
+
+/* Give the child the next part of its input, and after the last one the end. */
+static void input_write(child_t *c) {
+    size_t left = c->in.len - c->in.sent;
+    if (c->in.pipe.h == NULL) return; /* the child stopped reading */
+    if (left == 0) pipe_close(&c->in.pipe);
+    else pipe_write(&c->in.pipe, c->in.buf + c->in.sent, left < PIPE_CHUNK ? (DWORD)left : PIPE_CHUNK);
+}
+
+/* Supervise one child: take its output, give it its input, keep its deadline,
+ * and notice its end. A child has ended when its whole job is empty. The program
+ * itself can exit first while something that it started works on.
+ *
+ * The thread sleeps until something happens. For the end of the tree it waits
+ * for one process after the other, first the program and then whatever the job
+ * still holds. It does not depend on a Tcl command observing the child, so a
+ * deadline holds while the interpreter does something else. */
+static DWORD WINAPI child_supervisor(LPVOID arg) {
     child_t *c = (child_t *)arg;
-    int direct_done = 0;
-    int query_failed = 0;
-    for (;;) {
-        if (!direct_done) {
-            DWORD wr = WaitForSingleObject((HANDLE)c->proc, 0);
-            if (wr == WAIT_OBJECT_0) {
-                DWORD code = 0;
-                if (GetExitCodeProcess((HANDLE)c->proc, &code)) {
-                    c->exit_code = (long long)(unsigned long long)code;
-                    direct_done = 1;
-                } else {
-                    InterlockedExchange(&c->monitor_failed, 1);
-                    query_failed = 1;
-                }
-            } else if (wr == WAIT_FAILED) {
-                InterlockedExchange(&c->monitor_failed, 1);
-                query_failed = 1;
-                direct_done = 1;
-                InterlockedExchange(&c->killed, 1);
-                if (wj_job_terminate(c->job, 1) != 0) wj_job_close(c->job);
-            }
-        }
+    stream_t *const streams[2] = { &c->out, &c->err };
+    HANDLE member = (HANDLE)c->proc; /* whose end is waited for; NULL: one that we cannot open */
+    int program_ended = 0;
+    for (int k = 0; k < 2; k++) if (!streams[k]->by_line) stream_read(streams[k]);
+    input_write(c);
 
-        unsigned active = 0;
-        const char *ignore = NULL;
-        if (!query_failed && wj_job_active(c->job, &active, &ignore) != 0) {
-            InterlockedExchange(&c->monitor_failed, 1);
-            query_failed = 1;
+    for (int ended = 0; !ended;) {
+        HANDLE waits[4];
+        DWORD n = 0, patience = member != NULL ? INFINITE : 10;
+        if (member != NULL) waits[n++] = member;
+        for (int k = 0; k < 2; k++) {
+            if (!streams[k]->by_line && streams[k]->pipe.busy) waits[n++] = streams[k]->pipe.ov.hEvent;
+        }
+        if (c->in.pipe.busy) waits[n++] = c->in.pipe.ov.hEvent;
+        if (c->deadline != 0) {
+            ULONGLONG now = GetTickCount64(), left = c->deadline > now ? c->deadline - now : 0;
+            if (left < patience) patience = (DWORD)left;
+        }
+        if (n == 0) Sleep(patience);
+        else if (WaitForMultipleObjects(n, waits, FALSE, patience) == WAIT_FAILED) {
+            /* Cannot happen with handles of our own. Do not leave a tree unwatched. */
+            InterlockedExchange(&c->failed, 1);
             InterlockedExchange(&c->killed, 1);
-            if (wj_job_terminate(c->job, 1) != 0) wj_job_close(c->job);
+            wj_job_terminate(c->job, 1);
+            break;
         }
 
-        int io_done = handle_signaled(c->tIn);
-        if (!c->stream && !c->channels && !c->inherit) {
-            io_done = io_done && handle_signaled(c->tOut) && handle_signaled(c->tErr);
+        /* Everything gets its turn each time round, so that a flood on one
+         * stream holds up neither the other one nor the deadline. */
+        for (int k = 0; k < 2; k++) {
+            if (!streams[k]->by_line && pipe_ready(&streams[k]->pipe, 0)) stream_take(c, streams[k]);
         }
-        if (direct_done && io_done && (query_failed || active == 0)) break;
-        ULONGLONG now = GetTickCount64();
-        if (c->deadline != 0 && now >= c->deadline) {
+        if (pipe_ready(&c->in.pipe, 0)) {
+            c->in.sent += pipe_result(&c->in.pipe);
+            input_write(c);
+        }
+        if (member == NULL || WaitForSingleObject(member, 0) == WAIT_OBJECT_0) {
+            if (!program_ended) {
+                DWORD code = 0;
+                if (!GetExitCodeProcess(member, &code)) InterlockedExchange(&c->failed, 1);
+                c->exit_code = (long long)(unsigned long long)code;
+                program_ended = 1;
+                if (c->root_only) wj_job_terminate(c->job, 1);
+            } else if (member != NULL) {
+                CloseHandle(member);
+            }
+            void *next = NULL;
+            ended = wj_job_member(c->job, &next) == 0;
+            member = (HANDLE)next;
+        }
+        if (!ended && c->deadline != 0 && GetTickCount64() >= c->deadline) {
             InterlockedExchange(&c->timeout, 1);
             InterlockedExchange(&c->killed, 1);
-            if (wj_job_terminate(c->job, 1) != 0) {
-                InterlockedExchange(&c->monitor_failed, 1);
-                query_failed = 1;
-                wj_job_close(c->job); /* KILL_ON_JOB_CLOSE fallback */
-            }
             c->deadline = 0;
+            wj_job_terminate(c->job, 1);
         }
-        Sleep(5);
     }
+
+    for (int k = 0; k < 2; k++) {
+        if (streams[k]->by_line) continue;
+        for (int i = 0; i < LAST_CHUNKS && pipe_ready(&streams[k]->pipe, LAST_WAIT); i++) stream_take(c, streams[k]);
+        pipe_close(&streams[k]->pipe);
+    }
+    pipe_close(&c->in.pipe);
     SetEvent(c->doneEv);
     if (c->notification != NULL) {
         Tcl_ThreadQueueEvent(c->owner, &c->notification->header, TCL_QUEUE_TAIL);
@@ -783,18 +793,83 @@ static DWORD WINAPI child_monitor_thread(LPVOID arg) {
     return 0;
 }
 
-static child_t *child_launch(proc_ctx *ctx, run_opts *o, int cargc, const char **cargv,
-                             int track, int stream, const char **err, const char **code) {
-    char *exe = resolve_exe(cargv[0]);
-    if (exe == NULL) { *err = "command not found on PATH"; *code = "notfound"; return NULL; }
+/* The job for one command, with its caps, and the list of jobs its processes are
+ * born into. The root comes first, then the narrower per-command job: the
+ * required nesting order. The root lets nothing leave, ever. So a child that may
+ * let something leave is in its own job only, which ends with us just the same. */
+static wj_job *command_job(proc_ctx *ctx, run_opts *o, void *list[2], int *count, const char **err) {
+    wj_job *job = wj_job_new(err);
+    if (job == NULL) return NULL;
+    if (wj_job_set_limits(job, o->mem, o->cpu_100ns, err) != 0 ||
+        (o->breakaway && wj_job_allow_breakaway(job, err) != 0)) {
+        wj_job_free(job);
+        return NULL;
+    }
+    *count = 0;
+    if (!o->breakaway) list[(*count)++] = wj_job_handle(ctx->root);
+    list[(*count)++] = wj_job_handle(job);
+    return job;
+}
 
+/* A private copy of -stdin for the supervisor. The byte rule (machteld.h): a
+ * byte array is written exactly, any other value as UTF-8. */
+static int input_copy(child_t *c, Tcl_Obj *value) {
+    Tcl_Size n = 0;
+    Tcl_DString scratch;
+    const unsigned char *bytes = Machteld_ValueBytes(value, &n, &scratch);
+    c->in.buf = (char *)malloc((size_t)n + 1);
+    if (c->in.buf != NULL) memcpy(c->in.buf, bytes, (size_t)n);
+    c->in.len = (size_t)n;
+    Tcl_DStringFree(&scratch);
+    return c->in.buf != NULL;
+}
+
+/* Release a child of which nothing runs any more. */
+static void child_discard(child_t *c) {
+    pipe_close(&c->in.pipe);
+    pipe_close(&c->out.pipe);
+    pipe_close(&c->err.pipe);
+    for (int k = 0; k < 3; k++) if (c->chan[k] != NULL) CloseHandle(c->chan[k]);
+    if (c->doneEv != NULL) CloseHandle(c->doneEv);
+    wj_proc_close(c->proc);
+    wj_job_free(c->job);
+    free(c->in.buf);
+    free(c->out.buf);
+    free(c->err.buf);
+    free(c);
+}
+
+/* The number of the `scope` whose body runs now, 0 when none does. The Tcl part
+ * keeps track of it (tcl/machteld.tcl); an interpreter without that has none. */
+static Tcl_WideInt running_scope(Tcl_Interp *interp) {
+    Tcl_WideInt number = 0;
+    Tcl_InterpState state = Tcl_SaveInterpState(interp, TCL_OK);
+    if (Tcl_EvalEx(interp, "::machteld::ScopeCurrent", -1, 0) != TCL_OK ||
+        Tcl_GetWideIntFromObj(NULL, Tcl_GetObjResult(interp), &number) != TCL_OK) number = 0;
+    (void)Tcl_RestoreInterpState(interp, state);
+    return number;
+}
+
+/* Launch cargv born-in-job. On success returns the child, supervised and not yet
+ * reaped; on failure returns NULL with the error in the interpreter: `notfound`
+ * when there is no such program, `launch` for what comes after. `track`
+ * registers it under a token; otherwise it is a transient run. A stream with a
+ * callback (run -onout/-onerr) is left to the caller. */
+static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx, run_opts *o,
+                             int cargc, const char **cargv, int track) {
+    const char *reason = "out of memory", **err = &reason;
+    char *exe = wj_find_program(cargv[0], o->dir, o->env_block);
+    if (exe == NULL) { no_program(interp, dom, cargv[0]); return NULL; }
+
+    HANDLE theirs[3] = { NULL, NULL, NULL }, nul = NULL; /* the child's ends: ours to close after the launch */
+    wj_stdio io = { NULL, NULL, NULL };
+    const char **argv = NULL;
     child_t *c = (child_t *)calloc(1, sizeof(*c));
-    if (c == NULL) { free(exe); *err = "out of memory"; return NULL; }
-    HANDLE outW = NULL, errW = NULL, nul = NULL, stdinR = NULL, stdinW = NULL;
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = NULL;
-    sa.bInheritHandle = FALSE;
+    if (c == NULL) goto fail;
+    InitializeSRWLock(&c->lock);
+    c->root_only = o->root_only;
+    c->channels = o->channels;
+    c->window = o->window;
 
     /* INHERIT MODE: the child gets OUR stdio, so it writes to the terminal the
      * user is looking at -- colours, progress bars, a pager, Ctrl-C. Nothing is
@@ -810,115 +885,60 @@ static child_t *child_launch(proc_ctx *ctx, run_opts *o, int cargc, const char *
      * NULL handle cannot be duplicated, so each stream falls back to NUL
      * independently rather than the whole launch failing. */
     if (o->inherit) {
-        HANDLE si = GetStdHandle(STD_INPUT_HANDLE);
-        HANDLE so = GetStdHandle(STD_OUTPUT_HANDLE);
-        HANDLE se = GetStdHandle(STD_ERROR_HANDLE);
-        if (si == INVALID_HANDLE_VALUE) si = NULL;
-        if (so == INVALID_HANDLE_VALUE) so = NULL;
-        if (se == INVALID_HANDLE_VALUE) se = NULL;
-        if (si == NULL || so == NULL || se == NULL) {
-            nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-            if (nul == INVALID_HANDLE_VALUE) { nul = NULL; *err = "open NUL failed"; goto fail; }
-        }
-        c->inherit_in  = (si != NULL) ? si : nul;
-        c->inherit_out = (so != NULL) ? so : nul;
-        c->inherit_err = (se != NULL) ? se : nul;
-    } else {
-        if (!CreatePipe(&c->outR, &outW, &sa, 0) || !CreatePipe(&c->errR, &errW, &sa, 0)) {
-            *err = "CreatePipe failed";
+        io = (wj_stdio){ GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE),
+                         GetStdHandle(STD_ERROR_HANDLE) };
+    } else if (o->channels) {
+        /* Tcl reads and writes these itself, and wants ordinary pipes. */
+        if (!CreatePipe(&theirs[0], &c->chan[0], NULL, 0) || !CreatePipe(&c->chan[1], &theirs[1], NULL, 0) ||
+            !CreatePipe(&c->chan[2], &theirs[2], NULL, 0)) {
+            reason = "cannot create the pipes to the child";
             goto fail;
         }
-        if (o->stdin_obj != NULL || o->channels) {
-            if (!CreatePipe(&stdinR, &stdinW, &sa, 0)) { *err = "CreatePipe(stdin) failed"; goto fail; }
-        } else {
-            nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              NULL, OPEN_EXISTING, 0, NULL);
-            if (nul == INVALID_HANDLE_VALUE) { nul = NULL; *err = "open NUL failed"; goto fail; }
-        }
-    }
-
-    c->job = wj_job_new(1, err);
-    if (c->job == NULL) goto fail;
-    if (o->mem || o->cpu_100ns) {
-        wj_limits lim = { 0 };
-        lim.process_memory_bytes = o->mem;
-        lim.process_cpu_100ns = o->cpu_100ns;
-        if (wj_job_set_limits(c->job, &lim, err) != 0) goto fail;
-    }
-
-    /* Root first, then the narrower per-command job, is the required nesting
-     * order for PROC_THREAD_ATTRIBUTE_JOB_LIST. */
-    void *jobh[2];
-    jobh[0] = wj_job_handle(ctx->root);
-    jobh[1] = wj_job_handle(c->job);
-    int njobs = 2;
-    wj_stdio io;
-    if (o->inherit) {
-        io = (wj_stdio){ c->inherit_in, c->inherit_out, c->inherit_err };
     } else {
-        io = (wj_stdio){ (o->stdin_obj != NULL || o->channels) ? stdinR : nul, outW, errW };
-    }
-    c->inherit = o->inherit;
-    c->channels = o->channels;
-    c->stream = stream;
-    const int owns_argv = o->arg0 != NULL;
-    const char **largv = argv_with_arg0(o, cargc, cargv, err);
-    if (largv == NULL) goto fail;
-    wj_launch_mode mode = o->no_console ? WJ_NO_CONSOLE : WJ_SUPERVISED;
-    c->window = o->window;
-    int lrc = wj_launch(exe, cargc, largv, o->dir, jobh, njobs, &io,
-                        mode, o->window, o->env_block, &c->pid, &c->proc, err);
-    if (owns_argv) free((void *)largv);
-    if (lrc != 0) goto fail;
-    if (o->timeout_ms >= 0) c->deadline = GetTickCount64() + (ULONGLONG)o->timeout_ms;
-
-    if (outW) { CloseHandle(outW); outW = NULL; }
-    if (errW) { CloseHandle(errW); errW = NULL; }
-    if (nul) { CloseHandle(nul); nul = NULL; }
-    if (stdinR) { CloseHandle(stdinR); stdinR = NULL; }
-
-    /* Start output drains before feeding stdin. A child that writes enough
-     * output before reading its input would otherwise deadlock two full pipes. */
-    if (!o->channels && !o->inherit) {
-        size_t cap = 1u << 20;
-        c->ro.read = c->outR; c->ro.cap = cap; c->ro.buf = (char *)malloc(cap);
-        c->re.read = c->errR; c->re.cap = cap; c->re.buf = (char *)malloc(cap);
-        if (c->ro.buf == NULL || c->re.buf == NULL) { *err = "out of memory"; goto fail; }
-        if (!stream) {
-            c->tOut = CreateThread(NULL, 0, reader_thread, &c->ro, 0, NULL);
-            if (c->tOut == NULL) { *err = "cannot start stdout reader thread"; goto fail; }
-            c->tErr = CreateThread(NULL, 0, reader_thread, &c->re, 0, NULL);
-            if (c->tErr == NULL) { *err = "cannot start stderr reader thread"; goto fail; }
+        stream_t *const streams[2] = { &c->out, &c->err };
+        for (int k = 0; k < 2; k++) {
+            streams[k]->by_line = (k == 0 ? o->onout : o->onerr) != NULL;
+            streams[k]->buf = (char *)malloc((streams[k]->by_line ? 0 : CAPTURE_BYTES) + PIPE_CHUNK);
+            if (streams[k]->buf == NULL) goto fail;
+        }
+        if (o->stdin_obj != NULL && !input_copy(c, o->stdin_obj)) goto fail;
+        if (!pipe_open(&c->out.pipe, &theirs[1], 1) || !pipe_open(&c->err.pipe, &theirs[2], 1) ||
+            (o->stdin_obj != NULL && !pipe_open(&c->in.pipe, &theirs[0], 0))) {
+            reason = "cannot create the pipes to the child";
+            goto fail;
         }
     }
-
-    if (o->channels) {
-        c->inW = stdinW; stdinW = NULL;
-    } else if (o->stdin_obj != NULL) {
-        /* The byte rule (machteld.h): a byte array is written exactly, any
-         * other value as UTF-8. Converted here, where the writer's private
-         * copy is made, so the encoded bytes have one owner and one lifetime. */
-        Tcl_Size n = 0;
-        Tcl_DString ds;
-        const unsigned char *bytes = Machteld_ValueBytes(o->stdin_obj, &n, &ds);
-        if (n > 0) {
-            c->wi.buf = (char *)malloc((size_t)n);
-            if (c->wi.buf == NULL) { Tcl_DStringFree(&ds); *err = "out of memory"; goto fail; }
-            memcpy(c->wi.buf, bytes, (size_t)n);
-            c->wi.len = (size_t)n;
-            Tcl_DStringFree(&ds);
-            c->wi.write = stdinW; stdinW = NULL;
-            c->tIn = CreateThread(NULL, 0, writer_thread, &c->wi, 0, NULL);
-            if (c->tIn == NULL) { *err = "cannot start stdin writer thread"; goto fail; }
-        } else {
-            Tcl_DStringFree(&ds);
-            CloseHandle(stdinW); stdinW = NULL;
+    if (!o->inherit) io = (wj_stdio){ theirs[0], theirs[1], theirs[2] };
+    void **const ends[3] = { &io.in, &io.out, &io.err };
+    for (int k = 0; k < 3; k++) {
+        if (*ends[k] != NULL && *ends[k] != INVALID_HANDLE_VALUE) continue;
+        if (nul == NULL) {
+            nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+            if (nul == INVALID_HANDLE_VALUE) { nul = NULL; reason = "cannot open NUL"; goto fail; }
         }
+        *ends[k] = nul;
     }
 
     c->doneEv = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (c->doneEv == NULL) { *err = "cannot create child completion event"; goto fail; }
+    if (c->doneEv == NULL) goto fail;
+    void *jobs[2];
+    if (o->private_desktop && ctx->desktop == NULL && (ctx->desktop = wj_desktop_new(err)) == NULL) goto fail;
+    c->desktop = o->private_desktop ? ctx->desktop : NULL;
+    /* A console program away from the screen has no business with our console
+     * either, unless it is to use our standard streams. */
+    wj_start start = { .exe = exe, .argc = cargc, .dir = o->dir, .env = o->env_block, .jobs = jobs,
+                       .io = &io, .window = o->window, .desktop = c->desktop,
+                       .console = o->no_console ? WJ_CONSOLE_NONE
+                                  : c->desktop != NULL && !o->inherit ? WJ_CONSOLE_OWN : WJ_CONSOLE_SHARED };
+    c->job = command_job(ctx, o, jobs, &start.njobs, err);
+    if (c->job == NULL) goto fail;
+    argv = argv_with_arg0(o, cargc, cargv, err);
+    if (argv == NULL) goto fail;
+    start.argv = argv;
+    if (wj_launch(&start, &c->pid, &c->proc, err) != 0) goto fail;
+    if (o->timeout_ms >= 0) c->deadline = GetTickCount64() + (ULONGLONG)o->timeout_ms;
+
     if (o->onexit != NULL) {
         c->owner = Tcl_GetCurrentThread();
         c->interp = ctx->interp;
@@ -928,51 +948,40 @@ static child_t *child_launch(proc_ctx *ctx, run_opts *o, int cargc, const char *
         c->notification->header.proc = child_completed;
         c->notification->child = c;
     }
-    c->monitor = CreateThread(NULL, 0, child_monitor_thread, c, 0, NULL);
-    if (c->monitor == NULL) { *err = "cannot start child monitor thread"; goto fail; }
-
-    free(exe);
+    c->supervisor = CreateThread(NULL, 0, child_supervisor, c, 0, NULL);
+    if (c->supervisor == NULL) {
+        reason = "cannot start the thread that supervises the child";
+        if (c->notification != NULL) Tcl_Free(c->notification);
+        if (c->onexit != NULL) Tcl_DecrRefCount(c->onexit);
+        wj_job_terminate(c->job, 1);
+        goto fail;
+    }
+    /* No failure path follows: the supervisor uses c from here on. */
     if (track) {
-        snprintf(c->token, sizeof c->token, "child#%d", ++ctx->counter);
+        snprintf(c->token, sizeof c->token, "child#%lld", next_token());
+        c->scope = running_scope(interp);
         c->next = ctx->children;
         ctx->children = c;
     }
-    return c;
+    goto done;
 
 fail:
-    /* No failure path follows a successful CreateThread for the monitor. */
-    if (c->notification != NULL) Tcl_Free(c->notification);
-    if (c->onexit != NULL) Tcl_DecrRefCount(c->onexit);
-    if (c->proc && c->job) (void)wj_job_terminate(c->job, 1);
-    if (outW) CloseHandle(outW);
-    if (errW) CloseHandle(errW);
-    if (nul) CloseHandle(nul);
-    if (stdinR) CloseHandle(stdinR);
-    if (stdinW) CloseHandle(stdinW);
-    if (c->inW) CloseHandle(c->inW);
-    if (c->wi.write && c->tIn == NULL) { CloseHandle(c->wi.write); c->wi.write = NULL; }
-    if (c->tIn) { WaitForSingleObject(c->tIn, INFINITE); CloseHandle(c->tIn); }
-    if (c->tOut) { WaitForSingleObject(c->tOut, INFINITE); CloseHandle(c->tOut); }
-    if (c->tErr) { WaitForSingleObject(c->tErr, INFINITE); CloseHandle(c->tErr); }
-    if (c->monitor) { WaitForSingleObject(c->monitor, INFINITE); CloseHandle(c->monitor); }
-    if (c->proc) wj_proc_close(c->proc);
-    if (c->doneEv) CloseHandle(c->doneEv);
-    if (c->outR) CloseHandle(c->outR);
-    if (c->errR) CloseHandle(c->errR);
-    if (c->job) wj_job_free(c->job);
-    free(c->wi.buf);
-    free(c->ro.buf);
-    free(c->re.buf);
+    mt_error(interp, dom, "launch", reason);
+    if (c != NULL) child_discard(c);
+    c = NULL;
+done:
+    for (int k = 0; k < 3; k++) if (theirs[k] != NULL) CloseHandle(theirs[k]);
+    if (nul != NULL) CloseHandle(nul);
+    if (argv != cargv) free((void *)argv);
     free(exe);
-    free(c);
-    return NULL;
+    return c;
 }
 
 /* Hand a child's pipes to Tcl as channels, and record their NAMES.
  *
  * THE DOUBLE-CLOSE THIS AVOIDS: Tcl_MakeFileChannel takes ownership of the OS
- * handle, so closing the channel closes the handle. child_reap closes outR/errR
- * unconditionally, and wj teardown would close them again -- on Windows a
+ * handle, so closing the channel closes the handle. child_discard would
+ * close it again -- on Windows a
  * double CloseHandle is not an error you catch, it is a process that stops. So
  * the handles are nulled here the moment Tcl owns them, and every later cleanup
  * path skips what it no longer holds.
@@ -990,28 +999,28 @@ static void child_channel_track(child_t *c, int index, Tcl_Channel channel) {
 }
 
 static int child_channels(Tcl_Interp *interp, child_t *c) {
-    Tcl_Channel ci = Tcl_MakeFileChannel((void *)c->inW,  TCL_WRITABLE);
+    Tcl_Channel ci = Tcl_MakeFileChannel((void *)c->chan[0], TCL_WRITABLE);
     if (ci == NULL) return -1;
-    c->inW = NULL;
+    c->chan[0] = NULL;
     Tcl_RegisterChannel(interp, ci);
     child_channel_track(c, 0, ci);
     snprintf(c->chIn, sizeof c->chIn, "%s", Tcl_GetChannelName(ci));
 
-    Tcl_Channel co = Tcl_MakeFileChannel((void *)c->outR, TCL_READABLE);
+    Tcl_Channel co = Tcl_MakeFileChannel((void *)c->chan[1], TCL_READABLE);
     if (co == NULL) { Tcl_UnregisterChannel(interp, ci); c->chIn[0] = '\0'; return -1; }
-    c->outR = NULL;
+    c->chan[1] = NULL;
     Tcl_RegisterChannel(interp, co);
     child_channel_track(c, 1, co);
     snprintf(c->chOut, sizeof c->chOut, "%s", Tcl_GetChannelName(co));
 
-    Tcl_Channel ce = Tcl_MakeFileChannel((void *)c->errR, TCL_READABLE);
+    Tcl_Channel ce = Tcl_MakeFileChannel((void *)c->chan[2], TCL_READABLE);
     if (ce == NULL) {
         Tcl_UnregisterChannel(interp, ci);
         Tcl_UnregisterChannel(interp, co);
         c->chIn[0] = c->chOut[0] = '\0';
         return -1;
     }
-    c->errR = NULL;
+    c->chan[2] = NULL;
     Tcl_RegisterChannel(interp, ce);
     child_channel_track(c, 2, ce);
     snprintf(c->chErr, sizeof c->chErr, "%s", Tcl_GetChannelName(ce));
@@ -1043,35 +1052,28 @@ static void child_channels_free(Tcl_Interp *interp, child_t *c) {
     c->chIn[0] = c->chOut[0] = c->chErr[0] = '\0';
 }
 
-/* Wait for whole-job completion, then join and close all owned I/O. */
+/* Wait for the end of the whole tree, and for the supervisor, which then leaves
+ * the child to us. 0: it has ended. 1: not yet. -1: the supervision failed; *err
+ * says how, now and whenever it is asked again. */
 static int child_reap(child_t *c, unsigned wait_ms, const char **err) {
     if (c->reaped) { *err = c->reap_error; return c->reap_error ? -1 : 0; }
     DWORD w = WaitForSingleObject(c->doneEv, wait_ms);
     if (w == WAIT_TIMEOUT) return 1;
-    if (w != WAIT_OBJECT_0) { *err = "waiting for child completion failed"; return -1; }
-    HANDLE threads[4] = { c->monitor, c->tIn, c->tOut, c->tErr };
-    int join_failed = 0;
-    for (int i = 0; i < 4; i++) {
-        if (threads[i] == NULL) continue;
-        if (WaitForSingleObject(threads[i], INFINITE) != WAIT_OBJECT_0) {
-            join_failed = 1;
-        }
-        CloseHandle(threads[i]);
+    if (w != WAIT_OBJECT_0 || WaitForSingleObject(c->supervisor, INFINITE) != WAIT_OBJECT_0) {
+        *err = "waiting for the child failed";
+        return -1;
     }
-    c->monitor = c->tIn = c->tOut = c->tErr = NULL;
-    const char *io_error = NULL;
-    if (join_failed) io_error = "joining child I/O thread failed";
-    else if (c->monitor_failed) io_error = "child monitor failed";
-    else if (c->ro.error || c->re.error) io_error = "reading child output failed";
-    else if (c->wi.error && !c->killed) io_error = "writing child input failed";
-    if (c->proc) { wj_proc_close(c->proc); c->proc = NULL; }
-    if (c->outR) { CloseHandle(c->outR); c->outR = NULL; }
-    if (c->errR) { CloseHandle(c->errR); c->errR = NULL; }
-    if (c->doneEv) { CloseHandle(c->doneEv); c->doneEv = NULL; }
+    CloseHandle(c->supervisor);
+    c->supervisor = NULL;
+    wj_proc_close(c->proc);
+    c->proc = NULL;
     c->reaped = 1;
-    c->reap_error = io_error;
-    if (io_error != NULL) { *err = io_error; return -1; }
-    return 0;
+    /* A child need not read its input to the end, or at all: that is no error. */
+    if (c->failed) c->reap_error = "the supervision of the child failed";
+    else if (c->out.pipe.error || c->err.pipe.error) c->reap_error = "reading the output of the child failed";
+    else if (c->in.pipe.error && !c->killed) c->reap_error = "writing the input of the child failed";
+    *err = c->reap_error;
+    return c->reap_error ? -1 : 0;
 }
 
 /* The one result shape, shared by `run` and `child wait`. `alive` says the child
@@ -1087,16 +1089,20 @@ static Tcl_Obj *child_dict_ex(Tcl_Interp *interp, child_t *c, int alive) {
     const char *st = alive ? "running"
                    : c->timeout ? "timeout" : c->killed ? "killed" : (c->exit_code == 0 ? "ok" : "error");
     Tcl_DictObjPut(interp, d, Tcl_NewStringObj("status", -1), Tcl_NewStringObj(st, -1));
-    Tcl_DictObjPut(interp, d, Tcl_NewStringObj("out", -1),
-                   Tcl_NewByteArrayObj((const unsigned char *)(c->ro.buf ? c->ro.buf : ""),
-                                       (Tcl_Size)c->ro.len));
-    Tcl_DictObjPut(interp, d, Tcl_NewStringObj("err", -1),
-                   Tcl_NewByteArrayObj((const unsigned char *)(c->re.buf ? c->re.buf : ""),
-                                       (Tcl_Size)c->re.len));
-    Tcl_DictObjPut(interp, d, Tcl_NewStringObj("pid", -1), Tcl_NewIntObj(c->pid));
     Tcl_Obj *trunc = Tcl_NewListObj(0, NULL);
-    if (c->ro.truncated) Tcl_ListObjAppendElement(interp, trunc, Tcl_NewStringObj("out", -1));
-    if (c->re.truncated) Tcl_ListObjAppendElement(interp, trunc, Tcl_NewStringObj("err", -1));
+    const stream_t *const streams[2] = { &c->out, &c->err };
+    for (int k = 0; k < 2; k++) {
+        const char *name = k == 0 ? "out" : "err";
+        /* While the child runs, the supervisor adds to these. */
+        AcquireSRWLockShared(&c->lock);
+        Tcl_Size kept = (Tcl_Size)streams[k]->len;
+        int cut = streams[k]->truncated;
+        ReleaseSRWLockShared(&c->lock);
+        Tcl_DictObjPut(interp, d, Tcl_NewStringObj(name, -1),
+                       Tcl_NewByteArrayObj((const unsigned char *)(kept > 0 ? streams[k]->buf : ""), kept));
+        if (cut) Tcl_ListObjAppendElement(interp, trunc, Tcl_NewStringObj(name, -1));
+    }
+    Tcl_DictObjPut(interp, d, Tcl_NewStringObj("pid", -1), Tcl_NewIntObj(c->pid));
     Tcl_DictObjPut(interp, d, Tcl_NewStringObj("truncated", -1), trunc);
     return d;
 }
@@ -1151,67 +1157,33 @@ static void child_free(child_t *c) {
         }
     }
     if (!c->reaped) {
-        if (c->job && wj_job_terminate(c->job, 1) != 0) wj_job_close(c->job);
-        const char *e = NULL;
-        if (child_reap(c, WJ_INFINITE, &e) != 0 && !c->reaped) {
-            /* A live monitor or I/O thread still owns c. Leak on this exceptional
-             * cleanup path rather than freeing memory another thread may touch. */
-            return;
-        }
+        const char *ignored = NULL;
+        wj_job_terminate(c->job, 1);
+        (void)child_reap(c, 10000, &ignored);
+        /* A process that Windows cannot end, one stuck in a driver perhaps, must
+         * not keep us here for good. Its supervisor still uses c: leave both. */
+        if (!c->reaped) return;
     }
-    /* After the monitor joins it can no longer queue a notification. */
+    /* After the supervisor joins it can no longer queue a notification. */
     if (c->onexit != NULL) {
         Tcl_DeleteEvents(match_child_event, c);
         Tcl_DecrRefCount(c->onexit);
     }
-    free(c->ro.buf);
-    free(c->re.buf);
-    free(c->wi.buf);
-    /* Still ours only when channel setup failed before Tcl took the handle. */
-    if (c->inW) CloseHandle(c->inW);
-    if (c->doneEv) CloseHandle(c->doneEv);
-    if (c->job) wj_job_free(c->job);
-    free(c);
+    child_discard(c);
 }
-
-/* Build the command argv (UTF-8) from objv[cmd_index..objc). Caller frees. */
-static const char **build_argv(Tcl_Interp *interp, const char *dom, int objc,
-                               Tcl_Obj *const objv[], int cmd_index, int *cargc) {
-    int n = objc - cmd_index;
-    if (n <= 0) return NULL;
-    const char **cargv = (const char **)calloc((size_t)n, sizeof(char *));
-    if (cargv == NULL) {
-        mt_error(interp, dom, "oserror", "out of memory");
-        return NULL;
-    }
-    for (int k = 0; k < n; k++) {
-        Tcl_Size len = 0;
-        cargv[k] = obj_no_nul(objv[cmd_index + k], &len);
-        if (cargv[k] == NULL) {
-            free(cargv);
-            mt_error(interp, dom, "badvalue", "command arguments may not contain NUL");
-            return NULL;
-        }
-    }
-    *cargc = n;
-    return cargv;
-}
-
 /* ---- live line streaming (run -onout / -onerr) ------------------------- *
  *
- * When a callback is supplied, run does NOT drain the pipe on a reader thread;
- * it pumps both pipes on the interpreter's own thread and evaluates the callback
- * per line -- so the Tcl callback is called from the interp's thread, never a
- * worker (no cross-thread interp access). A pipe with no callback is buffered
- * into its reader_t exactly as the thread would have. */
+ * A stream with a callback is not for the supervisor: run reads it on the
+ * interpreter's own thread and evaluates the callback per line -- so the Tcl
+ * callback is called from the interp's thread, never a worker (no cross-thread
+ * interp access). The thread sleeps until a pipe has something or the tree has
+ * ended; a child writes as fast as its lines are consumed. */
 
 typedef struct {
-    HANDLE    h;        /* pipe read end (borrowed) */
-    Tcl_Obj  *cb;       /* callback prefix; NULL => buffer into rd instead */
-    reader_t *rd;       /* capture buffer, used when cb == NULL */
-    char     *line;     /* partial-line accumulator (cb != NULL) */
+    stream_t *stream;
+    Tcl_Obj  *callback; /* prefix; NULL: the supervisor captures this stream */
+    char     *line;     /* a line whose end has not come yet */
     size_t    len, cap;
-    int       eof;
 } pump_t;
 
 /* Byte bound before UTF-8 decoding or callback allocation. LF is the record
@@ -1219,151 +1191,120 @@ typedef struct {
  * sync with run's explicit manifest limits and boundary regressions. */
 #define RUN_LINE_BYTES (16u * 1024u * 1024u)
 
-static int valid_utf8(const unsigned char *s, size_t n) {
-    size_t i = 0;
-    while (i < n) {
-        unsigned c = s[i++];
-        if (c < 0x80) continue;
-        unsigned need, min, value;
-        if (c >= 0xC2 && c <= 0xDF) { need = 1; min = 0x80; value = c & 0x1F; }
-        else if (c >= 0xE0 && c <= 0xEF) { need = 2; min = 0x800; value = c & 0x0F; }
-        else if (c >= 0xF0 && c <= 0xF4) { need = 3; min = 0x10000; value = c & 0x07; }
-        else return 0;
-        if (n - i < need) return 0;
-        for (unsigned k = 0; k < need; k++) {
-            unsigned d = s[i++];
-            if ((d & 0xC0) != 0x80) return 0;
-            value = (value << 6) | (d & 0x3F);
+/* Evaluate `callback line` at global scope: the line is one appended argument,
+ * without its newline or a carriage return before it. */
+static int pump_emit(Tcl_Interp *interp, pump_t *p, const char *line, size_t len) {
+    if (len > 0 && line[len - 1] == '\r') len--;
+    Tcl_Obj *text;
+    size_t plain = 0;
+    while (plain < len && line[plain] > 0) plain++;
+    if (plain == len) {
+        text = Tcl_NewStringObj(line, (Tcl_Size)len); /* ASCII needs no decoding */
+    } else {
+        Tcl_DString decoded;
+        Tcl_Encoding utf8 = Tcl_GetEncoding(NULL, "utf-8");
+        int bad = Tcl_ExternalToUtfDStringEx(NULL, utf8, line, (Tcl_Size)len, TCL_ENCODING_PROFILE_STRICT,
+                                             &decoded, NULL) != TCL_OK;
+        Tcl_FreeEncoding(utf8);
+        if (bad) {
+            Tcl_DStringFree(&decoded);
+            return mt_error(interp, "RUN", "badvalue",
+                            "a line of output is not valid UTF-8; for bytes, use captured output or child start -channels");
         }
-        if (value < min || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) return 0;
+        text = Tcl_DStringToObj(&decoded);
     }
-    return 1;
-}
-
-/* Evaluate `cb line` at global scope (the line is one appended argument, no
- * trailing newline). Returns TCL_OK or the callback's error code. */
-static int pump_emit(Tcl_Interp *interp, Tcl_Obj *cb, const char *line, size_t len) {
-    if (!valid_utf8((const unsigned char *)line, len)) {
-        return mt_error(interp, "RUN", "badvalue",
-                        "callback output is not valid UTF-8; use captured bytearrays or child -channels for bytes");
-    }
-    Tcl_Obj *cmd = Tcl_DuplicateObj(cb);
-    Tcl_IncrRefCount(cmd);
-    int rc = Tcl_ListObjAppendElement(interp, cmd, Tcl_NewStringObj(line, (Tcl_Size)len));
-    if (rc == TCL_OK) rc = Tcl_EvalObjEx(interp, cmd, TCL_EVAL_GLOBAL);
-    Tcl_DecrRefCount(cmd);
+    Tcl_Obj *command = Tcl_DuplicateObj(p->callback);
+    Tcl_IncrRefCount(command);
+    int rc = Tcl_ListObjAppendElement(interp, command, text);
+    if (rc == TCL_OK) rc = Tcl_EvalObjEx(interp, command, TCL_EVAL_GLOBAL);
+    else Tcl_BounceRefCount(text);
+    Tcl_DecrRefCount(command);
     return rc;
 }
 
-/* Append n bytes to a callback pump's line accumulator, emitting each complete
- * line (split on \n; a trailing \r is dropped). Returns TCL_OK or a cb error. */
+/* Keep the start of a line until its end arrives. */
+static int pump_keep(Tcl_Interp *interp, pump_t *p, const char *data, size_t n) {
+    if (n > RUN_LINE_BYTES - p->len) {
+        return mt_error(interp, "RUN", "limit",
+                        "a line of output exceeds 16777216 bytes; use child start -channels for other records than lines");
+    }
+    if (p->len + n > p->cap) {
+        size_t cap = p->cap ? p->cap : PIPE_CHUNK;
+        while (cap < p->len + n) cap *= 2;
+        char *line = (char *)realloc(p->line, cap);
+        if (line == NULL) return mt_error(interp, "RUN", "oserror", "out of memory for a line of output");
+        p->line = line;
+        p->cap = cap;
+    }
+    memcpy(p->line + p->len, data, n);
+    p->len += n;
+    return TCL_OK;
+}
+
+/* Hand on the lines that end in these bytes. Returns TCL_OK or a callback's code. */
 static int pump_feed(Tcl_Interp *interp, pump_t *p, const char *data, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        char ch = data[i];
-        if (ch == '\n') {
-            size_t l = p->len;
-            if (l > 0 && p->line[l - 1] == '\r') l--;
-            int rc = pump_emit(interp, p->cb, p->line ? p->line : "", l);
-            p->len = 0;
-            if (rc != TCL_OK) return rc;
-        } else {
-            if (p->len >= RUN_LINE_BYTES) {
-                return mt_error(interp, "RUN", "limit",
-                                "callback line exceeds 16777216 bytes; use child -channels for custom framing");
-            }
-            if (p->len + 1 > p->cap) {
-                size_t cap = p->cap ? p->cap * 2 : 256;
-                if (cap > RUN_LINE_BYTES) cap = RUN_LINE_BYTES;
-                char *line = (char *)realloc(p->line, cap);
-                if (line == NULL) {
-                    return mt_error(interp, "RUN", "oserror", "out of memory while buffering callback line");
-                }
-                p->line = line;
-                p->cap = cap;
-            }
-            p->line[p->len++] = ch;
-        }
-    }
-    return TCL_OK;
-}
-
-/* Read whatever is available on p->h once. Sets *progressed if bytes moved and
- * p->eof at end of pipe. Returns TCL_OK or a callback error. */
-static int pump_once(Tcl_Interp *interp, pump_t *p, int *progressed) {
-    if (p->eof) return TCL_OK;
-    DWORD avail = 0;
-    if (!PeekNamedPipe(p->h, NULL, 0, NULL, &avail, NULL)) { p->eof = 1; return TCL_OK; }
-    if (avail == 0) return TCL_OK;
-    char tmp[8192];
-    DWORD want = avail < sizeof(tmp) ? avail : (DWORD)sizeof(tmp);
-    DWORD got = 0;
-    if (!ReadFile(p->h, tmp, want, &got, NULL) || got == 0) { p->eof = 1; return TCL_OK; }
-    *progressed = 1;
-    if (p->cb) return pump_feed(interp, p, tmp, (size_t)got);
-    reader_t *r = p->rd; /* no callback: buffer like reader_thread, with truncation */
-    if (r->len < r->cap) {
-        size_t space = r->cap - r->len;
-        size_t take = ((size_t)got < space) ? (size_t)got : space;
-        memcpy(r->buf + r->len, tmp, take);
-        r->len += take;
-        if (take < (size_t)got) r->truncated = 1;
-    } else {
-        r->truncated = 1;
-    }
-    return TCL_OK;
-}
-
-/* Emit a callback pump's trailing partial line (output with no final newline). */
-static int pump_flush(Tcl_Interp *interp, pump_t *p) {
-    if (p->cb && p->len > 0) {
-        size_t l = p->len;
-        if (p->line[l - 1] == '\r') l--;
-        int rc = pump_emit(interp, p->cb, p->line, l);
-        p->len = 0;
-        return rc;
-    }
-    return TCL_OK;
-}
-
-/* Pump the child's stdout/stderr on THIS (interp) thread until it exits,
- * streaming lines to -onout/-onerr and/or buffering, honoring -timeout
- * (tree-kill). Sets c->exit_code/killed/timeout and reaps. Returns TCL_OK, or a
- * callback's error code (the child is tree-killed first). */
-static int child_pump(Tcl_Interp *interp, child_t *c, run_opts *o) {
-    pump_t po = { c->outR, o->onout, &c->ro, NULL, 0, 0, 0 };
-    pump_t pe = { c->errR, o->onerr, &c->re, NULL, 0, 0, 0 };
     int rc = TCL_OK;
+    while (rc == TCL_OK && n > 0) {
+        const char *newline = (const char *)memchr(data, '\n', n);
+        size_t part = newline != NULL ? (size_t)(newline - data) : n;
+        if (newline != NULL && p->len == 0) {
+            rc = pump_emit(interp, p, data, part);
+        } else {
+            rc = pump_keep(interp, p, data, part);
+            if (rc == TCL_OK && newline != NULL) {
+                rc = pump_emit(interp, p, p->line, p->len);
+                p->len = 0;
+            }
+        }
+        part += newline != NULL;
+        data += part;
+        n -= part;
+    }
+    return rc;
+}
 
-    for (;;) {
-        int progressed = 0;
-        rc = pump_once(interp, &po, &progressed);
-        if (rc == TCL_OK) rc = pump_once(interp, &pe, &progressed);
-        if (rc != TCL_OK) break;
-
-        DWORD w = WaitForSingleObject(c->doneEv, 0);
-        if (w == WAIT_OBJECT_0) {
-            if (po.eof && pe.eof) break;
-        } else if (w != WAIT_TIMEOUT) {
-            rc = mt_error(interp, "RUN", "oserror", "waiting for child completion failed");
+/* Run the callbacks until the child's tree has ended and its output is used up.
+ * Returns TCL_OK, or a callback's completion code after ending the tree. */
+static int child_pump(Tcl_Interp *interp, child_t *c, run_opts *o) {
+    pump_t pumps[2] = { { .stream = &c->out, .callback = o->onout }, { .stream = &c->err, .callback = o->onerr } };
+    int rc = TCL_OK;
+    for (int k = 0; k < 2; k++) {
+        if (pumps[k].callback != NULL) pipe_read(&pumps[k].stream->pipe, pumps[k].stream->buf, PIPE_CHUNK);
+    }
+    for (int ended = 0; rc == TCL_OK && !ended;) {
+        HANDLE waits[3];
+        DWORD n = 0;
+        for (int k = 0; k < 2; k++) {
+            if (pumps[k].callback != NULL && pumps[k].stream->pipe.busy) waits[n++] = pumps[k].stream->pipe.ov.hEvent;
+        }
+        waits[n++] = c->doneEv;
+        if (WaitForMultipleObjects(n, waits, FALSE, INFINITE) == WAIT_FAILED) {
+            rc = mt_error(interp, "RUN", "oserror", "waiting for the output of the child failed");
             break;
         }
-        if (!progressed) Sleep(5);
+        /* One chunk of each stream in turn, so that a flood on one does not hold
+         * up the other. */
+        ended = WaitForSingleObject(c->doneEv, 0) == WAIT_OBJECT_0;
+        for (int k = 0; k < 2; k++) {
+            pump_t *p = &pumps[k];
+            pipe_end *pipe = &p->stream->pipe;
+            int chunks = p->callback == NULL ? 0 : ended ? LAST_CHUNKS : 1;
+            while (rc == TCL_OK && chunks-- > 0 && pipe_ready(pipe, ended ? LAST_WAIT : 0)) {
+                rc = pump_feed(interp, p, p->stream->buf, pipe_result(pipe));
+                if (rc == TCL_OK && pipe->h != NULL) pipe_read(pipe, p->stream->buf, PIPE_CHUNK);
+            }
+        }
     }
-
     if (rc != TCL_OK) {
-        if (wj_job_terminate(c->job, 1) != 0) wj_job_close(c->job);
         InterlockedExchange(&c->killed, 1);
+        wj_job_terminate(c->job, 1);
     }
-    if (rc == TCL_OK) {
-        rc = pump_flush(interp, &po);
-        if (rc == TCL_OK) rc = pump_flush(interp, &pe);
+    for (int k = 0; k < 2; k++) {
+        /* A last line without a newline is a line too. */
+        if (rc == TCL_OK && pumps[k].len > 0) rc = pump_emit(interp, &pumps[k], pumps[k].line, pumps[k].len);
+        free(pumps[k].line);
+        if (pumps[k].callback != NULL) pipe_close(&pumps[k].stream->pipe);
     }
-
-    free(po.line);
-    free(pe.line);
-    const char *e = NULL;
-    if (child_reap(c, WJ_INFINITE, &e) < 0 && rc == TCL_OK)
-        rc = mt_error(interp, "RUN", "oserror", e);
     return rc;
 }
 
@@ -1373,7 +1314,8 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
     proc_ctx *ctx = (proc_ctx *)cd;
     run_opts o;
     unsigned allowed = OPT_TIMEOUT | OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 |
-                       OPT_STDIN | OPT_ENV | OPT_ONOUT | OPT_ONERR | OPT_INHERIT;
+                       OPT_STDIN | OPT_ENV | OPT_ONOUT | OPT_ONERR | OPT_INHERIT | OPT_BREAKAWAY |
+                       OPT_CONSOLE | OPT_WAIT | OPT_TRUNCATE | OPT_DESKTOP;
     if (parse_opts(interp, "RUN", objc, objv, 1, allowed, &o) != TCL_OK) return TCL_ERROR;
     /* Inherit and capture are exclusive, for the reason channels and capture
      * are: there is no pipe of ours to read, so a callback could never fire and
@@ -1387,75 +1329,139 @@ static int RunCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
                         "-inherit cannot be combined with -stdin: the child reads our stdin");
     }
     int cargc = 0;
-    if (o.cmd_index >= objc)
-        return mt_error(interp, "RUN", "usage", "run ?-opt val ...? ?--? command ?arg ...?");
-    const char **cargv = build_argv(interp, "RUN", objc, objv, o.cmd_index, &cargc);
+    const char **cargv = launch_words(interp, "RUN", objc, objv, &o, "run ?option value ...?", &cargc);
     if (cargv == NULL) return TCL_ERROR;
 
-    wchar_t envbuf[LAUNCH_ENV_CHARS];
-    if (launch_env(interp, "RUN", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) {
-        free(cargv);
-        return TCL_ERROR;
+    child_t *c = child_launch(interp, "RUN", ctx, &o, cargc, cargv, 0);
+    free(o.env_block);
+    if (c == NULL) { free(cargv); return TCL_ERROR; }
+
+    /* Streams with a callback are read here, line by line, until the tree has
+     * ended. An error in a callback ends the tree first and is the result. */
+    int rc = o.onout != NULL || o.onerr != NULL ? child_pump(interp, c, &o) : TCL_OK;
+    const char *err = NULL;
+    if (rc == TCL_OK && child_reap(c, WJ_INFINITE, &err) < 0) rc = mt_error(interp, "RUN", "oserror", err);
+    if (rc == TCL_OK && o.all_output && (c->out.truncated || c->err.truncated)) {
+        rc = mt_errorf(interp, "RUN", "limit", "%s of \"%s\" exceeds the %d bytes that run keeps; "
+                       "take it line by line with %s, or with child start -channels",
+                       c->out.truncated ? "standard output" : "standard error", cargv[0], CAPTURE_BYTES,
+                       c->out.truncated ? "-onout" : "-onerr");
     }
-
-    const char *err = NULL, *code = "launch";
-    int stream = (o.onout != NULL || o.onerr != NULL);
-    child_t *c = child_launch(ctx, &o, cargc, cargv, 0, stream, &err, &code);
-    free(cargv);
-    if (c == NULL) return mt_error(interp, "RUN", code, err);
-
-    if (stream) {
-        /* live path: pump the pipes on this thread, emitting lines to the
-         * callbacks, until the child exits (or -timeout tree-kills it). A
-         * callback error aborts the run -- child_pump kills the child first, and
-         * the callback's error is already in the interp result. */
-        if (child_pump(interp, c, &o) != TCL_OK) { child_free(c); return TCL_ERROR; }
-    } else {
-        int w = child_reap(c, WJ_INFINITE, &err);
-        if (w < 0) { child_free(c); return mt_error(interp, "RUN", "oserror", err); }
-    }
-
-    Tcl_SetObjResult(interp, child_dict(interp, c));
+    if (rc == TCL_OK) Tcl_SetObjResult(interp, child_dict(interp, c));
     child_free(c);
+    free(cargv);
+    return rc == TCL_OK ? TCL_OK : TCL_ERROR;
+}
+/* ---- ::machteld::child ------------------------------------------------- */
+
+/* The name of a window class for Windows. It is in `wide`, which the caller frees. */
+static int class_of(Tcl_Interp *interp, Tcl_Obj *value, Tcl_DString *wide, const wchar_t **name) {
+    Tcl_Size len;
+    const char *text = Tcl_GetStringFromObj(value, &len);
+    Tcl_DStringInit(wide);
+    *name = len <= 4 * 255 ? Tcl_UtfToWCharDString(text, len, wide) : NULL;
+    size_t units = (size_t)Tcl_DStringLength(wide) / sizeof(wchar_t);
+    if (*name != NULL && units > 0 && units <= 255 && wmemchr(*name, L'\0', units) == NULL) return TCL_OK;
+    Tcl_DStringFree(wide);
+    Tcl_DStringInit(wide);
+    return mt_error(interp, "CHILD", "badvalue", "-class requires 1 to 255 UTF-16 units without NUL");
+}
+
+static unsigned char *png_number(unsigned char *out, unsigned long value) {
+    for (int shift = 24; shift >= 0; shift -= 8) *out++ = (unsigned char)(value >> shift);
+    return out;
+}
+
+static unsigned char *png_chunk(unsigned char *out, const char *kind, const unsigned char *data, Tcl_Size n) {
+    unsigned char *body = png_number(out, (unsigned long)n);
+    memcpy(body, kind, 4);
+    if (n > 0) memcpy(body + 4, data, (size_t)n);
+    return png_number(body + 4 + n, Tcl_ZlibCRC32(0, body, n + 4));
+}
+
+/* A picture as the bytes of a PNG file. */
+static int png_result(Tcl_Interp *interp, const wj_picture *picture) {
+    Tcl_Obj *rows = Tcl_NewByteArrayObj(picture->pixels, (Tcl_Size)picture->size);
+    Tcl_IncrRefCount(rows);
+    int rc = Tcl_ZlibDeflate(interp, TCL_ZLIB_FORMAT_ZLIB, rows, TCL_ZLIB_COMPRESS_DEFAULT, NULL);
+    Tcl_DecrRefCount(rows);
+    if (rc != TCL_OK) return mt_error(interp, "CHILD", "oserror", "cannot compress the picture");
+    Tcl_Size n = 0;
+    Tcl_Obj *packed = Tcl_GetObjResult(interp), *file = Tcl_NewObj();
+    const unsigned char *data = Tcl_GetByteArrayFromObj(packed, &n);
+    static const unsigned char signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    unsigned char head[13], *out = Tcl_SetByteArrayLength(file, (Tcl_Size)sizeof(signature) + 3 * 12 + 13 + n);
+    memcpy(out, signature, sizeof(signature));
+    memcpy(png_number(png_number(head, (unsigned long)picture->width), (unsigned long)picture->height),
+           (const unsigned char[]){ 8, 2, 0, 0, 0 }, 5); /* 8 bits each of red, green and blue */
+    out = png_chunk(out + sizeof(signature), "IHDR", head, sizeof(head));
+    (void)png_chunk(png_chunk(out, "IDAT", data, n), "IEND", NULL, 0);
+    Tcl_SetObjResult(interp, file);
     return TCL_OK;
 }
 
-/* ---- ::machteld::child ------------------------------------------------- */
+static int child_photo(Tcl_Interp *interp, child_t *c, int objc, Tcl_Obj *const objv[]) {
+    const wchar_t *window_class = NULL;
+    const char *title = NULL, *err = NULL;
+    Tcl_DString wide;
+    Tcl_DStringInit(&wide);
+    for (int i = 3; i < objc; i += 2) {
+        const char *option = Tcl_GetString(objv[i]);
+        int class_given = strcmp(option, "-class") == 0;
+        if (i + 1 == objc || (!class_given && strcmp(option, "-title") != 0)) {
+            Tcl_DStringFree(&wide);
+            return mt_error(interp, "CHILD", "usage", "child photo token ?-class name? ?-title pattern?");
+        }
+        if (!class_given) {
+            title = Tcl_GetString(objv[i + 1]);
+        } else {
+            Tcl_DStringFree(&wide);
+            if (class_of(interp, objv[i + 1], &wide, &window_class) != TCL_OK) return TCL_ERROR;
+        }
+    }
+    wj_picture picture = {0};
+    int found = c->reaped ? 0 : wj_photograph(c->job, c->desktop, window_class, title, &picture, &err);
+    Tcl_DStringFree(&wide);
+    if (found == 0) return mt_errorf(interp, "CHILD", "notfound", "\"%s\" shows no window%s", c->token,
+                                     window_class != NULL || title != NULL ? " of that class or title" : "");
+    if (found < 0) return mt_error(interp, "CHILD", "oserror", err);
+    int rc = png_result(interp, &picture);
+    free(picture.pixels);
+    return rc;
+}
 
 static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     proc_ctx *ctx = (proc_ctx *)cd;
-    static const char *const subs[] = { "start", "wait", "kill", "info", "list", "close", "present", "shutdown", NULL };
-    enum { START, WAIT, KILL, INFO, LIST, CLOSE, PRESENT, SHUTDOWN };
+    static const char *const subs[] = { "start", "wait", "kill", "info", "list", "close", "present", "shutdown", "photo", NULL };
+    enum { START, WAIT, KILL, INFO, LIST, CLOSE, PRESENT, SHUTDOWN, PHOTO };
     int idx;
     if (objc < 2) {
         return mt_error(interp, "CHILD", "usage", "child subcommand ?arg ...?");
     }
     if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
-        return mt_error(interp, "CHILD", "usage", "unknown child subcommand");
+        return mt_errorf(interp, "CHILD", "usage", "unknown subcommand \"%s\": expected start, wait, kill, info, list, close, present, shutdown or photo", Tcl_GetString(objv[1]));
 
     if (idx == START) {
         run_opts o;
         unsigned allowed = OPT_TIMEOUT | OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 |
-                           OPT_STDIN | OPT_ENV | OPT_CHANNELS | OPT_CONSOLE | OPT_WINDOW | OPT_ONEXIT;
+                           OPT_STDIN | OPT_ENV | OPT_CHANNELS | OPT_CONSOLE | OPT_WINDOW | OPT_ONEXIT |
+                           OPT_BREAKAWAY | OPT_DESKTOP;
         if (parse_opts(interp, "CHILD", objc, objv, 2, allowed, &o) != TCL_OK) return TCL_ERROR;
         if (o.channels && o.stdin_obj != NULL) {
             return mt_error(interp, "CHILD", "usage",
                             "-channels cannot be combined with -stdin: write to the stdin channel instead");
         }
-        int cargc = 0;
-        if (o.cmd_index >= objc)
-            return mt_error(interp, "CHILD", "usage", "child start ?-opt val ...? ?--? command ?arg ...?");
-        const char **cargv = build_argv(interp, "CHILD", objc, objv, o.cmd_index, &cargc);
-        if (cargv == NULL) return TCL_ERROR;
-        wchar_t envbuf[LAUNCH_ENV_CHARS];
-        if (launch_env(interp, "CHILD", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) {
-            free(cargv);
-            return TCL_ERROR;
+        if (o.private_desktop && o.window == WJ_WINDOW_VISIBLE) {
+            return mt_error(interp, "CHILD", "usage",
+                            "-window visible cannot be combined with -desktop private: that desktop is on no screen");
         }
-        const char *err = NULL, *code = "launch";
-        child_t *c = child_launch(ctx, &o, cargc, cargv, 1, 0, &err, &code);
+        int cargc = 0;
+        const char **cargv = launch_words(interp, "CHILD", objc, objv, &o, "child start ?option value ...?", &cargc);
+        if (cargv == NULL) return TCL_ERROR;
+        child_t *c = child_launch(interp, "CHILD", ctx, &o, cargc, cargv, 1);
+        free(o.env_block);
         free(cargv);
-        if (c == NULL) return mt_error(interp, "CHILD", code, err);
+        if (c == NULL) return TCL_ERROR;
         if (o.channels && child_channels(interp, c) != 0) {
             Tcl_Obj *detail = Tcl_DuplicateObj(Tcl_GetObjResult(interp));
             Tcl_IncrRefCount(detail);
@@ -1485,26 +1491,22 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     if (objc < 3) return mt_error(interp, "CHILD", "usage", "child subcommand token ?arg ...?");
     const char *token = Tcl_GetString(objv[2]);
     child_t *c = registry_find(ctx, token);
-    if (c == NULL) return mt_error(interp, "CHILD", "nohandle", "no such child");
+    if (c == NULL) return mt_errorf(interp, "CHILD", "nohandle", "no child \"%s\" in this interpreter", token);
 
     switch (idx) {
     case WAIT: {
         const char *err = NULL;
         /* This timeout only bounds the wait; the autonomous start deadline is
-         * enforced by the monitor thread. */
+         * enforced by the thread that supervises the child. */
         if (objc != 3 && objc != 5)
             return mt_error(interp, "CHILD", "usage", "child wait token ?-timeout duration?");
-        long long want = -1;
-        if (objc == 5) {
-            if (strcmp(Tcl_GetString(objv[3]), "-timeout") != 0)
-                return mt_error(interp, "CHILD", "usage", "unknown option");
-            want = parse_duration_ms(Tcl_GetString(objv[4]));
-            if (want < 0) return mt_error(interp, "CHILD", "badvalue", "bad -timeout value");
-            if ((unsigned long long)want >= WJ_INFINITE)
-                return mt_error(interp, "CHILD", "badvalue", "bad -timeout value");
-        }
         unsigned wait_ms = WJ_INFINITE;
-        if (want >= 0) wait_ms = (unsigned)want;
+        if (objc == 5) {
+            if (option_of(interp, "CHILD", objv[3], OPT_TIMEOUT) == 0) return TCL_ERROR;
+            long long want = wait_duration(interp, "CHILD", "-timeout", objv[4]);
+            if (want < 0) return TCL_ERROR;
+            wait_ms = (unsigned)want;
+        }
         int w = child_reap(c, wait_ms, &err);
         if (w == 1) {
             Tcl_SetObjResult(interp, child_dict_ex(interp, c, 1));
@@ -1517,8 +1519,8 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     case SHUTDOWN: {
         if (objc != 3) return mt_error(interp, "CHILD", "usage", "child shutdown token");
         Tcl_Channel input = NULL;
-        if (!c->shutdown_requested && !c->reaped && WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT) {
-            if (wj_request_close(c->job, &c->shutdown_windows) < 0)
+        if (!c->shutdown_requested && WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT) {
+            if (wj_request_close(c->job, c->desktop, &c->shutdown_windows) < 0)
                 return mt_error(interp, "CHILD", "oserror", "could not request child window closure");
             if (c->owned_channels[0] != NULL &&
                     Tcl_GetChannel(interp, c->chIn, NULL) == c->owned_channels[0]) {
@@ -1546,16 +1548,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         Tcl_DString wide;
         Tcl_DStringInit(&wide);
         const wchar_t *filter = NULL;
-        if (objc == 5) {
-            Tcl_Size len;
-            const char *text = Tcl_GetStringFromObj(objv[4], &len);
-            if (len <= 4 * 255) filter = Tcl_UtfToWCharDString(text, len, &wide);
-            size_t units = (size_t)Tcl_DStringLength(&wide) / sizeof(wchar_t);
-            if (!filter || units == 0 || units > 255 || wmemchr(filter, L'\0', units) != NULL) {
-                Tcl_DStringFree(&wide);
-                return mt_error(interp, "CHILD", "badvalue", "-class requires 1 to 255 UTF-16 units without NUL");
-            }
-        }
+        if (objc == 5 && class_of(interp, objv[4], &wide, &filter) != TCL_OK) return TCL_ERROR;
         wj_window_facts facts = {0};
         const char *err = NULL;
         int failed = !c->reaped && wj_present(c->job, filter, &c->presentation, &facts, &err) != 0;
@@ -1572,19 +1565,22 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         Tcl_SetObjResult(interp, d);
         return TCL_OK;
     }
+    case PHOTO: return child_photo(interp, c, objc, objv);
     case KILL: {
         if (objc != 3 && objc != 4) return mt_error(interp, "CHILD", "usage", "child kill token ?exitCode?");
         unsigned code = 1;
         if (objc >= 4) {
             int v;
             if (Tcl_GetIntFromObj(interp, objv[3], &v) != TCL_OK)
-                return mt_error(interp, "CHILD", "badvalue", "bad exit code");
+                return mt_errorf(interp, "CHILD", "badvalue", "bad exit code \"%s\": expected an integer", Tcl_GetString(objv[3]));
             code = (unsigned)v;
         }
-        if (!c->reaped) {
-            if (wj_job_terminate(c->job, code) != 0)
-                return mt_error(interp, "CHILD", "oserror", "cannot terminate child job");
+        /* What has ended by itself keeps its result. */
+        unsigned active = 0;
+        const char *ignored = NULL;
+        if (!c->reaped && wj_job_active(c->job, &active, &ignored) == 0 && active > 0) {
             InterlockedExchange(&c->killed, 1);
+            wj_job_terminate(c->job, code);
         }
         return TCL_OK;
     }
@@ -1593,12 +1589,7 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         Tcl_Obj *d = Tcl_NewDictObj();
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("token", -1), Tcl_NewStringObj(c->token, -1));
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("pid", -1), Tcl_NewIntObj(c->pid));
-        int running = 0;
-        if (c->reaped) {
-            running = 0;
-        } else {
-            running = WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT;
-        }
+        int running = WaitForSingleObject(c->doneEv, 0) == WAIT_TIMEOUT;
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("running", -1), Tcl_NewIntObj(running));
         if (c->reaped) {
             Tcl_DictObjPut(interp, d, Tcl_NewStringObj("exit", -1), Tcl_NewWideIntObj((Tcl_WideInt)c->exit_code));
@@ -1617,12 +1608,12 @@ static int ChildCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         /* Tcl channel transforms can evaluate script while unregistering. A
          * reentrant close must not find and free this same child a second time. */
         registry_remove(ctx, c);
-        /* Channels first: closing the stdin channel is what gives the worker its
-         * EOF, so a well-behaved worker exits on its own and child_free has
-         * nothing to kill. Doing it the other way round would terminate every
-         * worker by force and call that normal. */
+        /* Channels first: that flushes what the script has written, and the
+         * child sees the end of its input. It gets no time to act on it. What
+         * still runs is ended now; child shutdown and child wait are for a
+         * program that is to finish by itself. */
         child_channels_free(interp, c);
-        child_free(c); /* kills first if still running */
+        child_free(c);
         return TCL_OK;
     }
     return TCL_OK;
@@ -1636,17 +1627,14 @@ static int WaitCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     int i = 1;
     if (i < objc && strcmp(Tcl_GetString(objv[i]), "-any") == 0) { any = 1; i++; }
     else if (i < objc && Tcl_GetString(objv[i])[0] == '-')
-        return mt_error(interp, "WAIT", "usage", "unknown option");
+        return mt_errorf(interp, "WAIT", "usage", "unknown option \"%s\": expected -any", Tcl_GetString(objv[i]));
     int n = objc - i;
     if (n <= 0) return mt_error(interp, "WAIT", "usage", "wait ?-any? token ...");
-    if (n > MAXIMUM_WAIT_OBJECTS) return mt_error(interp, "WAIT", "usage", "too many children to wait on (max 64)");
+    if (n > MAXIMUM_WAIT_OBJECTS) return mt_errorf(interp, "WAIT", "usage", "%d tokens given: Windows waits for at most 64 at once", n);
     for (int k = 0; k < n; k++) {
-        Tcl_Size len = 0;
-        const char *tok = obj_no_nul(objv[i + k], &len);
-        if (tok == NULL) return mt_error(interp, "WAIT", "badvalue", "handle token may not contain NUL");
         for (int j = 0; j < k; j++) {
-            if (strcmp(tok, Tcl_GetString(objv[i + j])) == 0)
-                return mt_error(interp, "WAIT", "usage", "duplicate handle token");
+            if (strcmp(Tcl_GetString(objv[i + k]), Tcl_GetString(objv[i + j])) == 0)
+                return mt_errorf(interp, "WAIT", "usage", "\"%s\" is given twice", Tcl_GetString(objv[i + k]));
         }
     }
 
@@ -1667,10 +1655,10 @@ static int WaitCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
             if (c != NULL) {
                 w.token = c->token;
                 w.h     = c->doneEv;
-                w.ready = c->reaped || WaitForSingleObject(c->doneEv, 0) == WAIT_OBJECT_0;
+                w.ready = WaitForSingleObject(c->doneEv, 0) == WAIT_OBJECT_0;
             } else if (!watch_waitable(ctx, tok, &w)) {
                 Tcl_DecrRefCount(done);
-                return mt_error(interp, "WAIT", "nohandle", "no such child or watch");
+                return mt_errorf(interp, "WAIT", "nohandle", "no child or watch \"%s\" in this interpreter", tok);
             }
             if (w.ready) {
                 Tcl_ListObjAppendElement(interp, done, Tcl_NewStringObj(w.token, -1));
@@ -1715,29 +1703,25 @@ static int WaitCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
 
 /* ---- ::machteld::detach ------------------------------------------------ */
 
-/* Launch a fire-and-forget daemon with NUL stdio. Breakaway is strict: failure
- * is reported rather than returning a PID for a process still tied to us. */
+/* Launch a fire-and-forget daemon with NUL stdio, in no job of ours and on a
+ * console of its own. When it could not outlive us, nothing is started. */
 static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     run_opts o;
     unsigned allowed = OPT_DIR | OPT_ARG0 | OPT_ENV;
     if (parse_opts(interp, "DETACH", objc, objv, 1, allowed, &o) != TCL_OK) return TCL_ERROR;
     int cargc = 0;
-    if (o.cmd_index >= objc)
-        return mt_error(interp, "DETACH", "usage", "detach ?-opt val ...? ?--? command ?arg ...?");
-    const char **cargv = build_argv(interp, "DETACH", objc, objv, o.cmd_index, &cargc);
+    const char **cargv = launch_words(interp, "DETACH", objc, objv, &o, "detach ?option value ...?", &cargc);
     if (cargv == NULL) return TCL_ERROR;
-    char *exe = resolve_exe(cargv[0]);
-    if (exe == NULL) { free(cargv); return mt_error(interp, "DETACH", "notfound", "command not found on PATH"); }
-
+    char       *exe = NULL;
     int         result = TCL_ERROR;
     const char *err = NULL;
     HANDLE      nul = NULL;
     void       *proch = NULL;
     int         pid = 0;
 
-    wchar_t envbuf[LAUNCH_ENV_CHARS];
-    if (launch_env(interp, "DETACH", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) goto cleanup;
+    exe = wj_find_program(cargv[0], o.dir, o.env_block);
+    if (exe == NULL) { no_program(interp, "DETACH", cargv[0]); goto cleanup; }
 
     nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                       NULL, OPEN_EXISTING, 0, NULL);
@@ -1746,8 +1730,9 @@ static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
     const int owns_argv = o.arg0 != NULL;
     const char **dargv = argv_with_arg0(&o, cargc, cargv, &err);
     if (dargv == NULL) { mt_error(interp, "DETACH", "oserror", err); goto cleanup; }
-    int drc = wj_launch(exe, cargc, dargv, o.dir, NULL, 0, &io,
-                        WJ_BREAKAWAY, WJ_WINDOW_DEFAULT, o.env_block, &pid, &proch, &err);
+    const wj_start start = { .exe = exe, .argc = cargc, .argv = dargv, .dir = o.dir,
+                             .env = o.env_block, .io = &io };
+    int drc = wj_launch(&start, &pid, &proch, &err);
     if (owns_argv) free((void *)dargv);
     if (drc != 0) {
         mt_error(interp, "DETACH", "launch", err);
@@ -1760,6 +1745,7 @@ cleanup:
     if (proch) wj_proc_close(proch); /* stop supervising; the daemon runs on */
     if (nul) CloseHandle(nul);
     free(exe);
+    free(o.env_block);
     free(cargv);
     return result;
 }
@@ -1792,8 +1778,9 @@ typedef struct pty_output_s {
 } pty_output_t;
 
 typedef struct pty_s {
-    char    token[24];
+    char    token[32];
     HPCON   hpc;
+    COORD   winsize;
     wj_job *job;
     void   *proc;
     int     pid;
@@ -1802,8 +1789,41 @@ typedef struct pty_s {
     pty_output_t *queued_head; /* output drained while a send was blocked */
     pty_output_t *queued_tail;
     size_t queued_bytes;
+    char   part[4];   /* the start of a character whose rest has not come yet */
+    size_t part_len;
     struct pty_s *next;
 } pty_t;
+
+typedef struct {
+    HANDLE write;
+    char  *buf;
+    size_t len;
+    volatile LONG stop;
+    DWORD  error;
+} writer_t;
+
+static DWORD WINAPI writer_thread(LPVOID arg) {
+    writer_t *w = (writer_t *)arg;
+    size_t off = 0;
+    while (off < w->len) {
+        if (InterlockedCompareExchange(&w->stop, 0, 0) != 0) {
+            w->error = ERROR_OPERATION_ABORTED;
+            break;
+        }
+        size_t left = w->len - off;
+        DWORD want = left > (size_t)(64 * 1024) ? (64 * 1024) : (DWORD)left;
+        DWORD wrote = 0;
+        BOOL ok = WriteFile(w->write, w->buf + off, want, &wrote, NULL);
+        if (!ok || wrote == 0) {
+            w->error = ok ? ERROR_WRITE_FAULT : GetLastError();
+            break;
+        }
+        off += wrote;
+    }
+    CloseHandle(w->write);
+    w->write = NULL;
+    return 0;
+}
 
 static pty_t *pty_find(proc_ctx *ctx, const char *token) {
     for (pty_t *p = ctx->ptys; p; p = p->next) {
@@ -1880,18 +1900,41 @@ static pty_output_status_t pty_output_capture(pty_t *p, DWORD *error) {
     return PTY_OUTPUT_CAPTURED;
 }
 
-static int pty_output_result(pty_t *p, Tcl_Interp *interp) {
+/* Output as text. A terminal writes UTF-8, and a chunk of it can end within a
+ * character: its first bytes are kept back until the rest comes. NULL when
+ * there is nothing else. */
+static Tcl_Obj *pty_text(pty_t *p, const char *bytes, size_t n) {
+    char text[sizeof(p->part) + PTY_IO_CHUNK];
+    size_t len = p->part_len + n, back = 0, keep = 0;
+    memcpy(text, p->part, p->part_len);
+    memcpy(text + p->part_len, bytes, n);
+    while (back < 3 && back < len && ((unsigned char)text[len - 1 - back] & 0xC0) == 0x80) back++;
+    if (back < len) {
+        unsigned char lead = (unsigned char)text[len - 1 - back];
+        size_t whole = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        if (whole > back + 1) keep = back + 1;
+    }
+    len -= keep;
+    memcpy(p->part, text + len, keep);
+    p->part_len = keep;
+    if (len == 0) return NULL;
+    Tcl_DString decoded;
+    Tcl_Encoding utf8 = Tcl_GetEncoding(NULL, "utf-8");
+    (void)Tcl_ExternalToUtfDStringEx(NULL, utf8, text, (Tcl_Size)len, TCL_ENCODING_PROFILE_REPLACE, &decoded, NULL);
+    Tcl_FreeEncoding(utf8);
+    return Tcl_DStringToObj(&decoded);
+}
+
+/* What a send has kept, one chunk at a time. */
+static Tcl_Obj *pty_queued_text(pty_t *p) {
     pty_output_t *chunk = p->queued_head;
-    if (chunk == NULL) return 0;
     p->queued_head = chunk->next;
     if (p->queued_head == NULL) p->queued_tail = NULL;
     p->queued_bytes -= (size_t)chunk->length;
-    Tcl_SetObjResult(interp,
-                     Tcl_NewStringObj(chunk->bytes, (Tcl_Size)chunk->length));
+    Tcl_Obj *text = pty_text(p, chunk->bytes, chunk->length);
     free(chunk);
-    return 1;
+    return text;
 }
-
 /* Drain a pipe to EOF, discarding -- run on a thread during ClosePseudoConsole. */
 static DWORD WINAPI pty_drain_thread(LPVOID arg) {
     HANDLE h = (HANDLE)arg;
@@ -1902,7 +1945,6 @@ static DWORD WINAPI pty_drain_thread(LPVOID arg) {
 }
 
 static int pty_free(proc_ctx *ctx, pty_t *p) {
-    int failed = 0;
     /* Drain concurrently while closing the pseudo-console so its final output
      * cannot block console-host teardown. */
     HANDLE drain = NULL;
@@ -1912,10 +1954,7 @@ static int pty_free(proc_ctx *ctx, pty_t *p) {
     }
     pty_t **pp = &ctx->ptys;
     while (*pp) { if (*pp == p) { *pp = p->next; break; } pp = &(*pp)->next; }
-    if (p->job && wj_job_terminate(p->job, 1) != 0) {
-        wj_job_close(p->job);
-        failed = 1;
-    }
+    if (p->job) wj_job_terminate(p->job, 1);
     if (p->inW) { CloseHandle(p->inW); p->inW = NULL; }
     if (p->hpc) { ClosePseudoConsole(p->hpc); p->hpc = NULL; }
     if (drain) {
@@ -1935,18 +1974,17 @@ static int pty_free(proc_ctx *ctx, pty_t *p) {
     if (p->job) wj_job_free(p->job);
     pty_output_free(p);
     free(p);
-    return failed ? -1 : 0;
+    return 0;
 }
 
-/* *code as in child_launch: `notfound` for an unresolvable program, `launch`
- * for anything that fails once the program has been found. */
-static pty_t *pty_spawn(proc_ctx *ctx, run_opts *o, int cargc, const char **cargv,
-                        int cols, int rows, const char **err, const char **code) {
-    char *exe = resolve_exe(cargv[0]);
-    if (exe == NULL) { *err = "command not found on PATH"; *code = "notfound"; return NULL; }
+/* Errors as in child_launch. */
+static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int cargc, const char **cargv) {
+    const char *reason = NULL, **err = &reason;
+    char *exe = wj_find_program(cargv[0], o->dir, o->env_block);
+    if (exe == NULL) { no_program(interp, "PTY", cargv[0]); return NULL; }
     const int owns_argv = o->arg0 != NULL;
     const char **pargv = argv_with_arg0(o, cargc, cargv, err);
-    if (pargv == NULL) { free(exe); return NULL; }
+    if (pargv == NULL) { free(exe); mt_error(interp, "PTY", "launch", reason); return NULL; }
 
     HANDLE   inR = NULL, inW = NULL, outR = NULL, outW = NULL;
     HPCON    hpc = NULL;
@@ -1961,36 +1999,27 @@ static pty_t *pty_spawn(proc_ctx *ctx, run_opts *o, int cargc, const char **carg
         *err = "CreatePipe failed"; goto done;
     }
 
-    COORD size;
-    size.X = (SHORT)cols; size.Y = (SHORT)rows;
-    if (FAILED(CreatePseudoConsole(size, inR, outW, 0, &hpc))) {
+    if (FAILED(CreatePseudoConsole(o->winsize, inR, outW, 0, &hpc))) {
         *err = "CreatePseudoConsole failed"; goto done;
     }
     /* the pseudoconsole owns its own refs to the child-side ends now */
     CloseHandle(inR);  inR = NULL;
     CloseHandle(outW); outW = NULL;
 
-    job = wj_job_new(1, err);
+    wj_start start = { .exe = exe, .argc = cargc, .argv = pargv, .dir = o->dir, .env = o->env_block,
+                       .pseudoconsole = hpc };
+    void *jobs[2];
+    job = command_job(ctx, o, jobs, &start.njobs, err);
     if (job == NULL) goto done;
-    if (o->mem || o->cpu_100ns) {
-        wj_limits lim = { 0 };
-        lim.process_memory_bytes = o->mem; lim.process_cpu_100ns = o->cpu_100ns;
-        if (wj_job_set_limits(job, &lim, err) != 0) goto done;
-    }
-
-    void *jobh[2];
-    jobh[0] = wj_job_handle(ctx->root);
-    jobh[1] = wj_job_handle(job);
-    int njobs = 2;
+    start.jobs = jobs;
 
     result = (pty_t *)calloc(1, sizeof(*result));
     if (result == NULL) { *err = "out of memory"; goto done; }
-    if (wj_launch_pty(exe, cargc, pargv, o->dir, jobh, njobs, hpc,
-                      o->env_block, &pid, &proc, err) != 0) goto done;
+    if (wj_launch(&start, &pid, &proc, err) != 0) goto done;
 
-    result->hpc = hpc; result->job = job; result->proc = proc;
+    result->hpc = hpc; result->job = job; result->proc = proc; result->winsize = o->winsize;
     result->pid = pid; result->inW = inW; result->outR = outR;
-    snprintf(result->token, sizeof result->token, "pty#%d", ++ctx->pty_counter);
+    snprintf(result->token, sizeof result->token, "pty#%lld", next_token());
     result->next = ctx->ptys; ctx->ptys = result;
     hpc = NULL; job = NULL; inW = NULL; outR = NULL; /* ownership moved to result */
 
@@ -2000,7 +2029,7 @@ done:
     if (inR) CloseHandle(inR);
     if (outW) CloseHandle(outW);
     if (result == NULL) { /* failure: unwind what we made */
-        if (proc && job) (void)wj_job_terminate(job, 1);
+        if (proc && job) wj_job_terminate(job, 1);
         if (proc) wj_proc_close(proc);
         if (inW) CloseHandle(inW);
         if (outR) CloseHandle(outR);
@@ -2014,36 +2043,30 @@ done:
         if (hpc) ClosePseudoConsole(hpc);
         if (job) wj_job_free(job);
     }
+    if (result == NULL) mt_error(interp, "PTY", "launch", reason);
     return result;
 }
 
 static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     proc_ctx *ctx = (proc_ctx *)cd;
-    static const char *const subs[] = { "spawn", "send", "read", "close", "list", "info", NULL };
-    enum { SPAWN, SEND, READ, CLOSE, LIST, INFO };
+    static const char *const subs[] = { "spawn", "send", "read", "resize", "close", "list", "info", NULL };
+    enum { SPAWN, SEND, READ, RESIZE, CLOSE, LIST, INFO };
     int idx;
     if (objc < 2) return mt_error(interp, "PTY", "usage", "pty subcommand ?arg ...?");
     if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
-        return mt_error(interp, "PTY", "usage", "unknown pty subcommand");
+        return mt_errorf(interp, "PTY", "usage", "unknown subcommand \"%s\": expected spawn, send, read, resize, close, list or info", Tcl_GetString(objv[1]));
 
     if (idx == SPAWN) {
         run_opts o;
-        unsigned allowed = OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 | OPT_ENV;
+        unsigned allowed = OPT_MEM | OPT_CPU | OPT_DIR | OPT_ARG0 | OPT_ENV | OPT_BREAKAWAY | OPT_WINSIZE;
         if (parse_opts(interp, "PTY", objc, objv, 2, allowed, &o) != TCL_OK) return TCL_ERROR;
         int cargc = 0;
-        if (o.cmd_index >= objc)
-            return mt_error(interp, "PTY", "usage", "pty spawn ?-opt val ...? ?--? command ?arg ...?");
-        const char **cargv = build_argv(interp, "PTY", objc, objv, o.cmd_index, &cargc);
+        const char **cargv = launch_words(interp, "PTY", objc, objv, &o, "pty spawn ?option value ...?", &cargc);
         if (cargv == NULL) return TCL_ERROR;
-        wchar_t envbuf[LAUNCH_ENV_CHARS];
-        if (launch_env(interp, "PTY", &o, envbuf, LAUNCH_ENV_CHARS) != TCL_OK) {
-            free(cargv);
-            return TCL_ERROR;
-        }
-        const char *err = NULL, *code = "launch";
-        pty_t *p = pty_spawn(ctx, &o, cargc, cargv, 80, 25, &err, &code);
+        pty_t *p = pty_spawn(interp, ctx, &o, cargc, cargv);
+        free(o.env_block);
         free(cargv);
-        if (p == NULL) return mt_error(interp, "PTY", code, err);
+        if (p == NULL) return TCL_ERROR;
         Tcl_SetObjResult(interp, Tcl_NewStringObj(p->token, -1));
         return TCL_OK;
     }
@@ -2059,7 +2082,7 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 
     if (objc < 3) return mt_error(interp, "PTY", "usage", "pty subcommand token ?arg ...?");
     pty_t *p = pty_find(ctx, Tcl_GetString(objv[2]));
-    if (p == NULL) return mt_error(interp, "PTY", "nohandle", "no such pty");
+    if (p == NULL) return mt_errorf(interp, "PTY", "nohandle", "no pty \"%s\" in this interpreter", Tcl_GetString(objv[2]));
 
     switch (idx) {
     /* INFO LOOKS WITHOUT TAKING. `pty read` consumes the child's output, so a
@@ -2077,6 +2100,14 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
             return mt_error(interp, "PTY", "oserror", e);
         int running = active > 0;
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("running", -1), Tcl_NewIntObj(running));
+        /* The program itself can end before what it started. Its exit code may be
+         * any number, also the one that stands for a running process. */
+        DWORD code = 0;
+        int ended = WaitForSingleObject(p->proc, 0) == WAIT_OBJECT_0 && GetExitCodeProcess(p->proc, &code);
+        Tcl_DictObjPut(interp, d, Tcl_NewStringObj("exit", -1),
+                       ended ? Tcl_NewWideIntObj((Tcl_WideInt)code) : Tcl_NewObj());
+        Tcl_Obj *size[2] = { Tcl_NewIntObj(p->winsize.X), Tcl_NewIntObj(p->winsize.Y) };
+        Tcl_DictObjPut(interp, d, Tcl_NewStringObj("winsize", -1), Tcl_NewListObj(2, size));
         DWORD avail = 0;
         if (!PeekNamedPipe(p->outR, NULL, 0, NULL, &avail, NULL)) avail = 0;
         unsigned long long total = (unsigned long long)p->queued_bytes +
@@ -2087,6 +2118,16 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
         Tcl_DictObjPut(interp, d, Tcl_NewStringObj("pending", -1),
                        Tcl_NewWideIntObj(pending));
         Tcl_SetObjResult(interp, d);
+        return TCL_OK;
+    }
+    case RESIZE: {
+        COORD size;
+        if (objc != 4) return mt_error(interp, "PTY", "usage", "pty resize token {columns rows}");
+        if (winsize_of(interp, "PTY", objv[3], &size) != TCL_OK) return TCL_ERROR;
+        HRESULT hr = ResizePseudoConsole(p->hpc, size);
+        if (FAILED(hr)) return mt_errorf(interp, "PTY", "oserror", "cannot resize \"%s\": Windows error 0x%08lx",
+                                         p->token, (unsigned long)hr);
+        p->winsize = size;
         return TCL_OK;
     }
     case SEND: {
@@ -2179,36 +2220,29 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
             return mt_error(interp, "PTY", "usage", "pty read token ?-timeout duration?");
         DWORD timeout_ms = 0;
         if (objc == 5) {
-            if (strcmp(Tcl_GetString(objv[3]), "-timeout") != 0)
-                return mt_error(interp, "PTY", "usage", "unknown option");
-            long long t = parse_duration_ms(Tcl_GetString(objv[4]));
-            if (t < 0 || (unsigned long long)t >= WJ_INFINITE)
-                return mt_error(interp, "PTY", "badvalue", "bad -timeout value");
+            if (option_of(interp, "PTY", objv[3], OPT_TIMEOUT) == 0) return TCL_ERROR;
+            long long t = wait_duration(interp, "PTY", "-timeout", objv[4]);
+            if (t < 0) return TCL_ERROR;
             timeout_ms = (DWORD)t;
         }
-        if (pty_output_result(p, interp)) return TCL_OK;
-        char buf[8192];
-        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms > 0 ? timeout_ms : 0);
-        for (;;) {
-            DWORD avail = 0;
-            if (!PeekNamedPipe(p->outR, NULL, 0, NULL, &avail, NULL)) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj("", 0)); /* EOF: output ended */
-                return TCL_OK;
-            }
+        Tcl_Obj *text = NULL;
+        while (text == NULL && p->queued_head != NULL) text = pty_queued_text(p);
+        ULONGLONG deadline = GetTickCount64() + timeout_ms;
+        while (text == NULL) {
+            char buf[PTY_IO_CHUNK];
+            DWORD avail = 0, got = 0;
+            if (!PeekNamedPipe(p->outR, NULL, 0, NULL, &avail, NULL)) break; /* output ended */
             if (avail > 0) {
-                DWORD want = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
-                DWORD got = 0;
-                if (!ReadFile(p->outR, buf, want, &got, NULL)) got = 0;
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(buf, (Tcl_Size)got));
-                return TCL_OK;
+                if (!ReadFile(p->outR, buf, avail < sizeof(buf) ? avail : (DWORD)sizeof(buf), &got, NULL)) break;
+                text = pty_text(p, buf, got);
+            } else {
+                if (GetTickCount64() >= deadline) break;
+                Sleep(10);
             }
-            if (GetTickCount64() >= deadline) break;
-            Sleep(10);
         }
-        Tcl_SetObjResult(interp, Tcl_NewStringObj("", 0));
+        Tcl_SetObjResult(interp, text != NULL ? text : Tcl_NewObj());
         return TCL_OK;
-    }
-    case CLOSE:
+    }    case CLOSE:
         if (objc != 3) return mt_error(interp, "PTY", "usage", "pty close token");
         if (pty_free(ctx, p) != 0)
             return mt_error(interp, "PTY", "oserror", "pty teardown failed");
@@ -2224,14 +2258,21 @@ static int PtyCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 typedef struct {
     int   action;   /* FILE_ACTION_* */
     char *path;     /* UTF-8, relative to the watched directory */
-    char *from;     /* the old name, once a rename pair has been joined */
-    int   done;     /* consumed by coalescing */
 } wevent;
 
-#define WATCH_QUEUE_MAX 8192
+/* Between two reads Windows collects changes in a buffer as large as the one it
+ * is given, and throws everything away when that is full. A local disk takes a
+ * large one, which holds some ten thousand changes. A file server takes no
+ * more than 64 KiB. What is read out is queued here until Tcl asks for it: by
+ * size, so that a busy tree cannot use up the memory. */
+enum {
+    WATCH_BUFFER_LOCAL = 1024 * 1024,
+    WATCH_BUFFER_REMOTE = 64 * 1024,
+    WATCH_QUEUE_BYTES = 32 * 1024 * 1024
+};
 
 typedef struct watch_s {
-    char    token[24];
+    char    token[32];
     HANDLE  dir;        /* the directory, opened FILE_LIST_DIRECTORY */
     HANDLE  thread;
     HANDLE  stopEv;     /* manual-reset: tells the reader thread to leave */
@@ -2243,20 +2284,13 @@ typedef struct watch_s {
     CRITICAL_SECTION lock;
     wevent *ev;
     size_t  n, cap;
-    int     dropped;    /* events lost to the queue cap or an OS buffer overflow */
+    size_t  bytes;      /* what the queue takes, roughly */
+    int     renaming;   /* old names in the queue whose new ones have not come yet */
+    int     dropped;    /* how often changes were lost: a full queue or buffer, or a name that is no text */
     int     recursive;
     char   *dir_path;   /* for diagnostics */
     struct watch_s *next;
 } watch_t;
-
-static void watch_fail(watch_t *w, DWORD error) {
-    EnterCriticalSection(&w->lock);
-    w->failed = 1;
-    w->error = error ? error : ERROR_GEN_FAILURE;
-    LeaveCriticalSection(&w->lock);
-    SetEvent(w->readyEv);
-    SetEvent(w->dataEv);
-}
 
 static watch_t *watch_find(proc_ctx *ctx, const char *token) {
     for (watch_t *w = ctx->watches; w; w = w->next) {
@@ -2265,127 +2299,119 @@ static watch_t *watch_find(proc_ctx *ctx, const char *token) {
     return NULL;
 }
 
-/* Queue one event. Caller holds the lock. Over the cap we count rather than
- * grow without bound: a watch on a busy tree must not be able to exhaust memory,
- * and a caller that fell behind is told so rather than quietly given less. */
-static void watch_push(watch_t *w, int action, const char *path) {
-    if (w->n >= WATCH_QUEUE_MAX) { w->dropped++; return; }
-    if (w->n == w->cap) {
+/* Queue one event; takes over `path`. Caller holds the lock. Over the limit we
+ * count rather than grow: a caller that fell behind is told so rather than
+ * quietly given less. */
+static void watch_push(watch_t *w, int action, char *path) {
+    size_t cost = sizeof(wevent) + strlen(path) + 32;
+    if (w->n == w->cap && w->bytes + cost <= WATCH_QUEUE_BYTES) {
         size_t cap = w->cap ? w->cap * 2 : 64;
         wevent *ev = (wevent *)realloc(w->ev, cap * sizeof(*ev));
-        if (ev == NULL) { w->dropped++; return; }
-        w->ev = ev;
-        w->cap = cap;
+        if (ev != NULL) { w->ev = ev; w->cap = cap; }
     }
-    char *dup = _strdup(path);
-    if (dup == NULL) { w->dropped++; return; }
-    /* Every field, explicitly: the array comes from realloc, so anything left
-     * unset is whatever was in that memory -- and a garbage `done` silently
-     * swallows the event during coalescing. */
-    w->ev[w->n].action = action;
-    w->ev[w->n].path   = dup;
-    w->ev[w->n].from   = NULL;
-    w->ev[w->n].done   = 0;
-    w->n++;
+    if (w->n == w->cap || w->bytes + cost > WATCH_QUEUE_BYTES) {
+        w->dropped++;
+        free(path);
+        return;
+    }
+    w->ev[w->n++] = (wevent){ .action = action, .path = path };
+    w->bytes += cost;
+    if (action == FILE_ACTION_RENAMED_OLD_NAME) w->renaming++;
+    if (action == FILE_ACTION_RENAMED_NEW_NAME && w->renaming > 0) w->renaming--;
+}
+
+/* Queue the changes in a buffer that Windows filled. Returns 0 when they make
+ * no sense. Caller holds the lock. */
+static int watch_records(watch_t *w, const char *buf, size_t size) {
+    const size_t header = offsetof(FILE_NOTIFY_INFORMATION, FileName);
+    for (size_t off = 0; off + header <= size;) {
+        const FILE_NOTIFY_INFORMATION *fni = (const FILE_NOTIFY_INFORMATION *)(const void *)(buf + off);
+        if ((fni->FileNameLength & 1u) != 0 || (size_t)fni->FileNameLength > size - off - header) return 0;
+        int length = (int)(fni->FileNameLength / sizeof(WCHAR));
+        /* Strict conversion (wintext.h): a name that cannot be
+         * represented is counted as dropped, never renamed to
+         * U+FFFD or silently skipped. */
+        char *path = length > 0 ? mt_wide_to_utf8(fni->FileName, length) : NULL;
+        if (path != NULL) {
+            for (char *c = path; *c; c++) { if (*c == '\\') *c = '/'; }
+            watch_push(w, (int)fni->Action, path);
+        } else if (length > 0) {
+            w->dropped++;
+        }
+        if (fni->NextEntryOffset == 0) break;
+        if ((size_t)fni->NextEntryOffset < header || (size_t)fni->NextEntryOffset > size - off) return 0;
+        off += fni->NextEntryOffset;
+    }
+    return 1;
 }
 
 static DWORD WINAPI watch_thread(LPVOID arg) {
     watch_t *w = (watch_t *)arg;
-    /* DWORD-aligned, and large enough that ordinary bursts do not overflow it. */
-    char *buf = (char *)malloc(64 * 1024);
-    if (buf == NULL) { watch_fail(w, ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    OVERLAPPED ov;
-    HANDLE ioEv = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (ioEv == NULL) { DWORD e = GetLastError(); free(buf); watch_fail(w, e); return 0; }
-
     const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
                          FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE |
                          FILE_NOTIFY_CHANGE_CREATION;
-    int first = 1;
-    for (;;) {
-        memset(&ov, 0, sizeof ov);
-        ov.hEvent = ioEv;
-        ResetEvent(ioEv);
-        BOOL ok = ReadDirectoryChangesW(w->dir, buf, 64 * 1024, w->recursive,
-                                        filter, NULL, &ov, NULL);
-        if (first) {
-            /* `watch start` blocks until this point. Returning as soon as the
-             * THREAD exists is not enough: until the first read is actually
-             * issued the OS is not recording anything, so a change made
-             * immediately after start would be missed -- silently, which is the
-             * worst way to miss it. Signal armed-or-failed either way, so a
-             * failure surfaces at start instead of as permanent silence. */
-            first = 0;
-            w->armed = ok ? 1 : 0;
-            SetEvent(w->readyEv);
-        }
-        if (!ok) { watch_fail(w, GetLastError()); break; }
-        HANDLE hs[2] = { ioEv, w->stopEv };
-        DWORD r = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
-        if (r == WAIT_OBJECT_0 + 1) {
+    FILE_REMOTE_PROTOCOL_INFO remote;
+    const DWORD size = GetFileInformationByHandleEx(w->dir, FileRemoteProtocolInfo, &remote, sizeof(remote))
+                           ? WATCH_BUFFER_REMOTE : WATCH_BUFFER_LOCAL;
+    /* Two buffers, so that the next read is under way before the last one is
+     * looked at. malloc aligns them as the records need. */
+    char *buf[2] = { (char *)malloc(size), (char *)malloc(size) };
+    OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    HANDLE waits[2] = { ov.hEvent, w->stopEv };
+    DWORD error = ERROR_SUCCESS;
+    int turn = 0;
+    if (buf[0] == NULL || buf[1] == NULL || ov.hEvent == NULL) error = ERROR_NOT_ENOUGH_MEMORY;
+    else if (!ReadDirectoryChangesW(w->dir, buf[0], size, w->recursive, filter, NULL, &ov, NULL)) error = GetLastError();
+    /* `watch start` blocks until this point. Returning as soon as the
+     * THREAD exists is not enough: until the first read is actually
+     * issued the OS is not recording anything, so a change made
+     * immediately after start would be missed -- silently, which is the
+     * worst way to miss it. Signal armed-or-failed either way, so a
+     * failure surfaces at start instead of as permanent silence. */
+    w->armed = error == ERROR_SUCCESS;
+    w->error = error;
+    SetEvent(w->readyEv);
+
+    while (error == ERROR_SUCCESS) {
+        DWORD got = 0;
+        if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0) {
             /* Stop requested: withdraw the read and reap it before leaving, so
              * the buffer is not written after this thread frees it. */
             CancelIoEx(w->dir, &ov);
-            DWORD got = 0;
             GetOverlappedResult(w->dir, &ov, &got, TRUE);
             break;
         }
-        if (r != WAIT_OBJECT_0) {
-            watch_fail(w, GetLastError());
-            break;
-        }
-        DWORD got = 0;
-        if (!GetOverlappedResult(w->dir, &ov, &got, FALSE)) {
-            watch_fail(w, GetLastError());
-            break;
-        }
+        if (!GetOverlappedResult(w->dir, &ov, &got, FALSE)) error = GetLastError();
+        /* Windows could not keep up, and says so in one of two ways. The watch
+         * itself goes on. */
+        int lost = (error == ERROR_SUCCESS && got == 0) || error == ERROR_NOTIFY_ENUM_DIR;
+        if (lost) { error = ERROR_SUCCESS; got = 0; }
+        const char *filled = buf[turn];
+        turn = !turn;
+        ResetEvent(ov.hEvent);
+        if (error == ERROR_SUCCESS &&
+            !ReadDirectoryChangesW(w->dir, buf[turn], size, w->recursive, filter, NULL, &ov, NULL)) error = GetLastError();
 
         EnterCriticalSection(&w->lock);
-        if (got == 0) {
-            /* The OS buffer overflowed: changes happened that it could not
-             * describe. Say so rather than pretending nothing did. */
-            w->dropped++;
-        } else {
-            size_t off = 0;
-            const size_t header = offsetof(FILE_NOTIFY_INFORMATION, FileName);
-            while (off + header <= (size_t)got) {
-                char *p = buf + off;
-                FILE_NOTIFY_INFORMATION *fni = (FILE_NOTIFY_INFORMATION *)p;
-                if ((fni->FileNameLength & 1u) != 0 ||
-                    (size_t)fni->FileNameLength > (size_t)got - off - header) {
-                    w->failed = 1; w->error = ERROR_INVALID_DATA;
-                    break;
-                }
-                int wlen = (int)(fni->FileNameLength / sizeof(WCHAR));
-                if (wlen > 0) {
-                    /* Strict conversion (wintext.h): a name that cannot be
-                     * represented is counted as dropped, never renamed to
-                     * U+FFFD or silently skipped. */
-                    char *u8 = mt_wide_to_utf8(fni->FileName, wlen);
-                    if (u8 == NULL) {
-                        w->dropped++;
-                    } else {
-                        for (char *c = u8; *c; c++) { if (*c == '\\') *c = '/'; }
-                        watch_push(w, (int)fni->Action, u8);
-                        free(u8);
-                    }
-                }
-                if (fni->NextEntryOffset == 0) break;
-                if ((size_t)fni->NextEntryOffset < header ||
-                    (size_t)fni->NextEntryOffset > (size_t)got - off) {
-                    w->failed = 1; w->error = ERROR_INVALID_DATA;
-                    break;
-                }
-                off += fni->NextEntryOffset;
-            }
+        if (lost) w->dropped++;
+        if (got > 0 && !watch_records(w, filled, got) && error == ERROR_SUCCESS) {
+            error = ERROR_INVALID_DATA;
+            CancelIoEx(w->dir, &ov);
+            GetOverlappedResult(w->dir, &ov, &got, TRUE);
         }
-        if (w->n > 0 || w->dropped > 0 || w->failed) SetEvent(w->dataEv);
-        int failed = w->failed;
+        if (w->n > 0 || w->dropped > 0) SetEvent(w->dataEv);
         LeaveCriticalSection(&w->lock);
-        if (failed) break;
     }
-    CloseHandle(ioEv);
-    free(buf);
+    if (error != ERROR_SUCCESS) {
+        EnterCriticalSection(&w->lock);
+        w->failed = 1;
+        w->error = error;
+        LeaveCriticalSection(&w->lock);
+        SetEvent(w->dataEv);
+    }
+    if (ov.hEvent != NULL) CloseHandle(ov.hEvent);
+    free(buf[0]);
+    free(buf[1]);
     return 0;
 }
 
@@ -2456,6 +2482,100 @@ static Tcl_Obj *watch_event_obj(const char *path, const char *action, const char
     return d;
 }
 
+/* What a batch of events says about one path. */
+typedef struct {
+    const char *name;
+    int before;     /* it was there when the batch began */
+    int present;    /* it is there at the end */
+    size_t source;  /* the path that was renamed to it last, or NO_PATH */
+    int moved;      /* another path's row says where it went */
+} wpath;
+#define NO_PATH ((size_t)-1)
+
+/* An old name whose new one has not come yet. */
+typedef struct {
+    const char *name;
+    size_t origin;  /* what has it: this path itself, or the one that was renamed to it */
+} whalf;
+
+static size_t folder_length(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash != NULL ? (size_t)(slash - path) : 0;
+}
+
+/* What is renamed to `name`, or NO_PATH. Windows tells a rename as two changes, the
+ * old name and then the new one, both in one folder. It never mixes two renames in
+ * one folder, but it does mix those in different ones. So the old name is the last
+ * one in the same folder. The two can also write their folder differently, by its
+ * long and by its short (8.3) name; then it has to be the only one that is left. */
+static size_t watch_origin(whalf *halves, size_t *count, const char *name) {
+    size_t length = folder_length(name), i = *count;
+    while (i > 0 && (folder_length(halves[i - 1].name) != length || memcmp(halves[i - 1].name, name, length) != 0)) i--;
+    if (i == 0 && *count == 1 && (memchr(name, '~', length) != NULL ||
+                                  memchr(halves[0].name, '~', folder_length(halves[0].name)) != NULL)) i = 1;
+    if (i == 0) return NO_PATH;
+    size_t origin = halves[i - 1].origin;
+    memmove(halves + i - 1, halves + i, (*count - i) * sizeof(*halves));
+    --*count;
+    return origin;
+}
+
+/* Add one row per path, in the order in which the paths first occur: what
+ * became of it, whatever happened in between. A file that is deleted and made
+ * again, as many programs save, is there: `modified`. */
+static void watch_summary(Tcl_Obj *out, const wevent *ev, size_t n) {
+    Tcl_HashTable index;
+    wpath *paths = (wpath *)Tcl_Alloc((n + 1) * sizeof(*paths));
+    size_t count = 0, old_names = 0, half_count = 0;
+    for (size_t i = 0; i < n; i++) old_names += ev[i].action == FILE_ACTION_RENAMED_OLD_NAME;
+    whalf *halves = (whalf *)Tcl_Alloc((old_names + 1) * sizeof(*halves));
+    Tcl_InitHashTable(&index, TCL_STRING_KEYS);
+    for (size_t i = 0; i < n; i++) {
+        int fresh, action = ev[i].action;
+        Tcl_HashEntry *entry = Tcl_CreateHashEntry(&index, ev[i].path, &fresh);
+        if (fresh) {
+            paths[count] = (wpath){ .name = ev[i].path, .source = NO_PATH,
+                                    .before = action != FILE_ACTION_ADDED && action != FILE_ACTION_RENAMED_NEW_NAME };
+            Tcl_SetHashValue(entry, (void *)count++);
+        }
+        size_t at = (size_t)Tcl_GetHashValue(entry);
+        wpath *p = &paths[at];
+        size_t origin = p->source != NO_PATH ? p->source : at; /* of what has this name just now */
+        p->present = action != FILE_ACTION_REMOVED && action != FILE_ACTION_RENAMED_OLD_NAME;
+        if (action != FILE_ACTION_MODIFIED) p->source = NO_PATH;
+        if (action == FILE_ACTION_RENAMED_OLD_NAME) halves[half_count++] = (whalf){ .name = ev[i].path, .origin = origin };
+        if (action == FILE_ACTION_RENAMED_NEW_NAME) p->source = watch_origin(halves, &half_count, ev[i].path);
+    }
+    Tcl_DeleteHashTable(&index);
+    Tcl_Free(halves);
+    /* A rename is one row when the old name was known and is gone, and the new
+     * one was not there before. In every other case the two names have a row each. */
+    for (size_t i = 0; i < count; i++) {
+        wpath *p = &paths[i];
+        wpath *source = p->source != NO_PATH ? &paths[p->source] : NULL;
+        if (!p->present || p->before || source == NULL || !source->before || source->present) p->source = NO_PATH;
+        else source->moved = 1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const wpath *p = &paths[i];
+        if (p->moved) continue;
+        Tcl_ListObjAppendElement(NULL, out, watch_event_obj(p->name,
+            !p->present ? "removed" : p->before ? "modified" : p->source != NO_PATH ? "renamed" : "added",
+            p->source != NO_PATH ? paths[p->source].name : NULL));
+    }
+    Tcl_Free(paths);
+}
+
+/* Why a directory cannot be watched, as a code. Only Windows' word that it does
+ * not exist is `notfound`. */
+static int watch_open_error(Tcl_Interp *interp, const char *dir, DWORD error) {
+    const char *code = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? "notfound"
+                       : error == ERROR_ACCESS_DENIED ? "denied" : "oserror";
+    return mt_errorf(interp, "WATCH", code, "cannot watch \"%s\": %s (Windows error %lu)", dir,
+                     code[0] == 'n' ? "there is no such directory"
+                     : code[0] == 'd' ? "no access to it" : "it cannot be opened", (unsigned long)error);
+}
+
 static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     proc_ctx *ctx = (proc_ctx *)cd;
     static const char *const subs[] = { "start", "read", "close", "list", "info", NULL };
@@ -2464,29 +2584,26 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     if (objc < 2) {
         return mt_error(interp, "WATCH", "usage", "watch subcommand ?arg ...?");
     }
-    if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
-        return mt_error(interp, "WATCH", "usage", "unknown watch subcommand");
+    if (Tcl_GetIndexFromObj(NULL, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK)
+        return mt_errorf(interp, "WATCH", "usage", "unknown subcommand \"%s\": expected start, read, close, list or info", Tcl_GetString(objv[1]));
 
     if (idx == START) {
         if (objc != 3 && objc != 4)
             return mt_error(interp, "WATCH", "usage", "watch start dir ?-recursive?");
-        const char *dir = Tcl_GetString(objv[2]);
-        int recursive = 0;
-        for (int i = 3; i < objc; i++) {
-            const char *a = Tcl_GetString(objv[i]);
-            if (strcmp(a, "-recursive") == 0) { recursive = 1; }
-            else return mt_error(interp, "WATCH", "usage", "unknown option");
-        }
-        wchar_t *wdir = mt_utf8_to_wide(dir);
-        if (wdir == NULL) return mt_error(interp, "WATCH", "badvalue", "bad directory name");
+        int recursive = objc == 4;
+        if (recursive && strcmp(Tcl_GetString(objv[3]), "-recursive") != 0)
+            return mt_errorf(interp, "WATCH", "usage", "unknown option \"%s\": expected -recursive", Tcl_GetString(objv[3]));
+        const char *dir = text_of(objv[2]);
+        wchar_t *wdir = dir != NULL && dir[0] != '\0' ? wj_long_path(dir) : NULL;
+        if (wdir == NULL)
+            return mt_errorf(interp, "WATCH", "badvalue", "bad directory name \"%s\"", Tcl_GetString(objv[2]));
         HANDLE h = CreateFileW(wdir, FILE_LIST_DIRECTORY,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+        DWORD error = GetLastError();
         free(wdir);
-        if (h == INVALID_HANDLE_VALUE) {
-            return mt_error(interp, "WATCH", "notfound", "cannot open directory to watch");
-        }
+        if (h == INVALID_HANDLE_VALUE) return watch_open_error(interp, dir, error);
         watch_t *w = (watch_t *)calloc(1, sizeof(*w));
         if (w == NULL) { CloseHandle(h); return mt_error(interp, "WATCH", "oserror", "out of memory"); }
         w->dir = h;
@@ -2500,7 +2617,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
             watch_free(ctx, w);
             return mt_error(interp, "WATCH", "oserror", "cannot allocate watch resources");
         }
-        snprintf(w->token, sizeof w->token, "watch#%d", ++ctx->watch_counter);
+        snprintf(w->token, sizeof w->token, "watch#%lld", next_token());
         w->next = ctx->watches;
         ctx->watches = w;
         w->thread = CreateThread(NULL, 0, watch_thread, w, 0, NULL);
@@ -2510,8 +2627,13 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         }
         /* Do not hand back a token until the watch is actually recording. */
         if (WaitForSingleObject(w->readyEv, 5000) != WAIT_OBJECT_0 || !w->armed) {
+            error = w->error;
             watch_free(ctx, w);
-            return mt_error(interp, "WATCH", "oserror", "cannot arm directory watch");
+            /* A file can be opened like a directory, but not watched. */
+            return error == ERROR_INVALID_PARAMETER
+                       ? mt_errorf(interp, "WATCH", "badvalue", "cannot watch \"%s\": it is a file, not a directory", dir)
+                       : mt_errorf(interp, "WATCH", "oserror", "cannot watch \"%s\": Windows reports no changes for it (Windows error %lu)",
+                                   dir, (unsigned long)error);
         }
         Tcl_SetObjResult(interp, Tcl_NewStringObj(w->token, -1));
         return TCL_OK;
@@ -2529,7 +2651,7 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
 
     if (objc < 3) return mt_error(interp, "WATCH", "usage", "watch subcommand token ?arg ...?");
     watch_t *w = watch_find(ctx, Tcl_GetString(objv[2]));
-    if (w == NULL) return mt_error(interp, "WATCH", "nohandle", "no such watch");
+    if (w == NULL) return mt_errorf(interp, "WATCH", "nohandle", "no watch \"%s\" in this interpreter", Tcl_GetString(objv[2]));
 
     /* Info reads queue state without consuming events. */
     if (idx == INFO) {
@@ -2574,39 +2696,42 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
         }
         if (strcmp(a, "-timeout") == 0) {
             if (saw_timeout) return mt_error(interp, "WATCH", "usage", "duplicate -timeout option");
-            if (i + 1 >= objc) return mt_error(interp, "WATCH", "usage", "option needs a value");
-            tmo = parse_duration_ms(Tcl_GetString(objv[++i]));
-            if (tmo < 0 || (unsigned long long)tmo >= WJ_INFINITE)
-                return mt_error(interp, "WATCH", "badvalue", "bad -timeout value");
+            if (i + 1 >= objc) return mt_error(interp, "WATCH", "usage", "option -timeout needs a value");
+            tmo = wait_duration(interp, "WATCH", "-timeout", objv[++i]);
+            if (tmo < 0) return TCL_ERROR;
             saw_timeout = 1;
             continue;
         }
-        return mt_error(interp, "WATCH", "usage", "unknown option");
+        return mt_errorf(interp, "WATCH", "usage", "unknown option \"%s\": expected -raw or -timeout", a);
     }
-    if (tmo > 0) {
-        EnterCriticalSection(&w->lock);
-        int have = (w->n > 0 || w->dropped > 0);
-        LeaveCriticalSection(&w->lock);
-        if (!have) {
-            DWORD wr = WaitForSingleObject(w->dataEv, (DWORD)tmo);
-            if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
-                return mt_error(interp, "WATCH", "oserror", "waiting for watch events failed");
-        }
-    }
+    DWORD wr = WaitForSingleObject(w->dataEv, (DWORD)tmo);
+    if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT)
+        return mt_error(interp, "WATCH", "oserror", "waiting for watch events failed");
 
     EnterCriticalSection(&w->lock);
-    if (w->failed) {
+    /* Windows tells a rename as two changes. The second one is on its way, unless it
+     * was lost. */
+    const ULONGLONG until = GetTickCount64() + 250;
+    for (ULONGLONG now; !raw && !w->failed && w->renaming > 0 && (now = GetTickCount64()) < until;) {
+        ResetEvent(w->dataEv);
+        LeaveCriticalSection(&w->lock);
+        (void)WaitForSingleObject(w->dataEv, (DWORD)(until - now));
+        EnterCriticalSection(&w->lock);
+    }
+    /* What arrived before a failure is still told; the failure comes with the
+     * next read. */
+    if (w->failed && w->n == 0 && w->dropped == 0) {
         DWORD watch_error = w->error;
         LeaveCriticalSection(&w->lock);
-        char msg[96];
-        snprintf(msg, sizeof msg, "directory watch failed (error %lu)", (unsigned long)watch_error);
-        return mt_error(interp, "WATCH", "oserror", msg);
+        return mt_errorf(interp, "WATCH", "oserror", "the watch of \"%s\" ended: Windows error %lu%s", w->dir_path,
+                         (unsigned long)watch_error,
+                         watch_error == ERROR_ACCESS_DENIED ? ", the directory was deleted or access to it withdrawn" : "");
     }
     size_t n = w->n;
     wevent *ev = w->ev;
     int dropped = w->dropped;
-    w->ev = NULL; w->n = 0; w->cap = 0; w->dropped = 0;
-    ResetEvent(w->dataEv);
+    w->ev = NULL; w->n = 0; w->cap = 0; w->bytes = 0; w->renaming = 0; w->dropped = 0;
+    if (!w->failed) ResetEvent(w->dataEv);
     LeaveCriticalSection(&w->lock);
 
     Tcl_Obj *out = Tcl_NewListObj(0, NULL);
@@ -2621,45 +2746,58 @@ static int WatchCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
                 watch_event_obj(ev[i].path, watch_action_name(ev[i].action), NULL));
         }
     } else {
-        /* Coalesce deterministically per read batch. Action precedence is
-         * removed, added, renamed, then modified. */
-        for (size_t i = 0; i < n; i++) {
-            if (ev[i].action != FILE_ACTION_RENAMED_OLD_NAME || ev[i].done) continue;
-            for (size_t j = i + 1; j < n; j++) {
-                if (!ev[j].done && ev[j].action == FILE_ACTION_RENAMED_NEW_NAME) {
-                    ev[j].from = ev[i].path;   /* borrowed; freed with ev[i] */
-                    ev[i].done = 1;
-                    break;
-                }
-            }
-        }
-        for (size_t i = 0; i < n; i++) {
-            if (ev[i].done || ev[i].path == NULL) continue;
-            const char *path = ev[i].path;
-            int removed = 0, added = 0, renamed = 0;
-            const char *from = NULL;
-            for (size_t j = i; j < n; j++) {
-                if (ev[j].done || ev[j].path == NULL || strcmp(ev[j].path, path) != 0) continue;
-                switch (ev[j].action) {
-                    /* These are monotonic observations. Clearing the opposite
-                     * flag made the last of removed/added win, so an identical
-                     * batch could violate the documented precedence solely
-                     * because Windows reported its lower-priority event later. */
-                    case FILE_ACTION_REMOVED:          removed = 1; break;
-                    case FILE_ACTION_ADDED:            added = 1; break;
-                    case FILE_ACTION_RENAMED_NEW_NAME: renamed = 1; if (ev[j].from) from = ev[j].from; break;
-                    default: break;
-                }
-                if (j != i) ev[j].done = 1;
-            }
-            const char *act = removed ? "removed" : added ? "added"
-                            : renamed ? "renamed" : watch_action_name(ev[i].action);
-            Tcl_ListObjAppendElement(interp, out, watch_event_obj(path, act, from));
-        }
+        watch_summary(out, ev, n);
     }
     for (size_t i = 0; i < n; i++) free(ev[i].path);
     free(ev);
     Tcl_SetObjResult(interp, out);
+    return TCL_OK;
+}
+
+/* ---- for the Tcl part -------------------------------------------------- */
+
+/* ::machteld::TokenNumber: the number of a token that Tcl code hands out. */
+static int TokenNumberCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    (void)cd;
+    if (objc != 1) { Tcl_WrongNumArgs(interp, 1, objv, NULL); return TCL_ERROR; }
+    Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)next_token()));
+    return TCL_OK;
+}
+
+/* ::machteld::EventLoops: how many event loops run on this thread, one within the
+ * other. Tcl calls event handlers from the two functions below and from nowhere
+ * else, whatever it is that waits: vwait, update, a dialog, an open menu, in this
+ * interpreter or in another one. So a handler runs when there are more of them
+ * than before. Tcl does not tell their number, but the stack shows it. */
+static int EventLoopsCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    enum { PART = 256 };
+    void *caller[PART];
+    int loops = 0;
+    (void)cd;
+    if (objc != 1) { Tcl_WrongNumArgs(interp, 1, objv, NULL); return TCL_ERROR; }
+    for (ULONG seen = 0, found = PART; found == PART; seen += PART) {
+        found = RtlCaptureStackBackTrace(seen, PART, caller, NULL);
+        for (ULONG i = 0; i < found; i++) {
+            DWORD64 image = 0;
+            const RUNTIME_FUNCTION *function = RtlLookupFunctionEntry((DWORD64)(uintptr_t)caller[i], &image, NULL);
+            uintptr_t start = function != NULL ? (uintptr_t)image + function->BeginAddress : 0;
+            loops += start == (uintptr_t)Tcl_DoOneEvent || start == (uintptr_t)Tcl_ServiceAll;
+        }
+    }
+    Tcl_SetObjResult(interp, Tcl_NewIntObj(loops));
+    return TCL_OK;
+}
+
+/* ::machteld::ScopeChildren number: the children that the body of a scope started. */
+static int ScopeChildrenCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    Tcl_WideInt number;
+    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "number"); return TCL_ERROR; }
+    if (Tcl_GetWideIntFromObj(interp, objv[1], &number) != TCL_OK) return TCL_ERROR;
+    Tcl_Obj *tokens = Tcl_NewListObj(0, NULL);
+    for (child_t *c = ((proc_ctx *)cd)->children; c; c = c->next) {
+        if (c->scope == number) Tcl_ListObjAppendElement(interp, tokens, Tcl_NewStringObj(c->token, -1));
+    }
+    Tcl_SetObjResult(interp, tokens);
     return TCL_OK;
 }
 
@@ -2689,6 +2827,8 @@ static void proc_cleanup(void *cd) {
         (void)watch_free(ctx, w);
     }
     if (ctx->root) { wj_job_free(ctx->root); ctx->root = NULL; }
+    wj_desktop_free(ctx->desktop);
+    ctx->desktop = NULL;
 }
 
 static void proc_atexit(void *cd) {
@@ -2707,7 +2847,7 @@ static void proc_interp_delete(void *cd, Tcl_Interp *interp) {
 int Machteldproc_Init(Tcl_Interp *interp) {
     if (Tcl_GetAssocData(interp, "machteld::proc", NULL) != NULL) return TCL_OK;
     const char *err = NULL;
-    wj_job *root = wj_job_new(1, &err); /* closing the root kills every supervised tree */
+    wj_job *root = wj_job_new(&err); /* closing the root kills every supervised tree */
     if (root == NULL) {
         Tcl_SetObjResult(interp, Tcl_NewStringObj(err ? err : "root job creation failed", -1));
         return TCL_ERROR;
@@ -2733,6 +2873,9 @@ int Machteldproc_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::machteld::detach", DetachCmd, ctx, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::pty", PtyCmd, ctx, NULL);
     Tcl_CreateObjCommand(interp, "::machteld::watch", WatchCmd, ctx, NULL);
+    Tcl_CreateObjCommand(interp, "::machteld::TokenNumber", TokenNumberCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::machteld::EventLoops", EventLoopsCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::machteld::ScopeChildren", ScopeChildrenCmd, ctx, NULL);
     Tcl_CreateExitHandler(proc_atexit, ctx);
     Tcl_SetAssocData(interp, "machteld::proc", proc_interp_delete, ctx);
     return TCL_OK;

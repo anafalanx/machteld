@@ -106,23 +106,81 @@ proc ::machteld::manifest {} {
 ::machteld::MetaDefine manifest [dict create kind tcl args {} doc machteld/command/manifest]
 ::machteld::MetaDefine scope [dict create kind tcl args {body} doc machteld/command/scope]
 
-# scope { body }: run body, then close (tree-kill) any children started within
-# it that are still alive at the closing brace -- bounded lifetime by lexical
-# structure. Pure Tcl over the child registry; nests naturally (each scope
-# touches only the children born inside it). Runs the cleanup even if body
-# throws, and re-raises the body's result/error unchanged.
-proc ::machteld::scope {body} {
-    set before [::machteld::child list]
-    catch {uplevel 1 $body} result options
-    foreach c [::machteld::child list] {
-        if {$c ni $before} {
-            catch {::machteld::child close $c}
-        }
+# scope { body }: run body, then close (tree-kill) the children that it started
+# and the pools that it created -- bounded lifetime by lexical structure. It nests
+# naturally. The cleanup also runs when the body throws, and the body's
+# result or error goes on unchanged.
+#
+# "That it started" means by the body's own commands, however deep they call, also
+# through a coroutine that they resume. While a body waits, the event loop calls
+# handlers that have nothing to do with it: a timer of another part of the program,
+# a pool that replaces a worker. And while a body in a coroutine is suspended, other
+# code runs. What those start is not the body's.
+namespace eval ::machteld {
+    # For each body that has begun, the innermost last: its number, its coroutine,
+    # and how many event loops ran when it got control.
+    variable SCOPES {}
+    variable SCOPE_LAST 0
+}
+
+# The scope to which a child or pool belongs that is started now, or 0. child start
+# asks. It is that of the innermost body that is not suspended, unless an event
+# handler runs: then there are more event loops than when that body got control.
+proc ::machteld::ScopeCurrent {} {
+    variable SCOPES
+    foreach scope [lreverse $SCOPES] {
+        lassign $scope number coroutine loops
+        if {[ScopeSleeps $coroutine]} continue
+        if {[EventLoops] == $loops} { return $number }
+        break
     }
+    return 0
+}
+
+# Whether a coroutine is suspended. Only then does Tcl run a probe in it.
+proc ::machteld::ScopeSleeps {coroutine} {
+    return [expr {$coroutine ne {} && ![catch {coroprobe $coroutine list}]}]
+}
+
+# Runs each time before a coroutine with open scopes goes on. They are the innermost
+# ones now, and only an event loop that begins from here on runs within their bodies.
+# A trace on yield would see the same, but slow down every coroutine there is.
+proc ::machteld::ScopeResumed {coroutine args} {
+    variable SCOPES
+    set loops [EventLoops]
+    if {[lrange [lindex $SCOPES end] 1 2] eq [list $coroutine $loops]} return
+    if {![ScopeSleeps $coroutine]} return ;# it runs already, and Tcl will say so
+    set own [lsearch -all -inline -exact -index 1 $SCOPES $coroutine]
+    set others [lsearch -all -inline -not -exact -index 1 $SCOPES $coroutine]
+    set SCOPES [concat $others [lmap scope $own {lreplace $scope 2 2 $loops}]]
+}
+
+proc ::machteld::scope {body} {
+    variable SCOPES
+    variable SCOPE_LAST
+    set number [incr SCOPE_LAST]
+    set coroutine [info coroutine]
+    # This variable ends with this procedure, also when the coroutine is deleted.
+    trace add variable number unset [list ::machteld::ScopeEnd $number $coroutine]
+    if {$coroutine ne {}} { trace add execution $coroutine enter [list ::machteld::ScopeResumed $coroutine] }
+    lappend SCOPES [list $number $coroutine [EventLoops]]
+    catch {uplevel 1 $body} result options
+    unset number
     # Returning through this procedure consumes one level. Restore that level
     # so the caller receives the same completion it would get from the body.
     dict incr options -level
     return -options $options $result
+}
+
+proc ::machteld::ScopeEnd {number coroutine args} {
+    variable SCOPES
+    variable POOL
+    set SCOPES [lsearch -all -inline -not -exact -index 0 $SCOPES $number]
+    if {$coroutine ne {}} { catch {trace remove execution $coroutine enter [list ::machteld::ScopeResumed $coroutine]} }
+    dict for {token pool} $POOL {
+        if {[dict get $pool scope] == $number} { catch {PoolClose $token} }
+    }
+    foreach token [ScopeChildren $number] { catch {::machteld::child close $token} }
 }
 
 # Remove ANSI/VT escape sequences from text, so output captured from a
@@ -189,7 +247,7 @@ proc ::machteld::_dur2ms {dom d} {
     return [expr {$normalized * $factor}]
 }
 
-# pty: extend the C core (spawn/send/read/close/list) with a Tcl-level `expect`,
+# pty: extend the C core (spawn/send/read/resize/close/list) with a Tcl-level `expect`,
 # an interaction loop layered over `pty read`. The C command is renamed aside and
 # a namespace ensemble re-presents it as `pty` with the extra subcommand.
 if {[info commands ::machteld::pty] ne ""} {
@@ -253,6 +311,7 @@ if {[info commands ::machteld::pty] ne ""} {
         spawn  {::machteld::PtyCore spawn}
         send   {::machteld::PtyCore send}
         read   {::machteld::PtyCore read}
+        resize {::machteld::PtyCore resize}
         close  {::machteld::PtyCore close}
         list   {::machteld::PtyCore list}
         info   {::machteld::PtyCore info}

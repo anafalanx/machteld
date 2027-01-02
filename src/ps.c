@@ -35,11 +35,12 @@
 #include <string.h>
 #include <stdlib.h>
 
-static int ps_error(Tcl_Interp *interp, const char *code, const char *msg) {
-    Tcl_SetObjResult(interp, Tcl_NewStringObj(msg, -1));
+static int ps_error(Tcl_Interp *interp, const char *code, Tcl_Obj *message) {
+    Tcl_SetObjResult(interp, message);
     Tcl_SetErrorCode(interp, "MACHTELD", "MTPS", code, (char *)NULL);
     return TCL_ERROR;
 }
+#define ps_errorf(interp, code, ...) ps_error(interp, code, Tcl_ObjPrintf(__VA_ARGS__))
 
 /* FILETIME is 100ns units. Windows epoch is 1601; Unix is 1970. */
 static Tcl_WideInt ft_to_100ns(const FILETIME *ft) {
@@ -56,8 +57,17 @@ static void dict_put_wide(Tcl_Obj *d, const char *k, Tcl_WideInt v) {
     Tcl_DictObjPut(NULL, d, Tcl_NewStringObj(k, -1), Tcl_NewWideIntObj(v));
 }
 
-/* One row. `snap` fields are always present; the rest need a handle. */
+/* One row. `snap` fields are always present; the rest need a handle. NULL for a
+ * process that has ended: Windows lists it for as long as any program holds a
+ * handle to it, but there is nothing left of it to see or to end. */
 static Tcl_Obj *ps_row(DWORD pid, DWORD ppid, const wchar_t *name, DWORD threads) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (h != NULL && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+        CloseHandle(h);
+        return NULL;
+    }
+    if (h == NULL) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+
     Tcl_Obj *d = Tcl_NewDictObj();
     char *nm = mt_wide_to_utf8(name, -1);
     dict_put_wide(d, "pid", (Tcl_WideInt)pid);
@@ -66,7 +76,6 @@ static Tcl_Obj *ps_row(DWORD pid, DWORD ppid, const wchar_t *name, DWORD threads
     free(nm);
     dict_put_wide(d, "threads", (Tcl_WideInt)threads);
 
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (h == NULL) {
         /* Denied or gone. Say so, and leave the unreadable fields empty rather
          * than zero -- 0 bytes of memory and "unknown" must not look alike. */
@@ -119,7 +128,7 @@ static Tcl_Obj *ps_row(DWORD pid, DWORD ppid, const wchar_t *name, DWORD threads
     return d;
 }
 
-/* Terminate one pid. Returns NULL on success, or a code for the caller to raise.
+/* End one process. Returns NULL on success, or a code for the caller to raise.
  *
  * THE CORPSE CASE. TerminateProcess on a process that has ALREADY exited fails
  * with ERROR_ACCESS_DENIED -- indistinguishable, at the call site, from a
@@ -131,236 +140,192 @@ static Tcl_Obj *ps_row(DWORD pid, DWORD ppid, const wchar_t *name, DWORD threads
  * window for this is not narrow. The exit code tells the two apart, so the query
  * right is asked for alongside TERMINATE and the failure is re-read before it is
  * reported. */
-static const char *ps_kill_one(DWORD pid, unsigned code) {
-    int can_query = 1;
-    HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (h == NULL) {
-        /* A token may be permitted to kill but not to inspect; ask for less. */
-        can_query = 0;
-        h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-    }
-    if (h == NULL) {
-        DWORD e = GetLastError();
-        if (e == ERROR_INVALID_PARAMETER) return "notfound";
-        return "denied";
-    }
-    const char *r = NULL;
-    if (!TerminateProcess(h, code)) {
-        DWORD ec = 0;
-        r = (can_query && GetExitCodeProcess(h, &ec) && ec != STILL_ACTIVE)
-            ? "notfound" : "denied";
-    }
-    CloseHandle(h);
-    return r;
+static const char *ps_end(HANDLE process) {
+    DWORD code = STILL_ACTIVE;
+    if (TerminateProcess(process, 1)) return NULL;
+    return GetExitCodeProcess(process, &code) && code != STILL_ACTIVE ? "notfound" : "denied";
 }
+
+static const char *ps_kill_one(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    /* A token may be permitted to kill but not to inspect; ask for less. */
+    if (h == NULL) h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    if (h == NULL) return GetLastError() == ERROR_INVALID_PARAMETER ? "notfound" : "denied";
+    const char *reason = ps_end(h);
+    CloseHandle(h);
+    return reason;
+}
+
+/* ---- kill -tree --------------------------------------------------------- *
+ *
+ * Windows keeps no tree. All it tells is the number of the process that started
+ * another one, and it gives the number of an ended process to a new one. So
+ * the number alone can lead to a stranger: to the child of an earlier process that
+ * had the same number as this one. A child is never older than its parent, which
+ * sorts those out. And a process opened here counts only when it was there
+ * before the snapshot; otherwise its number has changed hands since. Each one
+ * is ended through the handle it was judged by. What cannot be judged is left
+ * alone. */
 
 typedef struct {
-    DWORD pid;
-    DWORD ppid;
-    int depth;
+    DWORD pid, ppid;
+    HANDLE process;
+    Tcl_WideInt created;
 } ps_node;
 
-static int ps_depth_desc(const void *a, const void *b) {
-    const ps_node *x = (const ps_node *)a;
-    const ps_node *y = (const ps_node *)b;
-    if (x->depth != y->depth) return y->depth - x->depth;
-    return x->pid < y->pid ? -1 : x->pid > y->pid;
+/* Look at a process of the snapshot. NULL when it is still that one and its age
+ * is known; otherwise why not, as a code. */
+static const char *ps_look(ps_node *n, Tcl_WideInt taken) {
+    FILETIME created, exited, kernel, user;
+    n->process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, n->pid);
+    if (n->process == NULL) n->process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, n->pid);
+    if (n->process == NULL) return GetLastError() == ERROR_INVALID_PARAMETER ? "notfound" : "denied";
+    if (!GetProcessTimes(n->process, &created, &exited, &kernel, &user)) return "denied";
+    n->created = ft_to_100ns(&created);
+    return n->created <= taken ? NULL : "notfound";
 }
 
+static void ps_failed(Tcl_Obj *failed, DWORD pid, const char *code) {
+    Tcl_Obj *row = Tcl_NewDictObj();
+    dict_put_wide(row, "pid", (Tcl_WideInt)pid);
+    dict_put_str(row, "code", code);
+    Tcl_ListObjAppendElement(NULL, failed, row);
+}
+
+/* All processes there are; NULL when Windows does not tell or memory is out. */
+static ps_node *ps_snapshot(size_t *count) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return NULL;
+    ps_node *nodes = NULL;
+    size_t n = 0, room = 0;
+    PROCESSENTRY32W pe = { .dwSize = sizeof pe };
+    BOOL more = Process32FirstW(snap, &pe);
+    for (; more; more = Process32NextW(snap, &pe)) {
+        if (n == room) {
+            room = room ? room * 2 : 512;
+            ps_node *grown = (ps_node *)realloc(nodes, room * sizeof(*nodes));
+            if (grown == NULL) break;
+            nodes = grown;
+        }
+        nodes[n++] = (ps_node){ .pid = pe.th32ProcessID, .ppid = pe.th32ParentProcessID };
+    }
+    if (more || GetLastError() != ERROR_NO_MORE_FILES) {
+        free(nodes);
+        nodes = NULL;
+    }
+    CloseHandle(snap);
+    *count = n;
+    return nodes;
+}
+
+/* End `pid` and its descendants, the deepest first. Adds to the lists of ended
+ * processes and of failures. Returns 0 when there is no snapshot to go by. */
+static int ps_kill_tree(DWORD pid, Tcl_Obj *killed, Tcl_Obj *failed) {
+    FILETIME now;
+    size_t count = 0, members = 0;
+    ps_node *nodes = ps_snapshot(&count);
+    if (nodes == NULL) return 0;
+    GetSystemTimePreciseAsFileTime(&now);
+    Tcl_WideInt taken = ft_to_100ns(&now);
+    size_t *tree = (size_t *)malloc((count + 1) * sizeof(*tree)); /* places in nodes, parents first */
+    if (tree == NULL) { free(nodes); return 0; }
+
+    const char *root_code = "notfound";
+    for (size_t i = 0; i < count; i++) {
+        if (nodes[i].pid != pid) continue;
+        root_code = ps_look(&nodes[i], taken);
+        if (root_code == NULL) tree[members++] = i;
+        break;
+    }
+    for (size_t at = 0; at < members; at++) {
+        const ps_node *parent = &nodes[tree[at]];
+        for (size_t i = 0; i < count; i++) {
+            if (nodes[i].ppid != parent->pid || nodes[i].process != NULL || nodes[i].pid == 0 || nodes[i].pid == 4)
+                continue;
+            const char *code = ps_look(&nodes[i], taken);
+            if (code == NULL && nodes[i].created >= parent->created) tree[members++] = i;
+            else if (code != NULL && strcmp(code, "denied") == 0) ps_failed(failed, nodes[i].pid, code);
+        }
+    }
+    while (members > 0) {
+        const ps_node *n = &nodes[tree[--members]];
+        const char *code = ps_end(n->process);
+        if (code == NULL) Tcl_ListObjAppendElement(NULL, killed, Tcl_NewWideIntObj((Tcl_WideInt)n->pid));
+        else ps_failed(failed, n->pid, code);
+    }
+    if (root_code != NULL) ps_failed(failed, pid, root_code);
+    for (size_t i = 0; i < count; i++) if (nodes[i].process != NULL) CloseHandle(nodes[i].process);
+    free(tree);
+    free(nodes);
+    return 1;
+}
+
+static const char ps_usage[] = "usage: mtps list | mtps info pid | mtps kill pid ?-tree?";
 static int PsCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd;
     static const char *const subs[] = { "list", "info", "kill", NULL };
     enum { LIST, INFO, KILL };
     int idx;
-    if (objc < 2) {
-        Tcl_WrongNumArgs(interp, 1, objv, "subcommand ?arg ...?");
-        return TCL_ERROR;
-    }
-    if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK) return TCL_ERROR;
+    if (objc < 2 || Tcl_GetIndexFromObj(NULL, objv[1], subs, "subcommand", TCL_EXACT, &idx) != TCL_OK ||
+        (idx == LIST && objc != 2) || (idx == INFO && objc != 3) ||
+        (idx == KILL && objc != 3 && (objc != 4 || strcmp(Tcl_GetString(objv[3]), "-tree") != 0)))
+        return ps_errorf(interp, "usage", "%s", ps_usage);
 
-    /* `kill` has one exact optional word.  Reject missing/extra words before
-     * PID conversion so every arity failure has the native MTPS contract. */
-    if (idx == KILL && objc != 3 && objc != 4) {
-        return ps_error(interp, "usage", "usage: mtps kill pid ?-tree?");
-    }
+    Tcl_WideInt pid = -1;
+    if (idx != LIST && (Tcl_GetWideIntFromObj(NULL, objv[2], &pid) != TCL_OK || pid < 0 || pid > 0xFFFFFFFFLL))
+        return ps_errorf(interp, "badvalue", "bad pid \"%s\": expected an integer from 0 to 4294967295",
+                         Tcl_GetString(objv[2]));
 
-    if (idx == LIST) {
-        if (objc != 2) { Tcl_WrongNumArgs(interp, 2, objv, ""); return TCL_ERROR; }
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap == INVALID_HANDLE_VALUE) return ps_error(interp, "oserror", "cannot snapshot processes");
-        PROCESSENTRY32W pe;
-        pe.dwSize = sizeof pe;
-        Tcl_Obj *out = Tcl_NewListObj(0, NULL);
-        BOOL more = Process32FirstW(snap, &pe);
-        if (more) {
-            do {
-                Tcl_ListObjAppendElement(interp, out,
-                    ps_row(pe.th32ProcessID, pe.th32ParentProcessID, pe.szExeFile, pe.cntThreads));
-            } while (Process32NextW(snap, &pe));
-            if (GetLastError() != ERROR_NO_MORE_FILES) {
-                CloseHandle(snap);
-                return ps_error(interp, "oserror", "process enumeration failed");
+    if (idx == KILL) {
+        if (pid == 0 || pid == 4)
+            return ps_errorf(interp, "denied", "process %d is Windows itself and cannot be ended", (int)pid);
+        Tcl_Obj *killed = Tcl_NewListObj(0, NULL), *failed = Tcl_NewListObj(0, NULL);
+        Tcl_Obj *result = Tcl_NewDictObj();
+        Tcl_DictObjPut(NULL, result, Tcl_NewStringObj("killed", -1), killed);
+        Tcl_DictObjPut(NULL, result, Tcl_NewStringObj("failed", -1), failed);
+        if (objc == 4) {
+            if (!ps_kill_tree((DWORD)pid, killed, failed)) {
+                Tcl_BounceRefCount(result);
+                return ps_errorf(interp, "oserror", "cannot take a snapshot of the processes");
             }
-        } else if (GetLastError() != ERROR_NO_MORE_FILES) {
-            CloseHandle(snap);
-            return ps_error(interp, "oserror", "process enumeration failed");
+        } else {
+            const char *code = ps_kill_one((DWORD)pid);
+            if (code != NULL) {
+                Tcl_BounceRefCount(result);
+                return strcmp(code, "notfound") == 0
+                           ? ps_errorf(interp, code, "no process %lu", (unsigned long)pid)
+                           : ps_errorf(interp, code, "Windows does not let this user end process %lu", (unsigned long)pid);
+            }
+            Tcl_ListObjAppendElement(NULL, killed, Tcl_NewWideIntObj(pid));
         }
-        CloseHandle(snap);
-        Tcl_SetObjResult(interp, out);
+        Tcl_SetObjResult(interp, result);
         return TCL_OK;
     }
 
-    if (objc < 3) { Tcl_WrongNumArgs(interp, 2, objv, "pid ?arg?"); return TCL_ERROR; }
-    Tcl_WideInt wpid;
-    if (Tcl_GetWideIntFromObj(interp, objv[2], &wpid) != TCL_OK) {
-        return ps_error(interp, "badvalue", "pid must be an integer");
+    /* LIST and INFO read the same snapshot; INFO keeps one row of it. */
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return ps_errorf(interp, "oserror", "cannot take a snapshot of the processes");
+    PROCESSENTRY32W pe = { .dwSize = sizeof pe };
+    Tcl_Obj *rows = Tcl_NewListObj(0, NULL), *row = NULL;
+    BOOL more = Process32FirstW(snap, &pe);
+    for (; more; more = Process32NextW(snap, &pe)) {
+        if (idx == INFO && pe.th32ProcessID != (DWORD)pid) continue;
+        row = ps_row(pe.th32ProcessID, pe.th32ParentProcessID, pe.szExeFile, pe.cntThreads);
+        if (row != NULL && idx == LIST) Tcl_ListObjAppendElement(NULL, rows, row);
+        if (idx == INFO) break;
     }
-    if (wpid < 0 || wpid > 0xFFFFFFFFLL) return ps_error(interp, "badvalue", "pid out of range");
-    DWORD pid = (DWORD)wpid;
-
-    if (idx == INFO) {
-        if (objc != 3) { Tcl_WrongNumArgs(interp, 2, objv, "pid"); return TCL_ERROR; }
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap == INVALID_HANDLE_VALUE) return ps_error(interp, "oserror", "cannot snapshot processes");
-        PROCESSENTRY32W pe;
-        pe.dwSize = sizeof pe;
-        Tcl_Obj *row = NULL;
-        BOOL more = Process32FirstW(snap, &pe);
-        if (more) {
-            do {
-                if (pe.th32ProcessID == pid) {
-                    row = ps_row(pe.th32ProcessID, pe.th32ParentProcessID, pe.szExeFile, pe.cntThreads);
-                    break;
-                }
-                more = Process32NextW(snap, &pe);
-            } while (more);
-            if (row == NULL && GetLastError() != ERROR_NO_MORE_FILES) {
-                CloseHandle(snap);
-                return ps_error(interp, "oserror", "process enumeration failed");
-            }
-        } else if (GetLastError() != ERROR_NO_MORE_FILES) {
-            CloseHandle(snap);
-            return ps_error(interp, "oserror", "process enumeration failed");
-        }
-        CloseHandle(snap);
-        if (row == NULL) return ps_error(interp, "notfound", "no such process");
-        Tcl_SetObjResult(interp, row);
+    int complete = more || GetLastError() == ERROR_NO_MORE_FILES;
+    CloseHandle(snap);
+    if (complete && idx == LIST) {
+        Tcl_SetObjResult(interp, rows);
         return TCL_OK;
     }
-
-    /* KILL. -tree walks ONE snapshot and kills descendants before the root.
-     * Best-effort by construction and documented as such: a tree that is still
-     * forking can outrun any snapshot, and a pid that exits mid-walk may be
-     * reused. For a tree machteld STARTED, `child kill` is exact instead --
-     * the job object holds the whole tree by identity, not by pid. */
-    if (idx != KILL) {
-        return TCL_ERROR; /* unreachable: the exact index table is exhaustive */
-    }
-    int tree = 0;
-    unsigned code = 1;
-    if (objc == 4) {
-        if (strcmp(Tcl_GetString(objv[3]), "-tree") != 0) {
-            return ps_error(interp, "usage", "unknown option");
-        }
-        tree = 1;
-    }
-    if (pid == 0 || pid == 4) {
-        return ps_error(interp, "denied", "the system process cannot be terminated");
-    }
-
-    Tcl_Obj *killed_list = Tcl_NewListObj(0, NULL);
-    Tcl_Obj *failed_list = Tcl_NewListObj(0, NULL);
-    if (tree) {
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap == INVALID_HANDLE_VALUE) return ps_error(interp, "oserror", "cannot snapshot processes");
-        ps_node *nodes = NULL;
-        size_t n = 0, cap = 0;
-        PROCESSENTRY32W pe;
-        pe.dwSize = sizeof pe;
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                if (n == cap) {
-                    size_t next = cap ? cap * 2 : 256;
-                    if (next < cap || next > SIZE_MAX / sizeof(*nodes)) {
-                        free(nodes); CloseHandle(snap);
-                        return ps_error(interp, "oserror", "process snapshot is too large");
-                    }
-                    ps_node *grown = (ps_node *)realloc(nodes, next * sizeof(*nodes));
-                    if (grown == NULL) {
-                        free(nodes); CloseHandle(snap);
-                        return ps_error(interp, "oserror", "out of memory taking process snapshot");
-                    }
-                    nodes = grown;
-                    cap = next;
-                }
-                nodes[n].pid = pe.th32ProcessID;
-                nodes[n].ppid = pe.th32ParentProcessID;
-                nodes[n].depth = nodes[n].pid == pid ? 0 : -1;
-                n++;
-            } while (Process32NextW(snap, &pe));
-            if (GetLastError() != ERROR_NO_MORE_FILES) {
-                free(nodes); CloseHandle(snap);
-                return ps_error(interp, "oserror", "process enumeration failed");
-            }
-        } else if (GetLastError() != ERROR_NO_MORE_FILES) {
-            free(nodes); CloseHandle(snap);
-            return ps_error(interp, "oserror", "process enumeration failed");
-        }
-        CloseHandle(snap);
-        /* Repeatedly assign depth from the selected root. This reaches an
-         * arbitrary-depth snapshot without assuming enumeration order. */
-        for (size_t pass = 0; pass < n; pass++) {
-            int changed = 0;
-            for (size_t i = 0; i < n; i++) {
-                if (nodes[i].depth >= 0) continue;
-                for (size_t j = 0; j < n; j++) {
-                    if (nodes[j].depth >= 0 && nodes[i].ppid == nodes[j].pid &&
-                            nodes[i].pid != 0 && nodes[i].pid != 4) {
-                        nodes[i].depth = nodes[j].depth + 1;
-                        changed = 1;
-                        break;
-                    }
-                }
-            }
-            if (!changed) break;
-        }
-        qsort(nodes, n, sizeof(*nodes), ps_depth_desc);
-        for (size_t i = 0; i < n; i++) {
-            if (nodes[i].depth < 0 || nodes[i].pid == pid) continue;
-            const char *err = ps_kill_one(nodes[i].pid, code);
-            if (err == NULL) {
-                Tcl_ListObjAppendElement(interp, killed_list,
-                    Tcl_NewWideIntObj((Tcl_WideInt)nodes[i].pid));
-            } else {
-                Tcl_Obj *row = Tcl_NewDictObj();
-                dict_put_wide(row, "pid", (Tcl_WideInt)nodes[i].pid);
-                dict_put_str(row, "code", err);
-                Tcl_ListObjAppendElement(interp, failed_list, row);
-            }
-        }
-        free(nodes);
-    }
-    const char *err = ps_kill_one(pid, code);
-    if (!tree && err != NULL) {
-        return ps_error(interp, err,
-            strcmp(err, "notfound") == 0 ? "no such process" : "cannot terminate that process");
-    }
-    if (err == NULL) {
-        Tcl_ListObjAppendElement(interp, killed_list,
-            Tcl_NewWideIntObj((Tcl_WideInt)pid));
-    } else {
-        Tcl_Obj *row = Tcl_NewDictObj();
-        dict_put_wide(row, "pid", (Tcl_WideInt)pid);
-        dict_put_str(row, "code", err);
-        Tcl_ListObjAppendElement(interp, failed_list, row);
-    }
-    Tcl_Obj *result = Tcl_NewDictObj();
-    Tcl_DictObjPut(NULL, result, Tcl_NewStringObj("killed", -1), killed_list);
-    Tcl_DictObjPut(NULL, result, Tcl_NewStringObj("failed", -1), failed_list);
-    Tcl_SetObjResult(interp, result);
+    Tcl_BounceRefCount(rows);
+    if (!complete) return ps_errorf(interp, "oserror", "the list of processes broke off");
+    if (row == NULL) return ps_errorf(interp, "notfound", "no process %lu", (unsigned long)pid);
+    Tcl_SetObjResult(interp, row);
     return TCL_OK;
 }
-
 int Machteldps_Init(Tcl_Interp *interp) {
     if (Tcl_CreateObjCommand(interp, "::machteld::mtps", PsCmd, NULL, NULL) == NULL) {
         return TCL_ERROR;

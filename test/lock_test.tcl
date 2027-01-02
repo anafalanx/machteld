@@ -9,6 +9,11 @@ if {[llength $argv]} {
             puts [expr {$token eq "" ? "busy" : "acquired"}]
             if {$token ne ""} { lock release $token }
         }
+        reader {
+            set f [open $path rb]
+            puts [expr {$token eq "" ? "busy" : "acquired"}]:[read $f]
+            close $f
+        }
         owner {
             if {$token eq ""} { error "test owner could not acquire the lock" }
             close [open $ready {WRONLY CREAT EXCL}]
@@ -27,8 +32,8 @@ proc refused {code command} {
     expr {[catch {uplevel 1 $command} message options] &&
             [dict get $options -errorcode] eq [list MACHTELD LOCK $code]}
 }
-proc contender {path} {
-    set r [run -timeout 20s -- [info nameofexecutable] $::script contender $path]
+proc contender {path {role contender}} {
+    set r [run -timeout 20s -- [info nameofexecutable] $::script $role $path]
     if {[dict get $r status] ne "ok" || [dict get $r exit] != 0} {
         error "contender failed: $r"
     }
@@ -69,6 +74,27 @@ try {
     lock release $token
     set f [open $path rb]
     try { check "acquiring an existing file preserves its data" [expr {[read $f] eq "already here"}] } finally { close $f }
+
+    # The file is there to be read: it can say who has the lock. Nobody else may
+    # have to share it in any special way for that.
+    set token [lock try $path]
+    set f [open $path wb]
+    puts -nonewline $f "held by [pid]"
+    close $f
+    set f [open $path rb]
+    try { check "the owner can write to the file it holds, and read it" [expr {[read $f] eq "held by [pid]"}] } finally { close $f }
+    check "another process reads who holds the lock" [expr {[contender $path reader] eq "busy:held by [pid]"}]
+    package require cffi
+    set kernel [cffi::Wrapper new kernel32.dll]
+    $kernel function CreateFileW ulonglong {name winstring access uint share uint security ulonglong how uint flags uint template ulonglong}
+    $kernel function CloseHandle int {handle ulonglong}
+    try {
+        # GENERIC_READ, and nobody may write meanwhile: what many programs ask for.
+        set handle [CreateFileW [file nativename $path] 0x80000000 1 0 3 0 0]
+        check "a reader that lets nobody write can open the held file" [expr {$handle != (1 << 64) - 1}]
+        CloseHandle $handle
+    } finally { $kernel destroy }
+    lock release $token
 
     set ready [file join $work ready]
     set owner [child start -timeout 45s -- [info nameofexecutable] $script owner $path $ready]

@@ -51,12 +51,18 @@ try {
 
 ## Constraints
 
-Use a writable, ordinary file on a native filesystem that supports Windows
+Use an ordinary file on a native filesystem that supports Windows
 byte-range locking. `try` creates an absent file and preserves its contents
-when it exists. Leave this file in place across releases. Only its first byte
-is locked, including when the file is empty. Every participant must use the
+when it exists. Leave this file in place across releases. Every participant must
+use the
 same file to coordinate access to any other application data. A token belongs
 to its creating interpreter and is suitable for one release.
+
+The lock is on one byte far beyond the contents, at offset 2^62. So everybody can
+read and write the file while it is held. Its owner can put its process ID there,
+for others to show. Versions before 31 locked the first byte. They do not see this
+lock, nor does this version see theirs: programs that share a lock file must all
+run 31 or later.
 
 ## Subcommands
 

@@ -55,262 +55,133 @@ static char *comspec_path(const char **err) {
     return NULL;
 }
 
-int wj_launch(const char *exe, int argc, const char *const *argv, const char *dir,
-              void *const *job_handles, int njobs, const wj_stdio *io,
-              wj_launch_mode mode, wj_window_mode window, void *env_block, int *pid, void **proc, const char **err) {
-    if (exe == NULL || exe[0] == '\0') { *err = "empty exe"; return -1; }
-    if (argc <= 0 || argv == NULL) { *err = "empty argv"; return -1; }
-    if (io == NULL || io->in == NULL || io->out == NULL || io->err == NULL) {
-        *err = "all three stdio handles must be non-NULL";
-        return -1;
+/* What CreateProcess objected to, in Windows' own words where it has some. */
+static const char *launch_error(const wj_start *s, DWORD code) {
+    static char text[2048];
+    wchar_t wide[256];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code,
+                             0, wide, (DWORD)(sizeof(wide) / sizeof(wide[0])), NULL);
+    while (n > 0 && (wide[n - 1] == L'\r' || wide[n - 1] == L'\n' || wide[n - 1] == L'.')) n--;
+    char *reason = n > 0 ? mt_wide_to_utf8(wide, (int)n) : NULL;
+    snprintf(text, sizeof(text), "cannot start \"%.700s\"%s%.700s%s: Windows error %lu%s%s", s->exe,
+             s->dir ? " in \"" : "", s->dir ? s->dir : "", s->dir ? "\"" : "",
+             (unsigned long)code, reason ? ", " : "", reason ? reason : "");
+    free(reason);
+    return text;
+}
+
+/* A process that is to outlive us may not stay in a job that ends with us.
+ *
+ * Being in a job says little by itself: current Windows keeps every process of
+ * a session in one. What counts is what the job around us does to its members.
+ * It lets them start others outside it, or it does not; and it ends them when
+ * it is closed, or it does not. Only a job that ends them and lets none leave
+ * rules out an independent process. Windows does not tell about jobs further out. */
+static int may_outlive_us(DWORD *flags, const char **err) {
+    BOOL in_job = FALSE;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = {0};
+    if (!IsProcessInJob(GetCurrentProcess(), NULL, &in_job) ||
+        (in_job && !QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation,
+                                              &info, sizeof(info), NULL))) {
+        *err = "cannot ask Windows about the job that this program runs in";
+        return 0;
     }
-    if (njobs < 0 || (njobs > 0 && job_handles == NULL) ||
-        (njobs == 0) != (mode == WJ_BREAKAWAY)) {
-        *err = "a supervised launch requires at least one job";
-        return -1;
+    DWORD limits = info.BasicLimitInformation.LimitFlags;
+    if (limits & JOB_OBJECT_LIMIT_BREAKAWAY_OK) {
+        *flags |= CREATE_BREAKAWAY_FROM_JOB;
+    } else if ((limits & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) &&
+               !(limits & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)) {
+        *err = "this program runs in a Windows job that ends every process in it and lets none leave; "
+               "a Machteld program allows it with: run -breakaway allow, or child start -breakaway allow";
+        return 0;
     }
-    for (int i = 0; i < njobs; i++) {
-        if (job_handles[i] == NULL) { *err = "job handle is NULL"; return -1; }
-    }
-    if (dir != NULL && dir[0] != '\0' && !path_is_absolute(exe)) {
-        *err = "exe must be an absolute path when dir is set";
-        return -1;
+    return 1;
+}
+
+/* CreateProcess takes a working directory of at most 258 characters, in no form
+ * that lifts that limit. */
+static wchar_t *working_directory(const wj_start *s, const char **err) {
+    wchar_t *dir = wj_short_path(s->dir, MAX_PATH - 2);
+    if (dir != NULL) return dir;
+    wchar_t *full = wj_long_path(s->dir);
+    DWORD attributes = full != NULL ? GetFileAttributesW(full) : INVALID_FILE_ATTRIBUTES;
+    free(full);
+    *err = launch_error(s, attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
+                               ? ERROR_FILENAME_EXCED_RANGE : ERROR_DIRECTORY);
+    return NULL;
+}
+
+/* The command line that lets cmd.exe run a batch file. cmd opens no file whose
+ * path has 260 characters or more, so such a one goes by its short name. */
+static char *batch_line(const wj_start *s, const char **err) {
+    char *line = NULL;
+    wchar_t *wide = wj_short_path(s->exe, MAX_PATH - 1);
+    char *script = wide != NULL ? mt_wide_to_utf8(wide, -1) : NULL;
+    free(wide);
+    if (script == NULL) *err = launch_error(s, ERROR_FILENAME_EXCED_RANGE);
+    else (void)wj_make_batch_cmdline(script, s->argc - 1, s->argv + 1, &line, err);
+    free(script);
+    return line;
+}
+
+int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
+    for (int i = 0; i < s->njobs; i++) {
+        if (s->jobs[i] == NULL) { *err = "the job is closed"; return -1; }
     }
 
     int      rc = -1;
     char    *cmdText = NULL;
-    char    *comspec = NULL;
     wchar_t *wApp = NULL, *wCmd = NULL, *wDir = NULL;
-    HANDLE  *jobs = NULL;
     LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
-    int      alInited = 0;
     HANDLE   dups[3] = { NULL, NULL, NULL };
     HANDLE   inheritList[3];
     int      ninherit = 0;
+    HANDLE   jobs[2];
+    DWORD    flags = EXTENDED_STARTUPINFO_PRESENT;
+    PROCESS_INFORMATION pi = {0};
+    STARTUPINFOEXW six = {0};
 
     /* Batch targets go through cmd.exe with a defensively quoted line; PE targets
      * use the CommandLineToArgvW convention. */
-    const char *appExe = exe;
-    if (wj_is_batch_target(exe)) {
-        comspec = comspec_path(err);
-        if (comspec == NULL) goto done;
-        const char *e2 = NULL;
-        if (wj_make_batch_cmdline(exe, argc - 1, argv + 1, &cmdText, &e2) != 0) {
-            *err = e2;
-            goto done;
-        }
-        appExe = comspec;
+    if (wj_is_batch_target(s->exe)) {
+        char *comspec = comspec_path(err);
+        if (comspec == NULL) return -1;
+        wApp = wj_long_path(comspec);
+        free(comspec);
+        cmdText = batch_line(s, err);
+        if (cmdText == NULL) goto done;
     } else {
-        cmdText = wj_make_cmdline(argc, argv);
+        wApp = wj_long_path(s->exe);
+        cmdText = wj_make_cmdline(s->argc, s->argv);
         if (cmdText == NULL) { *err = "out of memory"; goto done; }
     }
-
-    wApp = mt_utf8_to_wide(appExe);
     wCmd = mt_utf8_to_wide(cmdText); /* CreateProcessW may modify this buffer: it's our own copy */
     if (wApp == NULL || wCmd == NULL) { *err = "bad executable path or command line"; goto done; }
-    if (dir != NULL && dir[0] != '\0') {
-        wDir = mt_utf8_to_wide(dir);
-        if (wDir == NULL) { *err = "bad working directory"; goto done; }
-    }
+    if (s->dir != NULL && (wDir = working_directory(s, err)) == NULL) goto done;
 
-    /* Duplicate each DISTINCT stdio handle into a private, inheritable copy; we
-     * never mutate the caller's handles, and only our dups can be inherited. */
-    HANDLE cur = GetCurrentProcess();
-    HANDLE origs[3] = { (HANDLE)io->in, (HANDLE)io->out, (HANDLE)io->err };
-    for (int i = 0; i < 3; i++) {
-        int prior = -1;
-        for (int k = 0; k < i; k++) {
-            if (origs[k] == origs[i]) { prior = k; break; }
-        }
-        if (prior >= 0) { dups[i] = dups[prior]; continue; } /* shared handle: dup once */
-        HANDLE d = NULL;
-        if (!DuplicateHandle(cur, origs[i], cur, &d, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
-            *err = "DuplicateHandle failed";
-            goto done;
-        }
-        dups[i] = d;
-        inheritList[ninherit++] = d;
-    }
-
-    if (njobs > 0) {
-        jobs = (HANDLE *)malloc((size_t)njobs * sizeof(HANDLE));
-        if (jobs == NULL) { *err = "out of memory"; goto done; }
-        for (int i = 0; i < njobs; i++) jobs[i] = (HANDLE)job_handles[i];
-    }
-
-    SIZE_T alSize = 0;
-    DWORD attrCount = njobs > 0 ? 2 : 1;
-    InitializeProcThreadAttributeList(NULL, attrCount, 0, &alSize);
-    if (alSize == 0) { *err = "InitializeProcThreadAttributeList failed"; goto done; }
-    al = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(alSize);
-    if (al == NULL || !InitializeProcThreadAttributeList(al, attrCount, 0, &alSize)) {
-        *err = "InitializeProcThreadAttributeList failed";
-        goto done;
-    }
-    alInited = 1;
     /* JOB_LIST: born into the jobs at spawn time. HANDLE_LIST: restrict
-     * inheritance to exactly the stdio dups. Both buffers outlive the spawn. */
-    if (njobs > 0) {
-        if (!UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                                       jobs, (size_t)njobs * sizeof(HANDLE), NULL, NULL)) {
-            *err = "UpdateProcThreadAttribute(JOB_LIST) failed";
-            goto done;
-        }
-    }
-    if (!UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   inheritList, (size_t)ninherit * sizeof(HANDLE), NULL, NULL)) {
-        *err = "UpdateProcThreadAttribute(HANDLE_LIST) failed";
-        goto done;
-    }
-
-    STARTUPINFOEXW six;
-    ZeroMemory(&six, sizeof(six));
-    six.StartupInfo.cb = sizeof(six);
-    six.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    if (window != WJ_WINDOW_DEFAULT) {
-        six.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
-        six.StartupInfo.wShowWindow = window == WJ_WINDOW_HIDDEN ? SW_HIDE : SW_SHOWNORMAL;
-    }
-    six.StartupInfo.hStdInput = dups[0];
-    six.StartupInfo.hStdOutput = dups[1];
-    six.StartupInfo.hStdError = dups[2];
-    six.lpAttributeList = al;
-
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&pi, sizeof(pi));
-    DWORD flags = EXTENDED_STARTUPINFO_PRESENT;
-    if (mode == WJ_BREAKAWAY) flags |= CREATE_BREAKAWAY_FROM_JOB;
-    if (mode == WJ_BREAKAWAY || window == WJ_WINDOW_VISIBLE) flags |= CREATE_SUSPENDED;
-    /* DETACHED_PROCESS controls console attachment only. Explicit pipes and
-     * both Job Objects still belong to the supervised launch. */
-    if (mode == WJ_NO_CONSOLE) flags |= DETACHED_PROCESS;
-    if (env_block) flags |= CREATE_UNICODE_ENVIRONMENT; /* a UTF-16 env block was supplied */
-    BOOL ok = CreateProcessW(wApp, wCmd, NULL, NULL, TRUE, flags, env_block, wDir, &six.StartupInfo, &pi);
-    if (!ok) {
-        static char cpErr[128];
-        snprintf(cpErr, sizeof(cpErr), "CreateProcess failed (error %lu)", (unsigned long)GetLastError());
-        *err = cpErr;
-        goto done;
-    }
-    if (mode == WJ_BREAKAWAY) {
-        BOOL inJob = FALSE;
-        if (!IsProcessInJob(pi.hProcess, NULL, &inJob) || inJob) {
-            TerminateProcess(pi.hProcess, 1);
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            *err = inJob ? "process did not break away from every enclosing job"
-                         : "cannot verify process breakaway";
-            goto done;
-        }
-    }
-    /* Windows may deny foreground permission. Launch is still successful:
-     * an attended child can be used without taking the user's focus. */
-    if (window == WJ_WINDOW_VISIBLE) (void)AllowSetForegroundWindow(pi.dwProcessId);
-    if (flags & CREATE_SUSPENDED) {
-        if (ResumeThread(pi.hThread) == (DWORD)-1) {
-            TerminateProcess(pi.hProcess, 1);
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            *err = "ResumeThread failed";
-            goto done;
-        }
-    }
-    CloseHandle(pi.hThread);
-    *pid = (int)pi.dwProcessId;
-    *proc = (void *)pi.hProcess;
-    rc = 0;
-
-done:
-    if (alInited) DeleteProcThreadAttributeList(al);
-    free(al);
-    free(jobs);
-    for (int i = 0; i < ninherit; i++) {
-        CloseHandle(inheritList[i]); /* the child holds its own inherited copies now */
-    }
-    free(wApp);
-    free(wCmd);
-    free(wDir);
-    free(cmdText);
-    free(comspec);
-    return rc;
-}
-
-int wj_launch_pty(const char *exe, int argc, const char *const *argv, const char *dir,
-                  void *const *job_handles, int njobs, void *pseudoconsole,
-                  void *env_block, int *pid, void **proc, const char **err) {
-    if (exe == NULL || exe[0] == '\0') { *err = "empty exe"; return -1; }
-    if (argc <= 0 || argv == NULL) { *err = "empty argv"; return -1; }
-    if (njobs <= 0 || job_handles == NULL) { *err = "at least one job is required"; return -1; }
-    for (int i = 0; i < njobs; i++) {
-        if (job_handles[i] == NULL) { *err = "job handle is NULL"; return -1; }
-    }
-    if (pseudoconsole == NULL) { *err = "pseudoconsole is required"; return -1; }
-    if (dir != NULL && dir[0] != '\0' && !path_is_absolute(exe)) {
-        *err = "exe must be an absolute path when dir is set";
-        return -1;
-    }
-
-    int rc = -1;
-    char *cmdText = NULL, *comspec = NULL;
-    wchar_t *wApp = NULL, *wCmd = NULL, *wDir = NULL;
-    HANDLE *jobs = NULL;
-    LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
-    int alInited = 0;
-
-    const char *appExe = exe;
-    if (wj_is_batch_target(exe)) {
-        comspec = comspec_path(err);
-        if (comspec == NULL) goto done;
-        const char *e2 = NULL;
-        if (wj_make_batch_cmdline(exe, argc - 1, argv + 1, &cmdText, &e2) != 0) {
-            *err = e2;
-            goto done;
-        }
-        appExe = comspec;
-    } else {
-        cmdText = wj_make_cmdline(argc, argv);
-        if (cmdText == NULL) { *err = "out of memory"; goto done; }
-    }
-
-    wApp = mt_utf8_to_wide(appExe);
-    wCmd = mt_utf8_to_wide(cmdText);
-    if (wApp == NULL || wCmd == NULL) { *err = "bad executable path or command line"; goto done; }
-    if (dir != NULL && dir[0] != '\0') {
-        wDir = mt_utf8_to_wide(dir);
-        if (wDir == NULL) { *err = "bad working directory"; goto done; }
-    }
-
-    jobs = (HANDLE *)malloc((size_t)njobs * sizeof(HANDLE));
-    if (jobs == NULL) { *err = "out of memory"; goto done; }
-    for (int i = 0; i < njobs; i++) jobs[i] = (HANDLE)job_handles[i];
-
+     * inheritance to exactly the stdio dups. All buffers outlive the spawn. */
     SIZE_T alSize = 0;
     InitializeProcThreadAttributeList(NULL, 2, 0, &alSize);
-    if (alSize == 0) { *err = "InitializeProcThreadAttributeList failed"; goto done; }
-    al = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(alSize);
-    if (al == NULL) { *err = "out of memory"; goto done; }
-    if (!InitializeProcThreadAttributeList(al, 2, 0, &alSize)) {
+    LPPROC_THREAD_ATTRIBUTE_LIST room = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(alSize ? alSize : 1);
+    if (room == NULL || !InitializeProcThreadAttributeList(room, 2, 0, &alSize)) {
+        free(room);
         *err = "InitializeProcThreadAttributeList failed";
         goto done;
     }
-    alInited = 1;
-    if (!UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                                   jobs, (size_t)njobs * sizeof(HANDLE), NULL, NULL)) {
+    al = room;
+    for (int i = 0; i < s->njobs; i++) jobs[i] = (HANDLE)s->jobs[i];
+    if (s->njobs > 0 &&
+        !UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                   jobs, (size_t)s->njobs * sizeof(HANDLE), NULL, NULL)) {
         *err = "UpdateProcThreadAttribute(JOB_LIST) failed";
         goto done;
     }
-    if (!UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                                   pseudoconsole, sizeof(pseudoconsole), NULL, NULL)) {
-        *err = "UpdateProcThreadAttribute(PSEUDOCONSOLE) failed";
-        goto done;
-    }
 
-    STARTUPINFOEXW six;
-    ZeroMemory(&six, sizeof(six));
     six.StartupInfo.cb = sizeof(six);
-    /* STARTF_USESTDHANDLES with NULL handles, per microsoft/terminal guidance:
+    six.lpAttributeList = al;
+    /* STARTF_USESTDHANDLES always, per microsoft/terminal guidance also with the
+     * NULL handles of a pseudoconsole:
      * without it, CreateProcess duplicates a parent's NON-console std handles
      * into a console child even with bInheritHandles=FALSE, so a parent whose
      * own stdout is a pipe or file (CI, `run` capture, hidden launches) gets
@@ -318,22 +189,84 @@ int wj_launch_pty(const char *exe, int argc, const char *const *argv, const char
      * explicit null handles suppress that duplication; the pseudoconsole
      * attribute then binds the child's console I/O to the ConPTY alone. */
     six.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    six.StartupInfo.hStdInput = NULL;
-    six.StartupInfo.hStdOutput = NULL;
-    six.StartupInfo.hStdError = NULL;
-    six.lpAttributeList = al;
+    if (s->pseudoconsole != NULL) {
+        if (!UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                       s->pseudoconsole, sizeof(s->pseudoconsole), NULL, NULL)) {
+            *err = "UpdateProcThreadAttribute(PSEUDOCONSOLE) failed";
+            goto done;
+        }
+    } else {
+        /* Duplicate each DISTINCT stdio handle into a private, inheritable copy; we
+         * never mutate the caller's handles, and only our dups can be inherited. */
+        HANDLE cur = GetCurrentProcess();
+        HANDLE origs[3] = { (HANDLE)s->io->in, (HANDLE)s->io->out, (HANDLE)s->io->err };
+        for (int i = 0; i < 3; i++) {
+            for (int k = 0; k < i && dups[i] == NULL; k++) {
+                if (origs[k] == origs[i]) dups[i] = dups[k]; /* shared handle: dup once */
+            }
+            if (dups[i] != NULL) continue;
+            if (!DuplicateHandle(cur, origs[i], cur, &dups[i], 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+                *err = "DuplicateHandle failed";
+                goto done;
+            }
+            inheritList[ninherit++] = dups[i];
+        }
+        six.StartupInfo.hStdInput = dups[0];
+        six.StartupInfo.hStdOutput = dups[1];
+        six.StartupInfo.hStdError = dups[2];
+        if (!UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                       inheritList, (size_t)ninherit * sizeof(HANDLE), NULL, NULL)) {
+            *err = "UpdateProcThreadAttribute(HANDLE_LIST) failed";
+            goto done;
+        }
+    }
+    if (s->desktop != NULL) {
+        six.StartupInfo.lpDesktop = wj_desktop_name(s->desktop);
+        /* The user will see no window of this program, so the mouse pointer
+         * should not announce one. */
+        six.StartupInfo.dwFlags |= STARTF_FORCEOFFFEEDBACK;
+    }
+    if (s->window != WJ_WINDOW_DEFAULT) {
+        six.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+        six.StartupInfo.wShowWindow = s->window == WJ_WINDOW_HIDDEN ? SW_HIDE : SW_SHOWNORMAL;
+    }
 
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&pi, sizeof(pi));
-    DWORD flags = EXTENDED_STARTUPINFO_PRESENT;
-    if (env_block) flags |= CREATE_UNICODE_ENVIRONMENT;
-    if (!CreateProcessW(wApp, wCmd, NULL, NULL, FALSE, flags, env_block, wDir,
+    if (s->window == WJ_WINDOW_VISIBLE) flags |= CREATE_SUSPENDED;
+    if (s->env != NULL) flags |= CREATE_UNICODE_ENVIRONMENT; /* a UTF-16 env block was supplied */
+    if (s->njobs == 0) {
+        if (!may_outlive_us(&flags, err)) goto done;
+        /* A console of its own, so that closing ours does not end it; without a
+         * window, and there for the console programs it starts. */
+        flags |= CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    } else if (s->console == WJ_CONSOLE_NONE) {
+        /* DETACHED_PROCESS controls console attachment only. Explicit pipes and
+         * the Job Objects still belong to the supervised launch. */
+        flags |= DETACHED_PROCESS;
+    } else if (s->console == WJ_CONSOLE_OWN ||
+               (s->pseudoconsole == NULL && GetConsoleCP() == 0 && s->window != WJ_WINDOW_VISIBLE)) {
+        /* When we have no console that it could share, Windows would open a new
+         * one for a console program, with a window on the screen. This is one
+         * without, which the console programs it starts share in turn. Programs
+         * with windows of their own are not affected. */
+        flags |= CREATE_NO_WINDOW;
+    }
+    if (!CreateProcessW(wApp, wCmd, NULL, NULL, s->pseudoconsole == NULL, flags, s->env, wDir,
                         &six.StartupInfo, &pi)) {
-        static char cpErr[128];
-        snprintf(cpErr, sizeof(cpErr), "CreateProcess failed (error %lu)",
-                 (unsigned long)GetLastError());
-        *err = cpErr;
+        *err = launch_error(s, GetLastError());
         goto done;
+    }
+    if (s->window == WJ_WINDOW_VISIBLE) {
+        /* Windows may deny foreground permission. Launch is still successful:
+         * an attended child can be used without taking the user's focus. */
+        (void)AllowSetForegroundWindow(pi.dwProcessId);
+        if (ResumeThread(pi.hThread) == (DWORD)-1) {
+            *err = launch_error(s, GetLastError());
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            goto done;
+        }
     }
     CloseHandle(pi.hThread);
     *pid = (int)pi.dwProcessId;
@@ -341,26 +274,16 @@ int wj_launch_pty(const char *exe, int argc, const char *const *argv, const char
     rc = 0;
 
 done:
-    if (alInited) DeleteProcThreadAttributeList(al);
+    if (al != NULL) DeleteProcThreadAttributeList(al);
     free(al);
-    free(jobs);
+    for (int i = 0; i < ninherit; i++) {
+        CloseHandle(inheritList[i]); /* the child holds its own inherited copies now */
+    }
     free(wApp);
     free(wCmd);
     free(wDir);
     free(cmdText);
-    free(comspec);
     return rc;
-}
-
-int wj_wait_timeout(void *proc, unsigned int ms, long long *code, const char **err) {
-    HANDLE h = (HANDLE)proc;
-    DWORD w = WaitForSingleObject(h, ms);
-    if (w == WAIT_TIMEOUT) return 1;
-    if (w != WAIT_OBJECT_0) { *err = "WaitForSingleObject failed"; return -1; }
-    DWORD c = 0;
-    if (!GetExitCodeProcess(h, &c)) { *err = "GetExitCodeProcess failed"; return -1; }
-    *code = (long long)(unsigned long long)c; /* 32-bit code, untruncated */
-    return 0;
 }
 
 void wj_proc_close(void *proc) {

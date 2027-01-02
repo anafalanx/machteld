@@ -3,7 +3,7 @@ id: machteld/command/pty
 type: command
 title: pty
 summary: Drive interactive Windows console programs through a supervised ConPTY.
-commands: pty, pty spawn, pty send, pty read, pty expect, pty strip, pty info, pty list, pty close
+commands: pty, pty spawn, pty send, pty read, pty expect, pty strip, pty resize, pty info, pty list, pty close
 ---
 
 # pty
@@ -16,6 +16,7 @@ pty send token bytes
 pty read token ?-timeout duration?
 pty expect token ?-timeout duration? {pattern body ... ?timeout body?}
 pty strip text
+pty resize token {columns rows}
 pty info token
 pty list
 pty close token
@@ -23,9 +24,14 @@ pty close token
 
 ## Arguments and options
 
-`spawn` accepts `-arg0`, `-cpu`, `-dir`, `-env`, and `-mem`. `read` polls by
-default and accepts `-timeout`. `expect` defaults to `10s` and accepts
-`-timeout`. The pseudoconsole size is currently fixed at 80 by 25 cells.
+`spawn` accepts `-arg0`, `-breakaway`, `-cpu`, `-dir`, `-env`, `-mem`, and
+`-winsize`. `read` polls by default and accepts `-timeout`. `expect` defaults to
+`10s` and accepts `-timeout`.
+
+The size of a terminal is a list of columns and rows, as `chan configure -winsize`
+gives it for a console in Tcl. Programs wrap their lines and draw their screens to
+it. `spawn -winsize` sets it at the start, `{80 25}` otherwise, and `resize`
+changes it later.
 
 ## Results
 
@@ -33,8 +39,8 @@ default and accepts `-timeout`. `expect` defaults to `10s` and accepts
 stream and exposes them as a Tcl string, not a bytearray, or returns empty on
 timeout/EOF. `expect` returns the selected body's result. `strip`
 returns text with common CSI, OSC, and escape sequences removed. `info` returns
-`token`, `pid`, `running`, and the total pending-byte count `pending`; `list`
-returns tokens. Mutating operations return empty.
+`token`, `pid`, `running`, `exit`, `winsize`, and the total pending-byte count
+`pending`; `list` returns tokens. Mutating operations return empty.
 
 ## Errors
 
@@ -64,13 +70,29 @@ try {
 }
 ```
 
+Collect what a program writes to a wide terminal, and its exit code. The last of
+the output can arrive a moment after the program has ended:
+
+```tcl
+set p [pty spawn -winsize {132 43} -- cmd.exe /c dir]
+try {
+    set output {}
+    while {[dict get [pty info $p] running]} { append output [pty read $p -timeout 200ms] }
+    while {[set more [pty read $p -timeout 200ms]] ne {}} { append output $more }
+    puts "exit [dict get [pty info $p] exit]: [string length [pty strip $output]] characters"
+} finally {
+    pty close $p
+}
+```
+
 ## Constraints
 
 ConPTY's API minimum is Windows 10 version 1809; Machteld's supported platform
 policy is narrower (see the runtime contract). This is a terminal interface,
-not a binary-safe transport or a line protocol. Screen controls and UTF-8
-characters can be split across reads, and this API has no incremental UTF-8
-decoder. `strip` is a pragmatic escape remover, not a full terminal emulator.
+not a binary-safe transport or a line protocol. What `read` returns can end
+within a line or a screen control, but never within a character. `strip` is a
+pragmatic escape remover, not a full terminal emulator. Strip what you have
+collected, not every piece by itself.
 Use `child start -channels` for binary data or a strictly decoded protocol.
 
 ## Subcommands
@@ -80,12 +102,14 @@ Use `child start -channels` for binary data or a strictly decoded protocol.
 
 #### Synopsis
 
-`pty spawn ?-arg0 word? ?-cpu d? ?-dir path? ?-env dict? ?-mem size? ?--?
-command ?arg ...?`
+`pty spawn ?-arg0 word? ?-breakaway deny|allow? ?-cpu d? ?-dir path? ?-env dict?
+?-mem size? ?-winsize {columns rows}? ?--? command ?arg ...?`
 
 #### Arguments and options
 
 Launch options follow the corresponding `run` options; there is no `-timeout`.
+`-winsize` sets the size of the terminal: two integers from 1 to 32767, `{80 25}`
+when it is not given.
 
 #### Results
 
@@ -105,7 +129,8 @@ The process remains owned until `close` or interpreter shutdown.
 
 #### Constraints
 
-The terminal dimensions cannot currently be configured or resized.
+The terminal keeps its size until `resize` changes it. It does not follow the
+size of a window or console of the calling program.
 
 #### See also
 
@@ -174,8 +199,8 @@ Without `-timeout`, performs an immediate poll. A zero duration is also a poll.
 Returns a Tcl string built from at most 8192 currently available terminal bytes;
 empty means no bytes arrived before the bound or the output pipe reached EOF.
 Bytes retained during `send` are returned before newer bytes in the output pipe.
-The limit counts incoming bytes, not Tcl characters; no decoder preserves a
-partial UTF-8 character across calls.
+The limit counts incoming bytes, not Tcl characters. The start of a character
+whose rest has not arrived yet is kept for the next call.
 
 #### Errors
 
@@ -276,6 +301,43 @@ Not a complete ECMA-48 parser or screen renderer.
 
 `machteld/command/pty#read`.
 
+<a id="resize"></a>
+### resize
+
+#### Synopsis
+
+`pty resize token {columns rows}`
+
+#### Arguments and options
+
+Takes a token and the new size: two integers from 1 to 32767.
+
+#### Results
+
+Returns empty. The program is told of the new size as it is when a user changes
+the size of a terminal window, and Windows sends the screen again.
+
+#### Errors
+
+A size that is none reports `PTY badvalue` and changes nothing. A stale token
+reports `PTY nohandle`.
+
+#### Lifetime and timeouts
+
+Returns at once. The program reacts in its own time.
+
+#### Examples
+
+`pty resize $p {132 43}`
+
+#### Constraints
+
+Many programs look at the size only when they start.
+
+#### See also
+
+`machteld/command/pty#spawn`.
+
 <a id="info"></a>
 ### info
 
@@ -289,8 +351,15 @@ Takes one token and no options.
 
 #### Results
 
-Returns `token`, root `pid`, boolean `running`, and non-consuming `pending`
-bytes, including bytes retained during a concurrent-output `send`.
+Returns a dict:
+
+| Key | Meaning |
+| --- | --- |
+| `token`, `pid` | The handle, and the process ID of the program itself. |
+| `running` | 1 while the program, or anything it started, still runs. |
+| `exit` | The 32-bit exit code of the program itself. Empty while it runs. |
+| `winsize` | The size of the terminal: columns and rows. |
+| `pending` | Bytes of output that `read` can take now, including those retained during a `send`. |
 
 #### Errors
 

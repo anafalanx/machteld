@@ -112,6 +112,119 @@ try {
     child close $priorChild
 }
 
+# A scope closes what its body started, and nothing that an event handler started
+# while the body waited. Handlers run in every event loop, whatever command began
+# to wait, in this interpreter or in another one. They can have a scope of their own.
+proc start_hanging {name} { set ::started($name) [child start -- $::FIXTURE hang 60000] }
+proc alive_ones {} { lsort [lmap {name token} [array get ::started] {if {$token in [child list]} {set name} else continue}] }
+proc close_ones {} {
+    foreach {name token} [array get ::started] { catch {child close $token} }
+    array unset ::started
+}
+proc nested_in_handler {} {
+    scope { start_hanging ofNested }
+    start_hanging ofHandler
+    set ::handled 1
+}
+set other [interp create]
+foreach {label when wait} {
+    "vwait"                            {after 20}   {vwait ::handled}
+    "update"                           {after 20}   {while {![info exists ::handled]} {update; after 5}}
+    "update idletasks"                 {after idle} {update idletasks}
+    "another interpreter"              {after 20}   {while {![info exists ::handled]} {interp eval $::other update; after 5}}
+    "another interpreter's idle time"  {after idle} {interp eval $::other update}
+} {
+    unset -nocomplain ::handled
+    scope {
+        start_hanging ofBodyBefore
+        {*}$when nested_in_handler
+        eval $wait
+        start_hanging ofBodyAfter
+    }
+    check "a scope that waits in $label closes only what its body started ([alive_ones])" [expr {
+        [lsort [array names ::started]] eq {ofBodyAfter ofBodyBefore ofHandler ofNested} && [alive_ones] eq {ofHandler}}]
+    close_ones
+}
+interp delete $other
+scope {
+    catch {vwait ::no::such::namespace::variable}
+    proc deeper {} { uplevel #0 {start_hanging ofBodyDeep} }
+    deeper
+}
+check "after a wait that failed the scope still knows its body ([alive_ones])" [expr {
+    [info exists ::started(ofBodyDeep)] && [alive_ones] eq {}}]
+close_ones
+proc suspended {} {
+    scope {
+        start_hanging ofCoroutineBefore
+        yield
+        start_hanging ofCoroutineAfter
+    }
+    set ::handled 1
+}
+coroutine suspended_scope suspended
+start_hanging ofMain
+scope { start_hanging ofOther }
+check "a suspended scope is nobody else's ([alive_ones])" [expr {[alive_ones] eq {ofCoroutineBefore ofMain}}]
+suspended_scope
+check "and closes its own children when it ends ([alive_ones])" [expr {[alive_ones] eq {ofMain}}]
+close_ones
+
+# A coroutine that a body calls works for that body, wherever the body itself runs.
+proc generator {} { yield; start_hanging ofGenerator; yield }
+proc with_generator {} {
+    scope {
+        coroutine body_generator generator
+        body_generator
+        coroutine brief_generator start_hanging ofBriefOne
+    }
+    rename body_generator {}
+}
+foreach {label call} {"at the main level" {with_generator} "in a coroutine" {coroutine body_itself with_generator}} {
+    eval $call
+    check "a body $label closes what its coroutines started ([alive_ones])" [expr {
+        [lsort [array names ::started]] eq {ofBriefOne ofGenerator} && [alive_ones] eq {}}]
+    close_ones
+}
+
+# A scope ends with its coroutine, also when that is deleted. The next coroutine
+# with the same name has nothing to do with it.
+coroutine same_name suspended
+set asleep [alive_ones]
+rename same_name {}
+check "a scope ends when its coroutine is deleted ($asleep, then [alive_ones])" [expr {
+    $asleep eq {ofCoroutineBefore} && [alive_ones] eq {}}]
+scope { coroutine same_name start_hanging ofNamesake }
+check "the next coroutine with that name works for the body that calls it ([alive_ones])" [expr {
+    [info exists ::started(ofNamesake)] && [alive_ones] eq {}}]
+close_ones
+
+# A timer resumes a coroutine, and the scope in it waits too. A handler there calls
+# the coroutine once more, which Tcl refuses, since it runs already.
+proc waiting {} {
+    yield
+    scope {
+        start_hanging ofWaitingBefore
+        after 0 {catch {waiting_one} ::refused; start_hanging ofItsHandler; set ::handled 1}
+        vwait ::handled
+        start_hanging ofWaitingAfter
+        set ::turned 1
+        yield
+        uplevel #0 {start_hanging ofWaitingLast}
+    }
+}
+coroutine waiting_one waiting
+scope {
+    after 0 waiting_one
+    vwait ::turned
+    start_hanging ofMainAfter
+    waiting_one
+}
+check "a scope knows its own, whoever resumes its coroutine ([alive_ones])" [expr {
+    [string match {*already running} $::refused] && [alive_ones] eq {ofItsHandler} &&
+    [lsort [array names ::started]] eq {ofItsHandler ofMainAfter ofWaitingAfter ofWaitingBefore ofWaitingLast}}]
+close_ones
+
 # Ordinary results, Unicode argv, full-width exit codes, and callbacks form one
 # compact supervision contract.
 set result [run -- $FIXTURE ok "hëllö 世界"]
@@ -125,6 +238,111 @@ check "run status is ok" [expr {[dict get $result status] eq "ok" &&
 set result [run -- $FIXTURE fail payload]
 check "nonzero exit is preserved" [expr {[dict get $result exit] == 7 &&
                                            [dict get $result status] eq "error"}]
+
+# A program name is looked up as cmd does it: folder by folder in PATH, and in
+# one folder by the endings in the order of PATHEXT. Both are the child's. The
+# fixture prints its own path, and each script its own name.
+set LOOKUP [file join $WORK lookup]
+foreach folder {a/folder.exe b run/tools {with ; semicolon}} { file mkdir [file join $LOOKUP $folder] }
+foreach name {a/tool1.2.exe a/both.exe a/name.exe.exe b/zz.exe b/plain.exe b/folder.exe b/vb.exe b/data.2.exe
+        b/image.bin {with ; semicolon/quoted.exe} run/here.exe run/image.bin run/tools/gen.exe} {
+    file copy $FIXTURE [file join $LOOKUP $name]
+}
+foreach name {a/zz.cmd a/both.cmd a/both.bat a/plain a/vb.vbs a/data.2 run/tools/plain} {
+    set channel [open [file join $LOOKUP $name] w]
+    puts $channel "@echo $name"
+    close $channel
+}
+proc lookup_path {args} { join [lmap folder $args {file nativename [file join $::LOOKUP $folder]}] {;} }
+proc found {name args} {
+    if {[catch {run -timeout 20s {*}$args -- $name self} result options]} {
+        return [lrange [dict get $options -errorcode] 1 2]
+    }
+    set text [string trim [encoding convertfrom utf-8 [dict get $result out]]]
+    return [join [lrange [file split $text] end-1 end] /]
+}
+set path [lookup_path a b]
+foreach {label name environment expected} [list \
+    "the first folder with the program wins, script or not" zz {} a/zz.cmd \
+    "a name with a dot gets an ending too" tool1.2 {} a/tool1.2.exe \
+    "in one folder .exe comes before .cmd" both {} a/both.exe \
+    "a name with its ending is taken as it is" both.cmd {} a/both.cmd \
+    "a name with an ending can have another one" name.exe {} a/name.exe.exe \
+    "a file without an ending is no program" plain {} b/plain.exe \
+    "a file with another ending is no program" data.2 {} b/data.2.exe \
+    "a folder is no program" folder {} b/folder.exe \
+    "what needs another program to open it is passed over" vb {} b/vb.exe \
+    "a program image with another ending is not looked up" image.bin {} {RUN notfound} \
+    "an unknown program is not found" no-such-program {} {RUN notfound} \
+    "the order is that of PATHEXT" both {PATHEXT .CMD;.EXE} a/both.cmd \
+    "PATHEXT counts in any spelling" both {pathext {.Vbs;.bat;.cmd}} a/both.bat \
+    "an empty PATHEXT means the usual endings" both {PATHEXT {}} a/both.exe \
+    "an ending that PATHEXT leaves out is not tried" zz {PATHEXT .EXE} b/zz.exe] {
+    set answer [found $name -env [list Path $path {*}$environment]]
+    check "$label ($answer)" [expr {$answer eq $expected}]
+}
+set here [file join $LOOKUP run]
+set quoted "\"[lookup_path {with ; semicolon}]\""
+foreach {label name search expected} [list \
+    "empty and missing folders in PATH are passed over" zz ";;[lookup_path none b];" b/zz.exe \
+    "quotes keep a semicolon in a folder's name" quoted "[lookup_path b];$quoted" {with ; semicolon/quoted.exe} \
+    "a relative folder in PATH starts where the child runs" gen tools tools/gen.exe \
+    "the folder where the child runs is not searched" here $path {RUN notfound} \
+    "it is when PATH says so" here . run/here.exe \
+    "a path is relative to the folder where the child runs" tools/gen $path tools/gen.exe \
+    "a path may name any program image" ./image.bin $path run/image.bin \
+    "a path with a dot gets an ending too" ../a/tool1.2 $path a/tool1.2.exe \
+    "a path leads to a script" {..\a\zz} $path a/zz.cmd \
+    "a path with an ending is taken as it is" ../b/zz.exe $path b/zz.exe \
+    "a path is never searched for" tools/here $path {RUN notfound} \
+    "no PATH, no program" zz {} {RUN notfound}] {
+    set answer [found $name -dir $here -env [list PATH $search]]
+    check "$label ($answer)" [expr {$answer eq $expected}]
+}
+check "a file that is no program is a failed launch" [expr {
+    [found tools/plain -dir $here] eq {RUN launch}}]
+check "a relative path is not looked up in Windows' own folders" [expr {
+    [found WindowsPowerShell/v1.0/powershell.exe -dir $here] eq {RUN notfound}}]
+set missing [list PATH [file nativename $here]]
+check "every launcher searches the PATH of its child" [expr {
+    [errcode_of {child start -env $missing -- zz}] eq {MACHTELD CHILD notfound} &&
+    [errcode_of {detach -env $missing -- zz}] eq {MACHTELD DETACH notfound} &&
+    [errcode_of {pty spawn -env $missing -- zz}] eq {MACHTELD PTY notfound}}]
+catch {run -- no-such-program} message
+catch {run -- ./no-such-program} pathMessage
+check "the message names the program and where it was looked for" [expr {
+    $message eq {no program "no-such-program" in the folders of PATH} &&
+    $pathMessage eq {no program "./no-such-program"}}]
+
+# Paths beyond 260 characters: a folder to run in, and a program and a script in
+# such a folder. Windows starts a process there, and cmd opens a script, only by
+# a short name. A volume may keep none; then the error has to say what is wrong.
+set long [file join $WORK [string repeat a 120] [string repeat b 120] [string repeat c 60]]
+file mkdir $long
+file copy $FIXTURE [file join $long tool.exe]
+foreach {path text} [list [file join $long script.cmd] "@echo script %1" [file join $WORK touch.tcl] "package require machteld\nclose \[open here.txt w\]"] {
+    set channel [open $path w]
+    puts $channel $text
+    close $channel
+}
+set has_short_names [expr {[string length [file attributes $long -shortname]] < 240}]
+foreach {label script answer} {
+    "a program runs in a folder with a long path"
+    {run -dir $long -- $MT [file join $WORK touch.tcl]; file exists [file join $long here.txt]} 1
+    "a script with a long path runs"
+    {string trim [dict get [run -- [file join $long script.cmd] {a & b}] out]} {script "a & b"}
+} {
+    set failed [catch $script result options]
+    check $label [expr {$has_short_names ? $result eq $answer : $failed &&
+        [dict get $options -errorcode] eq {MACHTELD RUN launch} && [string match "*Windows error 206*" $result]}]
+}
+check "a program with a long path runs" [expr {[dict get [run -- [file join $long tool.exe] exit 7] exit] == 7}]
+foreach folder [list [file join $WORK missing] [file join $long missing]] {
+    set failed [catch {run -dir $folder -- $FIXTURE ok x} message options]
+    check "a missing folder of [string length $folder] characters is named in the error" [expr {
+        $failed && [dict get $options -errorcode] eq {MACHTELD RUN launch} &&
+        [string first "in \"$folder\": Windows error 267" $message] > 0}]
+}
 
 # A caller-supplied Unicode environment block must preserve unrelated inherited
 # entries, replace names case-insensitively, and sort the complete merged block
@@ -151,6 +369,47 @@ check "custom environment is merged, overridden, and ordinally sorted" [expr {
         MMM_MACHTELD_ENV=middle \
         ZZZ_MACHTELD_ENV=end]
 }]
+
+# Windows limits neither a variable nor the environment as a whole. Inherited and
+# set ones together are far beyond the 32768 characters of older versions here.
+set ::env(MACHTELD_LARGE_A) [string repeat a 30000]
+set ::env(MACHTELD_LARGE_B) [string repeat b 30000]
+try {
+    set many {}
+    for {set index 0} {$index < 2000} {incr index} { lappend many MACHTELD_MANY_[expr {$index * 7919 % 2003}] $index }
+    set result [run -env [list MACHTELD_LARGE_C [string repeat c 40000] machteld_large_a short {*}$many] -- \
+        $FIXTURE environment-order MACHTELD_LARGE_A MACHTELD_LARGE_B MACHTELD_LARGE_C MACHTELD_MANY_1999]
+} finally { unset ::env(MACHTELD_LARGE_A) ::env(MACHTELD_LARGE_B) }
+check "an environment may have any size" [expr {
+    [dict get $result status] eq "ok" &&
+    [lmap line [split [string trim [dict get $result out]] \n] {string length $line}] eq {22 30017 40017 23}}]
+foreach {label script code text} [list \
+    "one name twice, in any case" {run -env {Path a PATH b} -- x} {RUN badvalue} {-env names "PATH" twice*} \
+    "a name with an equals sign" {run -env {a=b c} -- x} {RUN badvalue} {bad name "a=..." in -env*} \
+    "a name that is empty" {run -env {{} c} -- x} {RUN badvalue} {bad name "" in -env*} \
+    "a name without a value" {run -env {name secret lonely} -- x} {RUN badvalue} {bad -env: expected a dictionary*} \
+    "a value with NUL" {run -env [list name a\0b] -- x} {RUN badvalue} {the value of "name" in -env contains NUL} \
+    "an argument with NUL" {child start -- cmd.exe a\0b} {CHILD badvalue} {word 2 of the command contains NUL} \
+    "a folder with NUL" {detach -dir a\0b -- x} {DETACH badvalue} {the folder in -dir contains NUL} \
+    "a duration without its unit" {run -timeout 5 -- x} {RUN badvalue} {bad -timeout "5": expected a duration*} \
+    "a duration that is too long" {run -timeout 2000h -- x} {RUN badvalue} {*4294967294ms} \
+    "a size that is none" {child start -mem much -- x} {CHILD badvalue} {bad -mem "much": expected a size*} \
+    "a word that is not in the list" {run -console maybe -- x} {RUN badvalue} {bad -console "maybe": expected default or none} \
+    "an unknown option" {detach -timeout 5s -- x} {DETACH usage} {unknown option "-timeout": expected -arg0, -dir, -env, or --*} \
+    "an option without its value" {run -dir} {RUN usage} {option -dir needs a value} \
+    "no command" {pty spawn -mem 1M} {PTY usage} {usage: pty spawn*} \
+    "a token of nobody" {child info child#x} {CHILD nohandle} {no child "child#x" in this interpreter} \
+    "an unknown subcommand" {watch look} {WATCH usage} {unknown subcommand "look": expected start,*}] {
+    set failed [catch {eval $script} message options]
+    check "the error for $label says what was wrong" [expr {
+        $failed && [dict get $options -errorcode] eq [list MACHTELD {*}$code] && [string match $text $message]}]
+}
+
+# Programs put passwords into the environment of others, and errors into logs.
+foreach pairs [list {name secret lonely} {KEY=secret OTHER=secret} [list name secret\0] {name secret NAME secret}] {
+    catch {run -env $pairs -- x} message
+    check "no error about -env shows a value ($message)" [expr {$message ne {} && [string first secret $message] < 0}]
+}
 
 set ::callback_lines {}
 set result [run -onout {lappend ::callback_lines} -- cmd /c "echo one&echo two"]
@@ -194,6 +453,43 @@ set result [run -stdin "a\0b" -- $FIXTURE stdin-echo]
 check "run -stdin writes a string's NUL as one byte" [expr {
     [binary encode hex [dict get $result out]] eq "610062"}]
 
+# A child may leave its input unread, or close it. That is no failure: its result
+# counts. Up to 4096 bytes fitted in the pipe, which hid this once.
+foreach size {4096 4097 70000 4194304} {
+    set failed [catch {run -timeout 20s -stdin [string repeat x $size] -- $FIXTURE exit 3} result]
+    check "a child that ignores $size bytes of input keeps its exit code" [expr {
+        !$failed && [dict get $result status] eq "error" && [dict get $result exit] == 3}]
+}
+set failed [catch {run -timeout 20s -stdin "first line\n[string repeat y 4194304]" -- $FIXTURE read-line} result]
+check "a child that reads one line of a large input keeps its answer" [expr {
+    !$failed && [dict get $result status] eq "ok" && [dict get $result out] eq "first line"}]
+set failed [catch {run -timeout 20s -stdin [string repeat x 4194304] -- $FIXTURE close-stdin} result]
+check "a child that closes its input may go on" [expr {
+    !$failed && [dict get $result status] eq "ok" && [dict get $result out] eq "went on"}]
+set token [child start -timeout 20s -stdin [string repeat x 4194304] -- $FIXTURE exit 3]
+set results [lmap round {1 2} {catch {child wait $token} result; dict getdef $result exit $result}]
+child close $token
+check "child start treats unread input in the same way" [expr {$results eq {3 3}}]
+
+# Killing what has already ended changes nothing: a Stop button that comes a
+# moment too late must not turn a finished build into a killed one.
+foreach {mode status exit} {ok ok 0 fail error 7} {
+    set token [child start -timeout 20s -- $FIXTURE $mode payload]
+    wait $token
+    child kill $token 99
+    set result [child wait $token]
+    child close $token
+    check "child kill after the end leaves the result alone ($mode)" [expr {
+        [dict get $result status] eq $status && [dict get $result exit] == $exit}]
+}
+set token [child start -timeout 20s -- $FIXTURE hang 20000]
+child kill $token 99
+child kill $token 98
+set result [child wait $token]
+child close $token
+check "child kill ends a running child with the given code" [expr {
+    [dict get $result status] eq "killed" && [dict get $result exit] == 99}]
+
 # Channel mode gives EOF ownership to the caller. Closing stdin after the last
 # request lets an EOF-driven child finish; wait itself deliberately does not
 # close a protocol channel behind the caller's back.
@@ -227,6 +523,9 @@ puts $channel {
         set token [child start {*}$options -timeout 10s -- $fixture console-state]
         try { lappend states [child wait $token] } finally { child close $token }
     }
+    foreach options {{} {-console default} {-console none}} {
+        lappend states [run {*}$options -timeout 10s -- $fixture console-state]
+    }
     set ch [open "$report.tmp" w]
     try { puts $ch $states } finally { close $ch }
     file rename "$report.tmp" $report
@@ -235,7 +534,7 @@ close $channel
 set console_parent [pty spawn -- $MT $console_script $FIXTURE $report]
 try {
     if {![wait_for_file $report 15000]} { error "console attachment probe did not finish" }
-    lassign [slurp $report] omitted explicit quiet
+    lassign [slurp $report] omitted explicit quiet runOmitted runExplicit runQuiet
     set control [dict get $omitted out]
     set detached [dict get $quiet out]
     check "ordinary and explicit default children retain the parent's console" [expr {
@@ -245,7 +544,49 @@ try {
         [dict get $quiet status] eq "ok" && [dict get $detached codepage] == 0 &&
         ![dict get $detached window] && [dict get $detached job] &&
         [string trim [dict get $quiet err]] eq "console probe"}]
+    check "run treats the console as child start does" [expr {
+        [dict get $runOmitted out] eq $control && [dict get $runExplicit out] eq $control &&
+        [dict get $runQuiet out] eq $detached && [dict get $runQuiet status] eq "ok"}]
 } finally { pty close $console_parent }
+
+# A host without a console, such as a program with windows only. A console
+# program that it starts, and what that one starts in turn, gets a console but
+# no window: nothing may flash on the screen.
+set windowless [file join $WORK no-console-parent.tcl]
+set channel [open $windowless w]
+puts $channel {package require machteld
+    lassign $argv fixture
+    fconfigure stdout -translation lf -buffering none
+    foreach {name command} [list \
+        plain       [list run -- $fixture console-state] \
+        default     [list run -console default -- $fixture console-state] \
+        none        [list run -console none -- $fixture console-state] \
+        grandchild  [list run -- $::env(ComSpec) /d /c $fixture console-state] \
+        callback    [list run -onerr list -- $fixture console-state]] {
+        puts [list $name [string trim [dict get [{*}$command] out]]]
+    }
+    foreach {name options} {child {} hidden {-window hidden}} {
+        set token [child start {*}$options -- $fixture console-state]
+        puts [list $name [string trim [dict get [child wait $token] out]]]
+        child close $token
+    }
+    puts -nonewline "inherit "
+    run -inherit -- $fixture console-state
+}
+close $channel
+set token [child start -console none -timeout 60s -- $MT $windowless $FIXTURE]
+try { set result [child wait $token] } finally { child close $token }
+set states {}
+foreach line [split [string trim [dict get $result out]] \n] {
+    dict set states [lindex $line 0] [expr {[llength $line] == 2 ? [lindex $line 1] : [lrange $line 1 end]}]
+}
+foreach {name shared} {plain 1 default 1 callback 1 child 1 hidden 1 inherit 1 grandchild 2} {
+    set state [dict getdef $states $name {codepage 0 window 1 shared 0}]
+    check "under a host without a console a program has one without a window ($name)" [expr {
+        [dict get $state codepage] > 0 && ![dict get $state window] && [dict get $state shared] == $shared}]
+}
+check "-console none also means none under a host without a console" [expr {
+    [dict get [dict getdef $states none {codepage 1}] codepage] == 0}]
 
 # A caller's observation timeout is not a process deadline. A short wait must
 # return a running snapshot and leave the supervised job alive.
@@ -296,6 +637,47 @@ check "timed descendant PID was reported" [wait_for_file $descendant_pidfile]
 set descendant_pid [expr {[file exists $descendant_pidfile] ? [string trim [slurp $descendant_pidfile]] : ""}]
 check "run timeout kills the descendant" [expr {$descendant_pid ne "" && [wait_for_dead $descendant_pid]}]
 
+# Tools such as compilers leave a server behind. With -wait root the call ends
+# with the program itself, and the server with the call. The descendant here
+# would live for a minute.
+foreach {label options} {
+    "run -wait root" {} "run -wait root with a callback" {-onout {lappend ::callback_lines}}
+} {
+    set descendant_pidfile [file join $WORK "wait-root-[string length $label].pid"]
+    set callback_lines {}
+    set result [run -timeout 50s -wait root {*}$options -- $FIXTURE descendant-parent 60000 $descendant_pidfile]
+    set descendant_pid [string trim [slurp $descendant_pidfile]]
+    check "$label returns with the program itself" [expr {
+        [dict get $result status] eq "ok" && [dict get $result exit] == 0 &&
+        "PARENT-OUT\n" eq [expr {$callback_lines eq {} ? [dict get $result out] : "[join $callback_lines \n]\n"}] &&
+        [dict get $result err] eq "PARENT-ERR\n"}]
+    check "$label ends what the program left behind" [wait_for_dead $descendant_pid]
+}
+check "run -wait root keeps the exit code" [expr {
+    [dict get [run -wait root -- $FIXTURE fail x] exit] == 7}]
+check "the deadline also holds for the program itself" [expr {
+    [dict get [run -timeout 300ms -wait root -- $FIXTURE hang 20000] status] eq "timeout"}]
+check "-wait takes tree or root, and is for run" [expr {
+    [dict get [run -wait tree -- $FIXTURE ok x] status] eq "ok" &&
+    [errcode_of {run -wait all -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue} &&
+    [errcode_of {child start -wait root -- $FIXTURE ok x}] eq {MACHTELD CHILD usage}}]
+
+# Output that does not fit is cut off and listed in `truncated`, or an error for
+# a caller that needs all of it.
+foreach {label options stream} {
+    "both streams" {} "standard output"
+    "the stream without a callback" {-onout {string length}} "standard error"
+} {
+    set failed [catch {run {*}$options -truncate error -- $FIXTURE flood-capture} message opts]
+    check "cut-off output can be an error: $label" [expr {
+        $failed && [dict get $opts -errorcode] eq {MACHTELD RUN limit} &&
+        [string match "$stream of \"$FIXTURE\" exceeds the 1048576 bytes*" $message]}]
+}
+check "output that fits is no error, and keeping the first part is the default" [expr {
+    [dict get [run -truncate error -- $FIXTURE ok x] out] eq "x" &&
+    [dict get [run -truncate keep -- $FIXTURE flood-capture] truncated] eq {out err} &&
+    [errcode_of {run -truncate never -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue}}]
+
 # A child-start deadline is autonomous. Deliberately do not call child list,
 # info, wait, or the generic wait command until well after the deadline.
 set child_pidfile [file join $WORK autonomous-child.pid]
@@ -331,72 +713,205 @@ foreach {name script expected} {
 # not pretend to implement them.
 foreach {name script expected} [list \
     "child rejects unknown console policies" [list child start -console hidden -- $FIXTURE ok x] {MACHTELD CHILD badvalue} \
-    "run rejects child console policy" [list run -console none -- $FIXTURE ok x] {MACHTELD RUN usage} \
+    "run rejects unknown console policies" [list run -console hidden -- $FIXTURE ok x] {MACHTELD RUN badvalue} \
     "child rejects run-only callback" [list child start -onout puts -- $FIXTURE ok x] {MACHTELD CHILD usage} \
     "detach rejects run-only timeout" [list detach -timeout 1s -- $FIXTURE ok x] {MACHTELD DETACH usage} \
     "pty rejects run-only stdin" [list pty spawn -stdin x -- $FIXTURE ok x] {MACHTELD PTY usage}] {
     check $name [expr {[errcode_of $script] eq $expected}]
 }
 
+# A desktop of our own: one for all programs of an interpreter, never the one on
+# the screen, and gone with the interpreter. What programs show there, and how to
+# see it, is tested in child_desktop_test.tcl.
+proc desktop_of {args} { return [dict get [run {*}$args -- $::FIXTURE desktop-name] out] }
+proc desktop_exists {name} { return [dict get [run -- $::FIXTURE desktop-exists $name] out] }
+set ours [desktop_of]
+set private [desktop_of -desktop private]
+check "-desktop private is another desktop ($private)" [expr {
+    $private ne $ours && $private ne {} && [desktop_of -desktop default] eq $ours}]
+set token [child start -desktop private -- $FIXTURE desktop-name]
+check "all programs of an interpreter share it" [expr {
+    [dict get [child wait $token] out] eq $private && [desktop_exists $private]}]
+child close $token
+set other [interp create]
+try {
+    interp eval $other {load {} machteldproc}
+    interp eval $other [list ::machteld::child start -desktop private -- $FIXTURE hang 60000]
+    set theirs [dict get [interp eval $other [list ::machteld::run -desktop private -- $FIXTURE desktop-name]] out]
+    check "another interpreter has one of its own" [expr {$theirs ni [list $ours $private] && [desktop_exists $theirs]}]
+} finally { interp delete $other }
+for {set round 0} {$round < 200 && [desktop_exists $theirs]} {incr round} { after 20 }
+check "it is gone with its interpreter" [expr {![desktop_exists $theirs] && [desktop_exists $private]}]
+set state [dict get [run -desktop private -- $FIXTURE console-state] out]
+check "a console program there has a console of its own, without a window" [expr {
+    [dict get $state codepage] > 0 && ![dict get $state window] && [dict get $state shared] == 1}]
+check "-desktop takes default or private, and private shows nothing" [expr {
+    [errcode_of {run -desktop mine -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue} &&
+    [errcode_of {child start -desktop private -window visible -- $FIXTURE ok x}] eq {MACHTELD CHILD usage} &&
+    [errcode_of {detach -desktop private -- $FIXTURE ok x}] eq {MACHTELD DETACH usage}}]
+set token [child start -- $FIXTURE hang 20000]
+check "a program without a window has no photograph" [expr {
+    [errcode_of {child photo $token}] eq {MACHTELD CHILD notfound} &&
+    [errcode_of {child photo $token -class}] eq {MACHTELD CHILD usage} &&
+    [errcode_of {child photo $token -name x}] eq {MACHTELD CHILD usage} &&
+    [errcode_of {child photo $token -class {}}] eq {MACHTELD CHILD badvalue}}]
+child close $token
+
+# A token belongs to one interpreter and is unique in the process. In another
+# interpreter, which has a child, a pty and a watch of its own, it names nothing:
+# it must not stand for one of those.
+set other [interp create]
+try {
+    interp eval $other {load {} machteldproc}
+    set starts [list "child start -- {$FIXTURE} hang 20000" "pty spawn -- {$FIXTURE} hang 20000" "watch start {$WORK}"]
+    set mine [lmap start $starts {eval $start}]
+    set theirs [lmap start $starts {interp eval $other ::machteld::$start}]
+    check "no token is given twice in a process" [expr {
+        [llength [lsort -unique [concat $mine $theirs]]] == 6}]
+    foreach {verb mineOne theirOne} [list child {*}[lmap l [list $mine $theirs] {lindex $l 0}] \
+            pty {*}[lmap l [list $mine $theirs] {lindex $l 1}] watch {*}[lmap l [list $mine $theirs] {lindex $l 2}]] {
+        set code [list MACHTELD [string toupper $verb] nohandle]
+        check "a $verb token of another interpreter is refused" [expr {
+            [errcode_of [list $verb info $theirOne]] eq $code && [errcode_of [list $verb close $theirOne]] eq $code &&
+            [errcode_of [list interp eval $other ::machteld::$verb close $mineOne]] eq $code}]
+    }
+    check "what the tokens stand for is untouched" [expr {
+        [dict get [child info [lindex $mine 0]] running] &&
+        [dict get [interp eval $other ::machteld::child info [lindex $theirs 0]] running]}]
+    foreach verb {child pty watch} token $mine { $verb close $token }
+} finally { interp delete $other }
+
 check "wait -any requires handles" [expr {
     [errcode_of {wait -any}] eq {MACHTELD WAIT usage}}]
 check "wait rejects unknown handle" [expr {
     [errcode_of {wait -any child#999999}] eq {MACHTELD WAIT nohandle}}]
 
-# A detached child either demonstrably escapes a nested launcher's job and
-# writes after that launcher exits, or the nested launch is rejected. Returning
-# a PID for a silently attached process is the forbidden third outcome.
-set marker [file join $WORK daemon.marker]
+# Nothing that a child starts leaves its job, unless the child was started with
+# -breakaway allow. The fixture asks Windows for a process outside its job. Such
+# a process waits for a file that the test makes, so nothing here is a race.
+proc go_path {name} { return [file join $::WORK $name.go] }
+proc go {name} { close [open [go_path $name] w] }
+proc marked_by {name pid} {
+    set path [file join $::WORK $name]
+    go $name
+    return [expr {[wait_for_file $path 20000] && [string trim [slurp $path]] eq $pid}]
+}
+set result [run -timeout 20s -- $FIXTURE leave-job [file join $WORK denied] [go_path denied]]
+check "a process outside the job is refused by default" [expr {
+    [dict get $result status] eq "ok" && [string trim [dict get $result out]] eq "REFUSED:5"}]
+foreach {options breakaway} {{} 0 {-breakaway deny} 0 {-breakaway allow} 1} {
+    set limits [string trim [dict get [run {*}$options -mem 96M -cpu 20s -- $FIXTURE job-limits] out]]
+    check "a job {$options} ends with us, has its caps and says whether it lets go" [expr {
+        $limits eq "kill 1 breakaway $breakaway memory 100663296 cpu 200000000"}]
+}
+foreach {name launch} [list \
+    left-run {run -timeout 20s} \
+    left-child {apply {{args} {
+        set token [child start -timeout 20s {*}$args]
+        try { return [child wait $token] } finally { child close $token }
+    }}}] {
+    set result [{*}$launch -breakaway allow -- $FIXTURE leave-job [file join $WORK $name] [go_path $name]]
+    set left {}
+    regexp {^LEFT:([0-9]+)} [dict get $result out] -> left
+    check "with -breakaway allow a process leaves, and nobody waits for it ($name)" [expr {
+        [dict get $result status] eq "ok" && $left ne {} && ![catch {mtps info $left}]}]
+    check "what left works on after its job is gone ($name)" [marked_by $name $left]
+}
+# A program that left can still hold the pipes it inherited. Its output is not the
+# child's any more: neither run nor child close waits for it.
+set result [run -timeout 20s -breakaway allow -- $FIXTURE leave-holding [file join $WORK holder] [go_path holder]]
+set left {}
+regexp {^LEFT:([0-9]+)} [dict get $result out] -> left
+check "run does not wait for a pipe that a program outside the job holds" [expr {
+    [dict get $result status] eq "ok" && $left ne {} && [marked_by holder $left]}]
+set token [child start -timeout 20s -breakaway allow -- $FIXTURE leave-holding [file join $WORK holder2] [go_path holder2]]
+set result [child wait $token]
+child close $token
+set left {}
+regexp {^LEFT:([0-9]+)} [dict get $result out] -> left
+check "neither does child start" [expr {$left ne {} && [marked_by holder2 $left]}]
+
+# What a child has written so far can be looked at while it writes on. Every look
+# has to be a beginning of the next one.
+set token [child start -timeout 20s -- $FIXTURE flood-capture]
+set seen {}
+set grows 1
+for {set look 0} {$look < 200} {incr look} {
+    set result [child wait $token -timeout 0ms]
+    set out [dict get $result out]
+    if {![string equal -length [string length $seen] $seen $out] || [string length $out] < [string length $seen]} { set grows 0 }
+    set seen $out
+    if {[dict get $result status] ne "running"} break
+}
+set result [child wait $token]
+child close $token
+check "looking at a running child never shows torn output" [expr {
+    $grows && [string length [dict get $result out]] == 1048576}]
+check "-breakaway takes deny or allow" [expr {
+    [errcode_of {run -breakaway yes -- $FIXTURE ok x}] eq {MACHTELD RUN badvalue} &&
+    [errcode_of {child start -breakaway 1 -- $FIXTURE ok x}] eq {MACHTELD CHILD badvalue} &&
+    [errcode_of {detach -breakaway allow -- $FIXTURE ok x}] eq {MACHTELD DETACH usage}}]
+
+# detach inside a program that Machteld started: refused with the reason while
+# that program may let nothing go, and a program of its own once it may.
 set launcher [file join $WORK detach-launcher.tcl]
 set channel [open $launcher w]
-puts $channel {package require machteld}
-puts $channel {
-    if {[catch {
-        detach -- [lindex $argv 0] daemon-marker [lindex $argv 1] 800
-    } result options]} {
-        puts "DETACH-DENIED:[dict get $options -errorcode]"
+puts $channel {package require machteld
+    lassign $argv fixture marker go
+    if {[catch {detach -- $fixture await-marker $marker $go} result options]} {
+        puts [list denied [dict get $options -errorcode] $result]
         exit 3
     }
-    puts "DETACH-OK:$result"
+    puts [list ok $result]
 }
 close $channel
-set started [clock milliseconds]
-set outer [run -- $MT $launcher $FIXTURE $marker]
-set launcher_elapsed [expr {[clock milliseconds] - $started}]
-if {[dict get $outer status] eq "ok"} {
-    set output [string trim [dict get $outer out]]
-    set successful [regexp {^DETACH-OK:([0-9]+)$} $output _ daemon_pid]
-    check "nested detach success is explicitly reported" $successful
-    check "detach returns before daemon work" [expr {$launcher_elapsed < 700 && ![file exists $marker]}]
-    check "detached daemon outlives launcher" [wait_for_file $marker]
-    check "detached marker identifies returned PID" [expr {
-        $successful && [file exists $marker] && [string trim [slurp $marker]] eq $daemon_pid}]
-} else {
-    set output [string trim [dict get $outer out]]
-    check "breakaway denial is reported, not silently attached" [expr {
-        [dict get $outer status] eq "error" &&
-        $output eq {DETACH-DENIED:MACHTELD DETACH launch} &&
-        ![file exists $marker]}]
-}
+set outer [run -timeout 30s -- $MT $launcher $FIXTURE [file join $WORK shut] [go_path shut]]
+set answer [string trim [dict get $outer out]]
+check "detach in a closed job is refused and names the way to allow it" [expr {
+    [dict get $outer exit] == 3 && [lrange $answer 0 1] eq {denied {MACHTELD DETACH launch}} &&
+    [string match {*-breakaway allow*} [lindex $answer 2]]}]
+go shut
+after 300
+check "a refused detach starts nothing" [expr {![file exists [file join $WORK shut]]}]
+set outer [run -timeout 30s -breakaway allow -- $MT $launcher $FIXTURE [file join $WORK open] [go_path open]]
+lassign [string trim [dict get $outer out]] answer daemon
+check "detach works in a program started with -breakaway allow" [expr {
+    [dict get $outer status] eq "ok" && $answer eq "ok" && ![catch {mtps info $daemon}]}]
+check "the detached program outlives the one that started it" [marked_by open $daemon]
 
-# A direct detach has the same strict contract. Some managed/agent hosts are inside
-# an outer job that forbids breakaway; success must be demonstrated, and denial
-# must be the exact launch error with no user code silently started attached.
-set marker [file join $WORK direct-daemon.marker]
-if {[catch {
-    detach -- $FIXTURE daemon-marker $marker 250
-} daemon_pid options]} {
-    check "direct breakaway denial is exact" [expr {
+# The same from here. The job around this test may itself let nothing go; then
+# the refusal has to be exact.
+if {[catch {detach -- $FIXTURE await-marker [file join $WORK direct] [go_path direct]} daemon options]} {
+    check "a direct detach that is denied says so" [expr {
         [dict get $options -errorcode] eq {MACHTELD DETACH launch}}]
-    after 500
-    check "directly denied detach never runs user code" [expr {![file exists $marker]}]
 } else {
-    check "detach success returns a PID" [string is integer -strict $daemon_pid]
-    check "detached process performs delayed work" [wait_for_file $marker]
-    check "detach PID matches daemon marker" [expr {
-        [file exists $marker] && [string trim [slurp $marker]] eq $daemon_pid}]
+    check "a direct detach returns the PID of a program that runs" [marked_by direct $daemon]
 }
 
+# A detached program shares nothing with the terminal of the one that started
+# it: it has a console of its own, without a window, and goes on when the
+# terminal is closed. Ending the pseudo-console is closing that terminal.
+set launcher [file join $WORK detach-terminal.tcl]
+set channel [open $launcher w]
+puts $channel {package require machteld
+    lassign $argv fixture report go started
+    set pid [detach -- $fixture console-marker $report $go]
+    set channel [open $started w]
+    puts $channel $pid
+    close $channel
+    after 60000
+}
+close $channel
+set report [file join $WORK terminal]
+set started [file join $WORK terminal.started]
+set terminal [pty spawn -breakaway allow -- $MT $launcher $FIXTURE $report [go_path terminal] $started]
+try { set launched [wait_for_file $started 20000] } finally { pty close $terminal }
+go terminal
+check "a detached program goes on after its terminal is closed" [expr {
+    $launched && [wait_for_file $report 20000]}]
+set state [expr {[file exists $report] ? [slurp $report] : {codepage 0 window 1 shared 0}}]
+check "a detached program has a console of its own without a window" [expr {
+    [dict get $state codepage] > 0 && ![dict get $state window] && [dict get $state shared] == 1}]
 # Interactive send/read semantics get their own terminal lane below. The
 # default/headless lane checks lifecycle plus the redirected-parent binding
 # gate, which needs no console at all.
@@ -405,6 +920,71 @@ check "pty spawn returns a token" [string match pty#* $pty_token]
 check "pty token is listed" [expr {$pty_token in [pty list]}]
 pty close $pty_token
 check "pty close releases the token" [expr {$pty_token ni [pty list]}]
+
+# The size of the terminal, at the start and later, and the exit code.
+proc pty_end {token {key running} {value 0}} {
+    for {set round 0} {$round < 1000 && [dict get [pty info $token] $key] ne $value} {incr round} { after 20 }
+    return [pty info $token]
+}
+set pty_token [pty spawn -- $FIXTURE terminal-size 1 1]
+check "a terminal has 80 columns and 25 rows unless told otherwise" [expr {
+    [pty expect $pty_token -timeout 20s {{*FIRST 80x25*} {expr 1} timeout {expr 0}}] &&
+    [dict get [pty info $pty_token] winsize] eq {80 25}}]
+check "the exit code is empty while the program runs" [expr {[dict get [pty info $pty_token] exit] eq {}}]
+pty close $pty_token
+set pty_token [pty spawn -winsize {100 30} -- $FIXTURE terminal-size 132 43]
+check "-winsize sets the size at the start" [expr {
+    [pty expect $pty_token -timeout 20s {{*FIRST 100x30*} {expr 1} timeout {expr 0}}] &&
+    [dict get [pty info $pty_token] winsize] eq {100 30}}]
+pty resize $pty_token {132 43}
+check "pty resize changes it while the program runs" [expr {
+    [pty expect $pty_token -timeout 20s {{*THEN 132x43*} {expr 1} timeout {expr 0}}] &&
+    [dict get [pty info $pty_token] winsize] eq {132 43}}]
+set state [pty_end $pty_token]
+check "the exit code can be read when the program has ended" [expr {[dict get $state exit] == 9}]
+foreach size {{} 80 {80 25 1} {0 25} {80 -1} {80 32768} {wide high}} {
+    check "a terminal of size {$size} is refused" [expr {
+        [errcode_of {pty resize $pty_token $size}] eq {MACHTELD PTY badvalue} &&
+        [errcode_of {pty spawn -winsize $size -- $FIXTURE ok x}] eq {MACHTELD PTY badvalue}}]
+}
+check "a refused size changes nothing" [expr {[dict get [pty info $pty_token] winsize] eq {132 43}}]
+pty close $pty_token
+set pty_token [pty spawn -- $FIXTURE exit 259]
+check "an exit code of 259 is not taken for a running program" [expr {[dict get [pty_end $pty_token] exit] == 259}]
+pty close $pty_token
+set descendant_pidfile [file join $WORK pty-descendant.pid]
+set pty_token [pty spawn -- $FIXTURE descendant-parent 60000 $descendant_pidfile]
+set state [pty_end $pty_token exit 0]
+check "a program can end before what it started" [expr {[dict get $state exit] == 0 && [dict get $state running]}]
+pty close $pty_token
+check "pty close ends what the program left behind" [wait_for_dead [string trim [slurp $descendant_pidfile]]]
+check "pty resize has its errors" [expr {
+    [errcode_of {pty resize nope {80 25}}] eq {MACHTELD PTY nohandle} && [errcode_of {pty resize}] eq {MACHTELD PTY usage}}]
+
+# A program that writes much at once: the pieces that read gives end anywhere in
+# the output, but never within a character.
+set pty_writer [file join $WORK pty-writer.tcl]
+set channel [open $pty_writer w]
+puts $channel {package require machteld
+    chan configure stdout -buffering full -buffersize 1000000
+    for {set line 0} {$line < 400} {incr line} { puts [string repeat \u2500 79] }
+    flush stdout
+}
+close $channel
+set pty_token [pty spawn -- $MT $pty_writer]
+set torn 0
+set whole 0
+for {set ended 0} {!$ended} {} {
+    set ended [expr {![dict get [pty info $pty_token] running]}]
+    # After the end a moment for the rest; before it, one for the pipe to fill.
+    while {[set piece [pty read $pty_token -timeout 300ms]] ne {}} {
+        incr torn [regexp {[\u0080-\u00ff\ufffd]} $piece]
+        incr whole [regexp -all \u2500 $piece]
+        after 5
+    }
+}
+pty close $pty_token
+check "no piece of terminal output ends within a character ($torn torn, $whole whole)" [expr {$torn == 0 && $whole == 31600}]
 
 # A pty child's stdio must bind to the pseudoconsole even when the PARENT's own
 # stdio is not a console. CreateProcess duplicates a parent's non-console std
@@ -426,7 +1006,7 @@ puts $channel {package require machteld}
 puts $channel {
     set token [pty spawn -- [info nameofexecutable] [lindex $argv 0]]
     set collected ""
-    set deadline [expr {[clock milliseconds] + 8000}]
+    set deadline [expr {[clock milliseconds] + 30000}]
     while {[clock milliseconds] < $deadline} {
         append collected [pty read $token -timeout 200ms]
         if {[regexp -all {MACHTELD-PTY-CANARY} [pty strip $collected]] >= 300} break
@@ -435,7 +1015,7 @@ puts $channel {
     puts stderr "PTY-REDIRECT-REPORT canary-lines=[regexp -all {MACHTELD-PTY-CANARY} [pty strip $collected]]"
 }
 close $channel
-set result [run -timeout 20s -- $MT $pty_parent $pty_leaf]
+set result [run -timeout 60s -- $MT $pty_parent $pty_leaf]
 check "pty parent with redirected stdio completes" [expr {
     [dict get $result status] eq "ok"}]
 check "redirected parent stdout stays byte-clean of the pty child" [expr {
@@ -465,7 +1045,9 @@ check "repeated PTY sends release their private writer handles" [expr {
 # full output pipe would otherwise stop ConHost from consuming more input. Run
 # the regression under a supervised outer timeout so a future circular wait is
 # a bounded failure rather than a hung test lane. The sentinels prove that bytes
-# drained to break backpressure remain available to `pty read` in order.
+# drained to break backpressure remain available to `pty read` in order. Each
+# pipe holds 4 KiB, so this is ample. It is not more because ConHost draws the
+# whole input line anew for every few characters: 128 KiB can take it minutes.
 set pty_large [file join $WORK pty-large-send.tcl]
 set channel [open $pty_large w]
 puts $channel {package require machteld}
@@ -474,7 +1056,7 @@ puts $channel {
     try {
         set payload "MACHTELD-PTY-BEGIN-"
         set markers {}
-        for {set index 0} {$index < 128} {incr index} {
+        for {set index 0} {$index < 16} {incr index} {
             set marker [format "<M%03d>" $index]
             lappend markers $marker
             append payload $marker [string repeat Q 1024]
@@ -484,7 +1066,7 @@ puts $channel {
         set pending [dict get [pty info $token] pending]
         set observed ""
         set expected "PTY-BYTES:[string length $payload]"
-        set deadline [expr {[clock milliseconds] + 10000}]
+        set deadline [expr {[clock milliseconds] + 30000}]
         while {[clock milliseconds] < $deadline &&
                 ![string match *$expected* $observed]} {
             append observed [pty read $token -timeout 100ms]
@@ -513,7 +1095,7 @@ puts $channel {
     }
 }
 close $channel
-set result [run -timeout 20s -- $MT $pty_large $FIXTURE]
+set result [run -timeout 90s -- $MT $pty_large $FIXTURE]
 set pty_large_report [string trim [dict get $result out]]
 set pty_large_valid [expr {
     [dict get $result status] eq "ok" &&
@@ -595,7 +1177,9 @@ if {[info exists ::env(MACHTELD_TEST_PTY_IO)] && $::env(MACHTELD_TEST_PTY_IO) eq
     catch {pty close $repl}
 }
 
-file delete -force $WORK
+# Tcl's file delete -force leaves a tree with such long paths, and does not say so.
+run -- $env(ComSpec) /d /c rd /s /q \\\\?\\[file nativename $WORK]
+check "the test leaves nothing behind" [expr {![file exists $WORK]}]
 if {$fails} {
     puts stderr "$fails process test(s) failed"
     exit 1

@@ -136,29 +136,58 @@ check "watch manifest declares stable info keys" [expr {
         eq {armed directory dropped failed pending recursive token win32}}]
 watch close $watcher
 
-# A remove followed by an add for the same path is deliberately one batch: the
-# default coalescer promises priority, not last-event-wins behavior.
-set precedence_path [file join $watch_root precedence.txt]
-set channel [open $precedence_path w]
+# Programs save by deleting a file and making it again. Whoever drops a file that
+# is reported as removed would then lose one that is there. What the summary says
+# for every other order of events is in test/fixtures/watch_driver.c.
+set saved_path [file join $watch_root saved.txt]
+set channel [open $saved_path w]
 puts $channel old
 close $channel
-set precedence_watcher [watch start $watch_root]
-file delete -force $precedence_path
-set channel [open $precedence_path w]
+set watcher [watch start $watch_root]
+file delete -force $saved_path
+set channel [open $saved_path w]
 puts $channel new
 close $channel
-set precedence_ready [wait_for_watch_pending $precedence_watcher 2]
-set precedence_events [watch read $precedence_watcher]
-set precedence_action ""
-foreach event $precedence_events {
-    if {[dict get $event path] eq "precedence.txt"} {
-        set precedence_action [dict get $event action]
-        break
-    }
+check "both changes of a file that is made again arrive" [wait_for_watch_pending $watcher 2]
+check_equal "a file that was deleted and made again is there" [watch read $watcher] {{path saved.txt action modified}}
+file delete $saved_path
+check_equal "a file that was deleted is gone" [watch read $watcher -timeout 3s] {{path saved.txt action removed}}
+
+# A watch that nobody reads for a while keeps what happened. Every rename is two
+# changes.
+file mkdir [file join $watch_root one]
+watch read $watcher -timeout 3s
+for {set round 0} {$round < 100} {incr round} {
+    file rename [file join $watch_root one] [file join $watch_root two]
+    file rename [file join $watch_root two] [file join $watch_root one]
 }
-check "watch precedence batch becomes ready" $precedence_ready
-check_equal "watch removal outranks a later addition" $precedence_action removed
-watch close $precedence_watcher
+check "400 changes wait to be read" [wait_for_watch_pending $watcher 400 20000]
+set changes [watch read $watcher -raw]
+check "every one of them is there, in order" [expr {
+    $changes eq [lrepeat 100 {path one action renamed-old} {path two action renamed-new} \
+        {path two action renamed-old} {path one action renamed-new}]}]
+watch close $watcher
+
+# Paths beyond 260 characters, and what cannot be watched.
+set long [file join $watch_root [string repeat a 120] [string repeat b 120] [string repeat c 60]]
+file mkdir $long
+set watcher [watch start $long]
+close [open [file join $long new.txt] w]
+check_equal "a folder with a path of [string length [file nativename $long]] characters can be watched" \
+    [lindex [watch read $watcher -timeout 3s] 0] {path new.txt action added}
+watch close $watcher
+foreach {label path code} {
+    "a missing folder" {[file join $watch_root missing]} notfound
+    "a missing folder with a long path" {[file join $long missing]} notfound
+    "a file" {[file join $watch_root created.txt]} badvalue
+    "an empty name" {} badvalue
+    "a name with NUL" "\[file join \$watch_root a\0b\]" badvalue
+} {
+    set path [subst $path]
+    set failed [catch {watch start $path} message options]
+    check "$label cannot be watched, and the error names it" [expr {
+        $failed && [dict get $options -errorcode] eq [list MACHTELD WATCH $code] && [string first "\"$path\"" $message] >= 0}]
+}
 
 # WinHTTP is tested without public DNS or TLS dependencies. The fixture binds
 # only the loopback interface and exits after the exact number of requests.
@@ -301,7 +330,9 @@ if {[info exists ::env(MACHTELD_TEST_PUBLIC_TLS)] && $::env(MACHTELD_TEST_PUBLIC
     }
 }
 
-file delete -force $WORK
+# Tcl's file delete -force leaves a tree with such long paths, and does not say so.
+run -- $env(ComSpec) /d /c rd /s /q \\\\?\\[file nativename $WORK]
+check "the test leaves nothing behind" [expr {![file exists $WORK]}]
 if {$fails} {
     puts stderr "$fails native test(s) failed"
     exit 1

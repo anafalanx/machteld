@@ -76,7 +76,8 @@ read-only work or application-level deduplication). Even explicit retries do
 not provide exactly-once execution. A reported handler failure is a completed
 reply and is never retried. Workers are replaced as needed to finish remaining
 items. `wait` timeout leaves the pool owned and running;
-`close` terminates workers and invalidates the token.
+`close` terminates workers and invalidates the token. A pool that the body of a
+`scope` created is closed with it.
 The creation-time `-timeout` is a process-tree deadline, so expiration kills a
 worker and leaves an unanswered operation's outcome uncertain. `close` is
 cancellation/release, not rollback; already completed side effects remain.

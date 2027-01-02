@@ -1,9 +1,19 @@
-/* Present an ordinary application window belonging to one supervised job. */
+/* The windows of one supervised job: present one to the user, ask them to close,
+ * keep them on a desktop that no user sees, and photograph one. */
 #include "winjob.h"
+#include "wintext.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <dwmapi.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <tcl.h> /* Tcl_StringMatch, for titles */
+
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
 
 typedef struct {
     HWND window;
@@ -19,6 +29,45 @@ typedef struct {
     app_window best;
     int rank;
 } window_search;
+
+/* ---- a desktop of our own ----------------------------------------------- */
+
+struct wj_desktop {
+    HDESK   handle;
+    wchar_t name[384];
+};
+
+wj_desktop *wj_desktop_new(const char **err) {
+    static volatile LONG last;
+    wchar_t station[256], name[64];
+    DWORD needed;
+    wj_desktop *desktop = (wj_desktop *)calloc(1, sizeof(*desktop));
+    if (desktop == NULL) { *err = "out of memory"; return NULL; }
+    swprintf(name, 64, L"Machteld-%lu-%ld", GetCurrentProcessId(), InterlockedIncrement(&last));
+    if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME, station, sizeof(station), &needed))
+        desktop->handle = CreateDesktopW(name, NULL, NULL, 0, GENERIC_ALL, NULL);
+    if (desktop->handle == NULL) {
+        free(desktop);
+        *err = "Windows has no room for another desktop, or does not let this user make one";
+        return NULL;
+    }
+    swprintf(desktop->name, 384, L"%ls\\%ls", station, name);
+    return desktop;
+}
+
+void wj_desktop_free(wj_desktop *desktop) {
+    if (desktop == NULL) return;
+    CloseDesktop(desktop->handle);
+    free(desktop);
+}
+
+wchar_t *wj_desktop_name(wj_desktop *desktop) { return desktop->name; }
+
+static HDESK desktop_handle(wj_desktop *desktop) {
+    return desktop != NULL ? desktop->handle : GetThreadDesktop(GetCurrentThreadId());
+}
+
+/* ---- windows ------------------------------------------------------------ */
 
 /* Hold a handle to the process throughout selection and presentation. Recheck
  * the HWND's owner before acting: windows can disappear during enumeration. */
@@ -81,10 +130,10 @@ static BOOL CALLBACK request_close(HWND hwnd, LPARAM data) {
     return TRUE;
 }
 
-int wj_request_close(wj_job *job, unsigned *posted) {
+int wj_request_close(wj_job *job, wj_desktop *desktop, unsigned *posted) {
     close_request request = { .job = job };
     SetLastError(ERROR_SUCCESS);
-    BOOL ok = EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()), request_close, (LPARAM)&request);
+    BOOL ok = EnumDesktopWindows(desktop_handle(desktop), request_close, (LPARAM)&request);
     *posted = request.posted;
     return (!ok && GetLastError() != ERROR_SUCCESS) || request.failed ? -1 : 0;
 }
@@ -193,4 +242,140 @@ int wj_present(wj_job *job, const wchar_t *window_class, wj_presentation *histor
 done:
     CloseHandle(w->process);
     return 0;
+}
+
+/* ---- a photograph ------------------------------------------------------- *
+ *
+ * Only a thread on the desktop of a window can have Windows draw it, so a thread
+ * of its own does that. It has a copy of all it needs: when the program hangs in
+ * the middle of it, we leave the thread behind. */
+
+typedef struct {
+    HDESK   desktop;
+    HWND    window;
+    wj_picture picture;
+    const char *error;
+} photograph;
+
+typedef struct {
+    wj_job *job;
+    const wchar_t *window_class;
+    const char *title;
+    HWND found;
+} photo_search;
+
+static BOOL CALLBACK photo_consider(HWND hwnd, LPARAM data) {
+    photo_search *search = (photo_search *)data;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    if (search->window_class != NULL) {
+        wchar_t name[256];
+        if (!GetClassNameW(hwnd, name, 256) ||
+            CompareStringOrdinal(name, -1, search->window_class, -1, TRUE) != CSTR_EQUAL) return TRUE;
+    }
+    /* Tooltips and the like are meant only when they are asked for. */
+    if (search->window_class == NULL && search->title == NULL &&
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return TRUE;
+    DWORD pid = 0;
+    HANDLE process = GetWindowThreadProcessId(hwnd, &pid)
+                         ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+    if (process == NULL) return TRUE;
+    int fits = wj_job_contains(search->job, process);
+    CloseHandle(process);
+    if (fits && search->title != NULL) {
+        /* For a window of another process Windows answers this itself, so it
+         * does not matter whether that process hangs. */
+        wchar_t text[1024] = L"";
+        GetWindowTextW(hwnd, text, 1024);
+        char *title = mt_wide_to_utf8(text, -1);
+        fits = title != NULL && Tcl_StringMatch(title, search->title);
+        free(title);
+    }
+    if (fits) search->found = hwnd;
+    return !fits;
+}
+
+/* The part of a window that can be seen, in the units of its own pixels. Around
+ * it Windows keeps an invisible border to take hold of with the mouse. */
+static int visible_part(HWND window, SIZE *whole, RECT *part) {
+    RECT own, physical, frame;
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (!GetWindowRect(window, &physical)) return 0;
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) frame = physical;
+    /* A program that knows nothing of scaling draws fewer pixels than are shown. */
+    SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window));
+    if (!GetWindowRect(window, &own)) return 0;
+    int width = own.right - own.left, height = own.bottom - own.top;
+    int wide = physical.right - physical.left, high = physical.bottom - physical.top;
+    if (width <= 0 || height <= 0 || wide <= 0 || high <= 0) return 0;
+    *whole = (SIZE){ width, height };
+    RECT all = { 0, 0, width, height };
+    RECT seen = { MulDiv(frame.left - physical.left, width, wide), MulDiv(frame.top - physical.top, height, high),
+                  MulDiv(frame.right - physical.left, width, wide), MulDiv(frame.bottom - physical.top, height, high) };
+    if (!IntersectRect(part, &all, &seen)) *part = all;
+    return 1;
+}
+
+static DWORD WINAPI photo_thread(LPVOID arg) {
+    photograph *p = (photograph *)arg;
+    SIZE whole;
+    RECT part;
+    DWORD_PTR answer;
+    HDC dc = NULL;
+    HBITMAP bitmap = NULL;
+    void *bits = NULL;
+    p->error = "the window is gone";
+    if (!SetThreadDesktop(p->desktop) || !visible_part(p->window, &whole, &part)) return 0;
+    if (!SendMessageTimeoutW(p->window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 5000, &answer)) {
+        if (IsWindow(p->window)) p->error = "the program does not answer: its window cannot be drawn";
+        return 0;
+    }
+    p->error = "Windows cannot draw the window";
+    BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(info.bmiHeader), .biWidth = whole.cx, .biHeight = -whole.cy,
+                                       .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
+    dc = CreateCompatibleDC(NULL);
+    if (dc != NULL) bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+    HGDIOBJ before = bitmap != NULL ? SelectObject(dc, bitmap) : NULL;
+    if (before != NULL && PrintWindow(p->window, dc, PW_RENDERFULLCONTENT)) {
+        GdiFlush();
+        wj_picture picture = { .width = part.right - part.left, .height = part.bottom - part.top };
+        picture.size = ((size_t)picture.width * 3 + 1) * (size_t)picture.height;
+        unsigned char *out = picture.pixels = (unsigned char *)malloc(picture.size);
+        for (LONG y = part.top; out != NULL && y < part.bottom; y++) {
+            const unsigned char *in = (const unsigned char *)bits + ((size_t)y * (size_t)whole.cx + (size_t)part.left) * 4;
+            *out++ = 0;
+            for (LONG x = part.left; x < part.right; x++, in += 4) {
+                *out++ = in[2];
+                *out++ = in[1];
+                *out++ = in[0];
+            }
+        }
+        p->error = picture.pixels != NULL ? NULL : "out of memory";
+        p->picture = picture;
+    }
+    if (before != NULL) SelectObject(dc, before);
+    if (bitmap != NULL) DeleteObject(bitmap);
+    if (dc != NULL) DeleteDC(dc);
+    return 0;
+}
+
+int wj_photograph(wj_job *job, wj_desktop *desktop, const wchar_t *window_class, const char *title,
+                  wj_picture *picture, const char **err) {
+    photo_search search = { .job = job, .window_class = window_class, .title = title };
+    EnumDesktopWindows(desktop_handle(desktop), photo_consider, (LPARAM)&search); /* from the top down */
+    if (search.found == NULL) return 0;
+    photograph *p = (photograph *)calloc(1, sizeof(*p));
+    HANDLE thread = NULL;
+    if (p != NULL) {
+        p->desktop = desktop_handle(desktop);
+        p->window = search.found;
+        thread = CreateThread(NULL, 0, photo_thread, p, 0, NULL);
+    }
+    if (thread == NULL) { free(p); *err = "out of memory"; return -1; }
+    DWORD ended = WaitForSingleObject(thread, 15000);
+    CloseHandle(thread);
+    if (ended != WAIT_OBJECT_0) { *err = "the program does not answer: its window cannot be drawn"; return -1; }
+    *err = p->error;
+    *picture = p->picture;
+    free(p);
+    return *err == NULL ? 1 : -1;
 }

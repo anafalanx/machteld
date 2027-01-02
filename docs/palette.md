@@ -40,11 +40,11 @@ detach -dir C:/service -- daemon.exe
 
 | Command | Contract |
 |---|---|
-| `run` | Launch and wait. Captures stdout/stderr by default; `-inherit` gives the child the terminal, `-onout/-onerr` stream lines, and `-stdin` supplies input. Supports `-arg0`, `-cpu`, `-mem`, `-dir`, `-env`, and `-timeout`. |
-| `child` | `start`, `wait`, `kill`, `info`, `list`, and `close` manage supervised process trees. `start -channels` exposes stdin/stdout/stderr channels through `child info`. For an attended GUI, use `start -window normal`, then `present` to check window readiness or request attention. |
+| `run` | Launch and wait. Captures stdout/stderr by default; `-inherit` gives the child the terminal, `-onout/-onerr` stream lines, and `-stdin` supplies input. Supports `-arg0`, `-cpu`, `-mem`, `-dir`, `-env`, and `-timeout`. `-wait root` ends with the program instead of everything it started, and `-desktop private` keeps its windows off the screen. |
+| `child` | `start`, `wait`, `kill`, `info`, `list`, and `close` manage supervised process trees. `start -channels` exposes stdin/stdout/stderr channels through `child info`. For an attended GUI, use `start -window normal`, then `present` to check window readiness or request attention. For one that nobody should see, use `start -desktop private`, then `photo` to see it as a PNG file. |
 | `wait` | Wait for child or filesystem-watch handles; `-any` returns when the first is ready. |
-| `scope` | Evaluate a Tcl body and close every child born inside it, even when the body errors. |
-| `detach` | Launch an independent daemon and return its PID. Success is verified outside every Windows job; an enclosing policy that denies breakaway raises `{MACHTELD DETACH launch}`. |
+| `scope` | Evaluate a Tcl body and close every child and pool that it created, even when the body errors. |
+| `detach` | Launch an independent daemon on a console of its own and return its PID. Where the surrounding job ends its members and lets none leave, it raises `{MACHTELD DETACH launch}`; a Machteld parent allows it with `-breakaway allow`. |
 
 Every supervised process launch is born into the host-owned root Job Object and
 a narrower per-command job before user code can run. The host owns the root job
@@ -57,10 +57,11 @@ sets a working directory, not a filesystem boundary; `-env` overlays inherited
 variables and does not remove credentials from the environment. Use only trusted
 programs and explicitly authorized operations.
 
-A bare command is searched only in `PATH`, never in the current directory. If
-it has no extension, Machteld tries `.exe`, `.com`, `.bat`, then `.cmd`; it does
-not consult ambient `PATHEXT`. Use an explicit path for any other executable
-spelling.
+A program is found as `cmd` finds it: in the folders of `PATH` in order, and in one
+folder by the endings in the order of `PATHEXT`. Both are those of the child. The
+current directory is not searched. A name with a path is taken as given,
+relative to the folder where the child will run.
+[Finding the program](reference/machteld/command/run.md#finding-the-program)
 
 The two child timeouts deliberately mean different things. `child start
 -timeout` is a lifetime deadline: Machteld kills the process tree when it
@@ -88,8 +89,9 @@ pty info $p
 pty close $p
 ```
 
-`pty` wraps ConPTY. Native subcommands are `spawn`, `send`, `read`, `close`,
-`list`, and `info`; Tcl adds `expect` and `strip`. `expect` glob-matches an
+`pty` wraps ConPTY. Native subcommands are `spawn`, `send`, `read`, `resize`,
+`close`, `list`, and `info`, which also tells the exit code; Tcl adds `expect` and
+`strip`. `expect` glob-matches an
 accumulating VT-stripped buffer and evaluates the selected body in the caller's
 scope. `strip` removes CSI, OSC, and common escape sequences without needing a
 live terminal. `read` returns immediately by default and waits only when given
@@ -110,7 +112,7 @@ canon C:/work/a-junction
 
 | Command | Contract |
 |---|---|
-| `watch` | Live directory events through `start`, `read`, `info`, `list`, and `close`. `read` returns immediately unless given `-timeout`; `-raw` keeps the OS event stream while the default coalesces it. `info` reports token, directory, recursive/armed state, pending/dropped/failed counts, and `win32` (zero unless the watch failed) without consuming events. |
+| `watch` | Live directory events through `start`, `read`, `info`, `list`, and `close`. `read` returns immediately unless given `-timeout`; `-raw` gives every change, while the default says once for each path what became of it. `info` reports token, directory, recursive/armed state, pending/dropped/failed counts, and `win32` (zero unless the watch failed) without consuming events. |
 | `dirs` | Deterministic depth-first directory walk. `-depth` bounds descent and `-prune` accepts case-insensitive glob names. Returns counts, ordered paths, link decisions, errors, and completeness facts. |
 | `links` | Walk reparse points without following name surrogates; `-hardlinks` also reports files with shared storage. It uses the same depth/prune policy as `dirs`. |
 | `canon` | Resolve a path through reparse points to its canonical target. Metadata access can suffice even when file reads or directory listings are denied. A dangling target raises a structured error. |

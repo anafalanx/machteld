@@ -165,15 +165,17 @@ scope {
 } ;# server and its descendants cannot escape the brace
 ```
 
-`scope` snapshots the child registry, evaluates its body in the caller, closes
-children created inside it on every return/error path, then preserves the body's
-result or error. Scopes nest naturally.
+`scope` evaluates its body in the caller, closes the children that it started and
+the pools that it created on every return/error path, then preserves the body's
+result or error. Scopes nest naturally. What an event handler starts while a body
+waits belongs to the handler.
 
-`detach -- daemon.exe` is the deliberate exception. Success means the new process
-has been verified to belong to no Windows job, so its independent tree survives
-the calling host. An enclosing Windows job can forbid breakaway; Machteld then
-reports `{MACHTELD DETACH launch}` instead of returning a still-attached PID.
-Its use should be visible and rare.
+`detach -- daemon.exe` is the deliberate exception. The new process is in no job
+of Machteld's, has a console of its own, and survives the calling host and its
+terminal. Where the job around the host ends its members and lets none leave,
+Machteld reports `{MACHTELD DETACH launch}` and starts nothing. That is so in a
+program started by another Machteld program, unless it was started with
+`-breakaway allow`. The use of both should be visible and rare.
 
 Opaque handles have an owner and an explicit `close`. `info` observes without
 draining. A handle is never reconstructed from a PID or accepted after close.
@@ -186,6 +188,9 @@ user-mode CPU time, not wall time or CPU utilization. See the
 [runtime contract](contract.md) for the precise limits.
 
 ## Process I/O
+
+`run` ends when a program and everything it started have ended. With `-wait root`
+it ends with the program itself, and ends what that left running.
 
 Capture is the default for automation. `run` returns stdout and stderr in its
 result dict; `child start -channels` exposes pipes for protocols, so its caller

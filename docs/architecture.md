@@ -120,8 +120,10 @@ The host owns, but does not join, a root Job Object configured to kill its
 members when the host closes its last handle. `child`, `run`, pool workers, and
 PTYs are born into both that root job and a narrower per-command job. `scope`
 gives a lexical lifetime inside the process. `detach` is the explicit exception:
-on success it belongs to no Windows job and creates an independent process tree.
-An enclosing Windows job may forbid breakaway, in which case launch is rejected.
+it creates a process tree that outlives the host. A job around the host that ends
+its members and lets none leave rules that out, and then the launch is rejected.
+The root job lets nothing leave. A child started with `-breakaway allow` is
+therefore in its own job only, which permits it.
 
 These are ownership and resource-management boundaries, not security isolation.
 `-dir` does not restrict paths, `-env` overlays inherited variables rather than
