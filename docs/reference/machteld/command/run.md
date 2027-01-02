@@ -162,8 +162,9 @@ value-conversion errors.
 
 The call blocks until the whole Job Object is empty, including descendants, or
 until its lifetime deadline kills that tree. With `-wait root` it blocks until
-the program itself has ended. Capture drains concurrently to
-avoid pipe deadlock. Callback mode reads output on the calling thread; it does
+the program itself has ended, and what it left behind is gone. The deadline is for
+the program then: when it ends in time, the status is its own. Capture drains
+concurrently to avoid pipe deadlock. Callback mode reads output on the calling thread; it does
 not promise to service unrelated Tcl events. A line is handed on as soon as it
 arrives. Reads of at most 65536 bytes from each stream take turns, so a
 continuous stdout burst cannot prevent stderr

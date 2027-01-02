@@ -799,7 +799,12 @@ static DWORD WINAPI child_supervisor(LPVOID arg) {
                 if (!GetExitCodeProcess(member, &code)) InterlockedExchange(&c->failed, 1);
                 c->exit_code = (long long)(unsigned long long)code;
                 program_ended = 1;
-                if (c->root_only) wj_job_terminate(c->job, 1);
+                if (c->root_only) {
+                    /* The program was in time. To end what it left behind takes as long
+                     * as it takes. */
+                    c->deadline = 0;
+                    wj_job_terminate(c->job, 1);
+                }
             } else if (member != NULL) {
                 CloseHandle(member);
             }
