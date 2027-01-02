@@ -353,13 +353,13 @@
       "id": "sqlite-tcl-parameters-profile",
       "appliesTo": "sqlite-tcl@3.53.4",
       "kind": "machteld",
-      "reason": "Inspect SQLite-prepared statements, return all rows at once and storage-class-tagged results, read text behind a NUL, bind typed numbered parameters and arrays, give preupdate values in their own form, and verify optional connection safeguards at open.",
+      "reason": "Inspect SQLite-prepared statements, return all rows at once and storage-class-tagged results, read text behind a NUL, bind typed numbered parameters and arrays, give preupdate values in their own form, tell the preupdate hook also of a DELETE that was compiled before it was set, and verify optional connection safeguards at open.",
       "regression": "test/sqlite3_test.tcl",
       "file": "patches/sqlite-3.53.4-tcl-parameters-profile.patch",
-      "sha256": "028a1825e2808e63be688f1f3ad3af022ed93d1931d30680986362115b4a6796",
+      "sha256": "eb51ca52cedb566f3e937f33fdc6b520f4c09e33d3909c79829f920ccb757c51",
       "target": "sqlite/tclsqlite.c",
       "beforeSha256": "036e8a6e692122a815e4b4bb0b1e18ad0aeb828d584571622611707d8225ceb6",
-      "afterSha256": "b17be4076a0430cc24d55682449fec3e183c02fd7902dc5a5cb30e0379c9ac76"
+      "afterSha256": "4b53a4f4c140807d20867161a0067f3376b52ed4c547999abdca18e30eb0c1cd"
     }
   ]
 }

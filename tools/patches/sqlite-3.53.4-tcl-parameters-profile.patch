@@ -289,7 +289,20 @@
      }
      if( Tcl_GetIndexFromObj(interp, objv[2], azSub, "sub-command", 0, &iSub) ){
        return TCL_ERROR;
-@@ -4118,7 +4246,8 @@
+@@ -4083,6 +4211,12 @@
+           return TCL_ERROR;
+         }
+         DbHookCmd(interp, pDb, (objc==4 ? objv[3] : 0), &pDb->pPreUpdateHook);
++        /* Without this hook SQLite compiles a DELETE of all rows so that it never
++        ** asks for one. A change of the authorizer makes it compile every kept
++        ** statement again, so the one that is there is set once more. */
++        if( pDb->pPreUpdateHook && objc==4 ){
++          sqlite3_set_authorizer(pDb->db, (pDb->zAuth?auth_callback:0), pDb);
++        }
+         break;
+       }
+ 
+@@ -4118,7 +4252,8 @@
  
          if( rc==SQLITE_OK ){
            Tcl_Obj *pObj;
@@ -299,7 +312,7 @@
            Tcl_SetObjResult(interp, pObj);
          }else{
            Tcl_AppendResult(interp, sqlite3_errmsg(pDb->db), (char*)0);
-@@ -4228,7 +4357,7 @@
+@@ -4228,7 +4363,7 @@
  ){
    Tcl_WrongNumArgs(interp, 1, objv,
      "HANDLE ?FILENAME? ?-vfs VFSNAME? ?-readonly BOOLEAN? ?-create BOOLEAN?"
@@ -308,7 +321,7 @@
      " ?-nomutex BOOLEAN? ?-fullmutex BOOLEAN? ?-uri BOOLEAN?"
    );
    return TCL_ERROR;
-@@ -4264,6 +4393,7 @@
+@@ -4264,6 +4399,7 @@
    const char *zVfs = 0;
    int flags;
    int bTranslateFileName = 1;
@@ -316,7 +329,7 @@
    Tcl_DString translatedFilename;
    int rc;
  
-@@ -4309,6 +4439,10 @@
+@@ -4309,6 +4445,10 @@
        /* no-op */
      }else if( strcmp(zArg, "-vfs")==0 ){
        zVfs = Tcl_GetString(objv[i]);
@@ -327,7 +340,7 @@
      }else if( strcmp(zArg, "-readonly")==0 ){
        int b;
        if( Tcl_GetBooleanFromObj(interp, objv[i], &b) ) return TCL_ERROR;
-@@ -4396,6 +4530,29 @@
+@@ -4396,6 +4536,29 @@
      sqlite3_free(zErrMsg);
      return TCL_ERROR;
    }

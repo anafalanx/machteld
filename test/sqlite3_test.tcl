@@ -333,6 +333,30 @@ namespace eval ::sqltest {
                 $::sqltest::seen eq [list [list INSERT p 7 7 0 [list 7 none $bytes]] \
                     [list UPDATE p 7 7 0 [list 7 none $bytes 7 1.5 $bytes]] [list DELETE p 7 7 0 [list 7 1.5 $bytes]]]}]
             db preupdate hook {}
+            # Whether a DELETE of all rows asks for this hook is decided when it is
+            # compiled, and a connection keeps what it has compiled.
+            db eval {
+                CREATE TABLE job(x);
+                CREATE TRIGGER clear AFTER INSERT ON job BEGIN DELETE FROM p; END;
+                CREATE VIRTUAL TABLE words USING fts4(w);
+            }
+            set hook [list ::sqltest::db preupdate hook [list apply {{operation schema table args} {
+                if {$operation eq "DELETE" && $table in {p words_content}} {incr ::sqltest::seen}
+            } ::}]]
+            foreach {what sql rowScript rows} [list \
+                    "ran before it was set" {DELETE FROM p} {} 3 \
+                    "ran in a trigger before it was set" {INSERT INTO job VALUES(1)} {} 3 \
+                    "was running when it was set" {INSERT INTO job VALUES(1) RETURNING x} $hook 3 \
+                    "FTS4 keeps for itself" {DELETE FROM words} {} 2] {
+                foreach time {before after} {
+                    db eval {INSERT INTO p VALUES(1,0,0),(2,0,0),(3,0,0) ON CONFLICT DO NOTHING; INSERT INTO words VALUES('a'),('b')}
+                    set ::sqltest::seen 0
+                    db eval $sql $rowScript
+                    if {$time eq "before" && $rowScript eq {}} $hook
+                }
+                db preupdate hook {}
+                check "the preupdate hook is told of every row that goes by a DELETE that $what" [expr {$::sqltest::seen == $rows}]
+            }
             check "without its subcommand it is an error" [expr {[lindex [failure {db preupdate}] 0] eq {TCL WRONGARGS}}]
         } finally {
             db close
