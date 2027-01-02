@@ -327,6 +327,15 @@
      int flags;
  #define CFFI_F_ARG_INITIALIZED 0x1
  #define CFFI_F_IGNORE_OUTPUT 0x2 /* Do not store output variable */
+@@ -635,7 +636,7 @@
+                                CffiTypeAndAttrs *typeAttrsP,
+                                Tcl_Obj *typeObj);
+ 
+-int CffiGetCountFromNative (const void *valueP, CffiBaseType baseType);
++long long CffiGetCountFromNative (const void *valueP, CffiBaseType baseType);
+ int CffiTypeActualSize(const CffiType *typeP);
+ void CffiTypeLayoutInfo(CffiInterpCtx *ipCtxP,
+                         const CffiType *typeP,
 @@ -733,6 +734,11 @@
                             const CffiStruct *structP,
                             void *valueP,
@@ -420,7 +429,51 @@
      Tcl_DecrRefCount(superFqnObj);
 --- a/tcl-cffi-2.0.3/generic/tclCffiStruct.c
 +++ b/tcl-cffi-2.0.3/generic/tclCffiStruct.c
-@@ -194,6 +194,28 @@
+@@ -107,6 +107,8 @@
+  * ipCtxP - interp context
+  * structP - struct descriptor
+  * valueP - struct value
++ * nBytes - size of the storage from the array on. The count is never more than
++ *    lies within. INT_MAX if the end is not known.
+  *
+  * Returns:
+  * The count (> 0) or -1 on error.
+@@ -114,7 +116,8 @@
+ static int
+ CffiStructGetDynamicCountNative(CffiInterpCtx *ipCtxP,
+                                 const CffiStruct *structP,
+-                                void *valueP)
++                                void *valueP,
++                                int nBytes)
+ {
+     int fldIndex = structP->dynamicCountFieldIndex;
+ 
+@@ -125,17 +128,20 @@
+ 
+     const CffiField *fieldP = &structP->fields[fldIndex];
+     ptrdiff_t offset = fieldP->offset;
+-    int vlaCount = CffiGetCountFromNative(
++    long long vlaCount = CffiGetCountFromNative(
+         offset + (char *)valueP, fieldP->fieldType.dataType.baseType);
++    int room = nBytes
++        / structP->fields[structP->nFields - 1].fieldType.dataType.baseTypeSize;
+ 
+-    if (vlaCount < 0) {
++    if (vlaCount < 0 || (vlaCount > room && nBytes == INT_MAX)) {
+         Tclh_ErrorInvalidValue(
+             ipCtxP->interp,
+             NULL,
+-            "Variable length array size must be greater than 0.");
++            vlaCount < 0 ? "Variable length array size must be greater than 0."
++                         : "Variable length array size is too large.");
+         return -1;
+     }
+-    return vlaCount;
++    return vlaCount < room ? (int)vlaCount : room;
+ }
+ 
+ /* Function: CffiStructGetDynamicCountFromObj
+@@ -194,6 +200,28 @@
      return -1;
  }
  
@@ -449,7 +502,7 @@
  /* Function: CffiStructSizeForVLACount
   * Get the number of bytes needed to store a struct with a variable length
   * array field.
-@@ -236,7 +258,7 @@
+@@ -236,7 +264,7 @@
      }
  
      int fixedSize = structP->size; /* Base size - should include alignment */
@@ -458,7 +511,7 @@
  
      /*
       * There are two possibilities. The struct is variable size because
-@@ -254,12 +276,9 @@
+@@ -254,12 +282,9 @@
          /* Case 1 */
          CFFI_ASSERT(CffiTypeIsVLA(typeP));
  
@@ -473,7 +526,7 @@
      } else {
          /* Case 2 - vlaCount is meant for nested component */
          CFFI_ASSERT(typeP->baseType == CFFI_K_TYPE_STRUCT);
-@@ -268,19 +287,15 @@
+@@ -268,19 +293,15 @@
          int innerFixedSize;
          CHECK(CffiStructSizeForVLACount(
              ipCtxP, innerStructP, vlaCount, &innerSize, &innerFixedSize));
@@ -495,7 +548,7 @@
      if (fixedSizeP)
          *fixedSizeP = fixedSize;
      return TCL_OK;
-@@ -321,7 +336,7 @@
+@@ -321,7 +342,7 @@
      }
  
      int fixedSize = structP->size; /* Should include alignment */
@@ -504,7 +557,7 @@
  
      /*
       * There are two possibilities. The struct is variable size because
-@@ -338,32 +353,30 @@
+@@ -338,32 +359,30 @@
          /* Case 1 */
          CFFI_ASSERT(CffiTypeIsVLA(typeP));
  
@@ -547,7 +600,7 @@
              return Tclh_ErrorInvalidValue(
                  ipCtxP->interp,
                  structP->fields[lastFldIndex].nameObj,
-@@ -373,19 +386,15 @@
+@@ -373,19 +392,15 @@
          int innerSize;
          CHECK(CffiStructSizeForObj(
              ipCtxP, innerStructP, innerStructObj, &innerSize, &innerFixedSize));
@@ -569,7 +622,7 @@
      if (fixedSizeP)
          *fixedSizeP = fixedSize;
      return TCL_OK;
-@@ -425,7 +434,7 @@
+@@ -425,7 +440,7 @@
      }
  
      int fixedSize = structP->size; /* Should include alignment */
@@ -578,7 +631,7 @@
  
      /*
       * There are two possibilities. The struct is variable size because
-@@ -442,18 +451,15 @@
+@@ -442,18 +457,15 @@
          /* Case 1 */
          CFFI_ASSERT(CffiTypeIsVLA(typeP));
  
@@ -590,7 +643,8 @@
 +        CffiTypeLayoutInfo(ipCtxP, typeP, 0, &elemSize, NULL, NULL);
  
          int count;
-         count = CffiStructGetDynamicCountNative(ipCtxP, structP, valueP);
+-        count = CffiStructGetDynamicCountNative(ipCtxP, structP, valueP);
++        count = CffiStructGetDynamicCountNative(ipCtxP, structP, valueP, INT_MAX);
          if (count < 0)
              return TCL_ERROR;
  
@@ -599,7 +653,7 @@
      }
      else {
          /* Case 2 - recurse to get variable inner struct size and add */
-@@ -466,19 +472,15 @@
+@@ -466,19 +478,15 @@
          innerValueP = structP->fields[lastFldIndex].offset + (char *)valueP;
          CHECK(CffiStructSizeForNative(
              ipCtxP, innerStructP, innerValueP, &innerSize, &innerFixedSize));
@@ -621,7 +675,22 @@
      if (fixedSizeP)
          *fixedSizeP = fixedSize;
      return TCL_OK;
-@@ -792,7 +794,7 @@
+@@ -528,12 +536,9 @@
+         && CffiTypeIsVLA(&fieldP->fieldType.dataType)) {
+         CFFI_ASSERT(!CffiStructIsUnion(structP));
+         fldArraySize =
+-            CffiStructGetDynamicCountNative(ipCtxP, structP, structAddr);
+-        if (fldArraySize < 0) {
+-            Tclh_ErrorGeneric(
+-                ip, NULL, "Internal error: field array size is negative.");
++            CffiStructGetDynamicCountNative(ipCtxP, structP, structAddr, INT_MAX);
++        if (fldArraySize < 0)
+             return TCL_ERROR;
+-        }
+     }
+ 
+     *fldIndexP     = fldIndex;
+@@ -792,7 +797,7 @@
      }
  
      /* Calculate metadata for all fields */
@@ -630,7 +699,7 @@
      int struct_alignment = 1;
  
      for (i = 0; i < nfields; ++i) {
-@@ -833,6 +835,12 @@
+@@ -833,6 +838,12 @@
                  offset += field_size;
              }
          }
@@ -643,7 +712,7 @@
      }
  
      /*
-@@ -1383,6 +1391,23 @@
+@@ -1383,6 +1394,24 @@
                  void *valueP,
                  Tcl_Obj **valueObjP)
  {
@@ -656,6 +725,7 @@
 + * Parameters:
 + * nBytes - size of the storage at valueP. A variable length array is read as
 + *    far as its elements lie within, whatever the field with the count says.
++ *    INT_MAX if the end is not known.
 + */
 +CffiResult
 +CffiStructWithinToObj(CffiInterpCtx *ipCtxP,
@@ -667,7 +737,7 @@
      int i;
      Tcl_Obj *valueObj;
      int ret;
-@@ -1401,23 +1426,34 @@
+@@ -1401,23 +1430,32 @@
      valueObj = Tcl_NewListObj(structP->nFields, NULL);
      for (i = 0; i < structP->nFields; ++i) {
          const CffiField *fieldP = &structP->fields[i];
@@ -675,14 +745,13 @@
          Tcl_Obj *fieldObj;
          int count;
 -        if (CffiTypeIsVLA(&fieldP->fieldType.dataType)) {
-+        int nFieldBytes = nBytes - (int)fieldP->offset;
+-            count = CffiStructGetDynamicCountNative(ipCtxP, structP, valueP);
++        int nFieldBytes = nBytes == INT_MAX ? INT_MAX : nBytes - (int)fieldP->offset;
 +        if (CffiTypeIsVLA(typeP)) {
-             count = CffiStructGetDynamicCountNative(ipCtxP, structP, valueP);
++            count = CffiStructGetDynamicCountNative(ipCtxP, structP, valueP, nFieldBytes);
              if (count < 0)
 -                return TCL_ERROR;
 +                goto error_return;
-+            if (count > nFieldBytes / typeP->baseTypeSize)
-+                count = nFieldBytes / typeP->baseTypeSize;
          } else {
 -            count = fieldP->fieldType.dataType.arraySize;
 +            count = typeP->arraySize;
@@ -712,7 +781,7 @@
          if (ret != TCL_OK)
              goto error_return;
          Tcl_ListObjAppendElement( ip, valueObj, fieldP->nameObj);
-@@ -1565,10 +1601,10 @@
+@@ -1565,10 +1603,10 @@
  
      CHECK(CffiStructSizeForVLACount(
          structCtxP->ipCtxP, structP, vlaCount, &structSize, NULL));
@@ -725,7 +794,7 @@
  
      if (Tclh_PointerRegister(ip,
                               structCtxP->ipCtxP->tclhCtxP,
-@@ -2461,7 +2497,9 @@
+@@ -2461,7 +2499,9 @@
      Tcl_Obj *resultObj;
      CffiStruct *structP = structCtxP->structP;
  
@@ -736,7 +805,7 @@
      if (objc == 4)
          CHECK(Tclh_ObjToUInt(ip, objv[3], &offset));
      else
-@@ -2618,7 +2656,9 @@
+@@ -2618,7 +2658,9 @@
      CFFI_ASSERT(objc == 4);
      CFFI_ASSERT(CffiStructIsUnion(structP));
  
@@ -747,7 +816,7 @@
      if (len < structP->size)
          return Tclh_ErrorInvalidValue(
              ip, objv[2], "Union binary value is truncated.");
-@@ -2782,7 +2822,7 @@
+@@ -2782,7 +2824,7 @@
          goto notfound;
  
      CffiStructCmdCtx *structCtxP;
@@ -944,3 +1013,25 @@
  
      if (cmd == COUNT) {
          /* type count */
+@@ -3476,10 +3552,9 @@
+  * Returns:
+  * The integer value at the location.
+  */
+-int CffiGetCountFromNative (const void *valueP, CffiBaseType baseType)
++long long CffiGetCountFromNative (const void *valueP, CffiBaseType baseType)
+ {
+-    /* TODO - fix up for 64-bits */
+-#define RETURN(type_) return (int)(*(type_ *)valueP)
++#define RETURN(type_) return *(type_ *)valueP
+     switch (baseType) {
+     case CFFI_K_TYPE_SCHAR:
+         RETURN(signed char);
+@@ -3500,6 +3575,8 @@
+     case CFFI_K_TYPE_LONGLONG:
+         RETURN(long long);
+     case CFFI_K_TYPE_ULONGLONG:
++        if (*(unsigned long long *)valueP > LLONG_MAX)
++            return LLONG_MAX; /* No array is that long */
+         RETURN(unsigned long long);
+     default:
+         /* Should not happen. */

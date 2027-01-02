@@ -171,6 +171,8 @@ proc declarations {dll} {
     cffi::Struct create ::Packed {n uchar v int[n]} -pack 1
     cffi::Struct create ::PackedPart {c uchar i struct.Counted} -pack 1
     cffi::Struct create ::Outer {c int i struct.Counted}
+    cffi::Struct create ::Unsigned {count uint values int[count]}
+    cffi::Struct create ::Long {count ulonglong values int[count]}
     # An object as COM lays one out: a pointer to a table of functions.
     cffi::Interface create ::Base
     ::Base methods {# {} {} first int {} # {} {} length int {length int}}
@@ -212,10 +214,18 @@ proc declarations {dll} {
             FixtureReportWithin within 1 2000000000
             list $alone $within
         } {{count 1000000 values {1 2}} {c 7 i {count 2000000000 values {3 4}}}}
+        {the same with a count beyond an int, of 32 bits and of 64} {
+            set unsigned {count 2 values {1 2}}
+            set long {count 2 values {1 2}}
+            FixtureReportUnsigned unsigned 0 -1
+            FixtureReportLong long 0 -1
+            list $unsigned $long
+        } {{count 4294967295 values {1 2}} {count 4294967295 values {1 2}}}
         {a structure beyond 2 GB} {cffi::Struct create ::Huge {a uchar[2000000000] b uchar[2000000000]}} {error *too large*}
         {an array beyond 2 GB} {cffi::type size {int[1073741824]}} {error *array size*}
         {a length beyond 2 GB} {::Counted size -vlacount 1073741823} {error *too large*}
         {a length in a binary value beyond 2 GB} {::Counted frombinary [binary format i 1073741823]} {error *too large*}
+        {a length of 64 bits that an int would cut to one} {::Long frombinary [binary format wi 4294967297 5]} {error *too large*}
         {a structure without its array} {::Outer new} {error *}
         {a binary value that is too short} {cffi::type frombinary {int[1000000]} abcd} {error *runcated*}
         {text where bytes belong} {
@@ -276,6 +286,8 @@ proc declarations {dll} {
             {FixtureUntouched FixtureDisposeChanged} int {handles {pointer.::H[n] inout dispose nullifempty} n int}
             FixtureReport int {counted {struct.Counted inout} field int count int}
             {FixtureReport FixtureReportWithin} int {outer {struct.Outer inout} field int count int}
+            {FixtureReport FixtureReportUnsigned} int {counted {struct.Unsigned inout} field int count int}
+            {FixtureReport FixtureReportLong} int {counted {struct.Long inout} field int count int}
             FixtureFill int {buffer {chars[size] out} size {int inout}}
             {FixtureFillWide FixtureFillMany} int {list {winchars[n] inout multisz} n int}
             FixtureVariadic {int nonzero} {sum {int out retval} count int ...}

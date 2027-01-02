@@ -51,7 +51,7 @@ A field may itself be a structure, an array of structures or a character array. 
 
 Some structures pass by reference only: unions, packed ones, and those with an array, a character array or a UUID in them or in a structure inside. cffi refuses a union or a packed structure by value in the declaration, and the others at the first call.
 
-The last field may have as many elements as another field says: `{count int values int[count]}`. Such a structure passes `byref` or `inout`. When the function puts a number into `count` that is larger than the structure has room for, as functions of Windows do to ask for a larger one, the result has that number in `count` and in `values` the elements that there was room for.
+The last field may have as many elements as another field says: `{count int values int[count]}`. Such a structure passes `byref` or `inout`. When the function puts a number into `count` that is larger than the structure has room for, as functions of Windows do to ask for a larger one, the result has that number in `count` and in `values` the elements that there was room for. A negative number there is an error.
 
 An `out` structure is zero before the call, so a function that fails and leaves it alone gives zeros and empty strings.
 
