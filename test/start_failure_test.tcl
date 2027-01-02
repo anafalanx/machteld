@@ -183,13 +183,17 @@ exit 7}
     check "a panic ends with exit code 70" [expr {[dict get $seen exit] == 70 && [dict get $seen out] eq ""}] $seen
     # Many small values: nothing is left when the last one fails, and Tcl's own
     # allocator can be halfway a change. The stack may then be out of reach.
+    # About one time in twenty the value that fails is one of Tcl's large whole
+    # numbers. Tcl 9.0.5 clears that memory without looking whether it got any
+    # (TclBNCalloc in tclTomMathDecls.h), and that is a fault, which is told too.
     writeText [file join $work crumbs.tcl] {package require machteld
 proc fill {} {for {set i 0} {1} {incr i} {dict set ::crumbs $i [string repeat "$i " 20]}}
 fill}
     set seen [ran {-mem 90M} $exe crumbs.tcl]
-    check "a panic without any memory left still gives its message and exit code" [expr {
-        [dict get $seen exit] == 70 && [regexp {^panic: .+\n} [dict get $seen err]] &&
-        [regexp {\npanic: .+\n} [dict get $seen log]]}] $seen
+    lassign [expr {[dict get $seen exit] == 70 ? {70 panic} : {3221225477 {fault 0xC0000005 in native code}}}] code word
+    check "a program without any memory left still says what happened" [expr {
+        [dict get $seen exit] == $code && [regexp "^$word.+\n" [dict get $seen err]] &&
+        [regexp "\n$word.+\n" [dict get $seen log]]}] $seen
 
     # A C library that gives up is a panic too, although the C runtime would
     # end the process past every handler. This one is a DLL. The text of its

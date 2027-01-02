@@ -82,6 +82,7 @@ to the log and ends at once. It runs no exit handler.
 
 For a fault in native code it writes the number and the place, without a Tcl
 stack. `0xC0000005` means that the code reached for memory that is not there.
+That can also be how a program ends that has used up all its memory.
 `0xC0000374` means that it damaged the heap, for example by freeing a block
 twice or by writing past its end. Windows notices that only later, so the place
 does not tell who did it.
