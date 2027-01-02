@@ -54,7 +54,6 @@ static char *comspec_path(const char **err) {
     return NULL;
 }
 
-
 /* A process that is to outlive us may not stay in a job that ends with us.
  *
  * Being in a job says little by itself: current Windows keeps every process of
