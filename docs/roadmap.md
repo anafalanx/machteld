@@ -18,7 +18,10 @@ number, moves to Tcl/Tk 9.0.5 and repairs what is known to be wrong.
 
 ### Repairs
 
-Each repair begins with a test that fails.
+Each repair begins with a test that fails. What is done stands in the
+[release notes](release-notes.md): starting and packages, processes, files and
+logs, HTTP and network, Tcl and Tk 9.0.5, SQLite, and structures in `cffi`. These
+are still to come.
 
 **Values**
 
@@ -27,60 +30,18 @@ Each repair begins with a test that fails.
 - No text is chosen through `expr`, which turns `007` into `7`; a check forbids
   the idiom.
 
-**Processes**
+**Services**
 
-- A child that leaves its input unread no longer makes the call fail.
-- `child kill` leaves the result of a child that had already ended alone.
-- Output callbacks run at the speed of the pipe.
-- A program name with a dot, a relative path, and a `PATH` with a script before
-  an executable resolve as Windows users expect.
-- `run` can start a console program without showing a console.
-- `scope` closes only what was started inside it.
-- A child leaves its owner's job only when the program asks for it by name.
-
-**Files**
-
-- `publish` replaces a file in one step, so that no reader finds it missing.
-- A log stays whole when several programs write to it.
-- SQLite, `store`, `watch` and `run` accept long paths.
-- "No access" is told apart from "not found", and a file that was deleted and
-  made again is not reported as removed.
-- Archives of the same files are the same bytes.
-
-**HTTP and network**
-
-- The caller's headers stay behind when a redirect leads to another origin.
-- Machteld answers a request for a Windows sign-in only when told to.
-- A request can have a limit on its total time and can be cancelled, and an
-  answer that breaks off is no complete answer.
-- A UDP receiver survives a "port unreachable"; the network time client goes on
-  waiting after a false packet.
-
-**Start**
-
-- An unknown option is an error, and a file named like a verb does not replace
-  that verb.
-- Packages load only from the executable. The `registry` and `dde` packages,
-  which are listed and documented, load.
-- A start that fails without a console says so in a window and in a log.
-- A copy that runs from a shared folder can be replaced.
-
-**Windows and services**
-
-- The executable declares display scaling, modern controls and long paths, and
-  has an icon.
 - Graphviz lays out in a supervised child with limits on time and memory.
 - Sound: large tags before and old tags after an MP3 stream; a radio stream that
   restarts its numbering or fails once.
-- `cffi` structures, which now end the process.
 - Libraries for drawing and sound load on first use.
 - The browser is controlled through a private pipe instead of an open local
   port.
-- SQLite with every option on, and typed rows as fast as the C interface allows.
+- Every command reports a wrong call in the same way.
 
 ### Checks
 
-- Tcl's and Tk's own test suites run on the libraries Machteld builds.
 - Real windows are opened on a private desktop and photographed at 100 and 175
   percent.
 - A skipped check is counted and shown, and every step has a deadline.
