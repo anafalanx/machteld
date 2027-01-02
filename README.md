@@ -112,7 +112,7 @@ use event-driven `child -channels` composition for responsive tools.
 
 - Process control: supervised `run`, `child`, `wait`, and `scope`; independent
   `detach`. `-desktop private` keeps the windows of a program off the screen, and
-  `child photo` takes a picture of them.
+  `child photo` takes a picture of them (with `-source program` also on a busy PC).
 - Interactive programs: `pty spawn/send/read/expect/resize/strip/close` over
   ConPTY.
 - Machine observation: `watch`, `mtps`, `dirs`, `links`, and `canon`.

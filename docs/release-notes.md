@@ -97,15 +97,16 @@ corrections, which 9.0.5 contains.
   after another the first match wins, so a script in an earlier folder comes
   before an `.exe` in a later one. A name with a slash is a path, relative to the
   folder where the child runs, and is never searched for.
-- **Changed: `scope` closes only what its own body started**, and the pools that
-  the body made. A child that an event handler starts while the body waits belongs
-  to the handler.
+- **Changed: `scope` closes only what its own body started**, also through the
+  coroutines that it calls, and the pools that the body made. A child that an event
+  handler starts while the body waits belongs to the handler.
 - **Changed: lock files of 31 and of earlier versions do not see each other's
   locks.** Programs that share a lock file must all run 31 or later. Everybody can
   read a file while it is locked.
 - **Changed: `watch read` says what became of each path.** A file that was deleted
   and made again is `modified`, not `removed`. Changes that Windows lost are
-  reported with an `overflow` row, and the watch goes on.
+  reported with an `overflow` row, and the watch goes on. When files in several
+  folders are renamed at the same time, each gets its own old name.
 - **Changed: an empty `-dir`, and a name that appears twice in `-env`, are
   errors.**
 - `run` no longer fails when a program does not read all of its input.
@@ -113,14 +114,18 @@ corrections, which 9.0.5 contains.
   300 MB a second for long lines, where it was 1 to 2. A callback that is empty or
   malformed is refused before the program starts.
 - `run -wait root` returns when the program itself has ended, and ends what it
-  left running. Use it for compilers and build tools that leave a server behind.
+  left running. A deadline then counts for the program itself. Use it for compilers
+  and build tools that leave a server behind.
 - `run -truncate error` raises `{MACHTELD RUN limit}` when captured output does
   not fit, instead of returning only the beginning.
 - `run -console none` starts a console program without a window. Under a program
   without a console, console programs no longer flash one.
 - `run -desktop private` and `child start -desktop private` keep all windows of a
-  program off the screen and away from the keyboard. `child photo` returns a
-  picture of a program's window as a PNG file, also when nobody can see it.
+  program off the screen and away from the keyboard.
+- `child photo` returns a picture of a program's window as a PNG file, also when
+  nobody can see it. It tells a program that hangs from a Windows that is too busy
+  to draw. With `-source program` the program draws its window itself, which takes
+  some milliseconds on a busy PC too; what DirectX draws is then missing.
 - `detach` works on current Windows. The program goes on when the terminal is
   closed. Nothing leaves the job of a child unless you start it with `-breakaway
   allow`; a Machteld program that is to use `detach` has to be started that way.
@@ -133,6 +138,8 @@ corrections, which 9.0.5 contains.
   process, and a token of another interpreter is refused.
 - An environment given with `-env` can have any size, and errors about it never
   show a value.
+- When a program cannot be started, the error names the program, the folder and
+  Windows' reason in full.
 
 ## Files, logs and archives
 
