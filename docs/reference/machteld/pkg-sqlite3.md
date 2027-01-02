@@ -127,7 +127,19 @@ These are left off:
 | `generate_series`, `decimal`, ICU, the formatter of `db format` | They are not part of the amalgamation. A recursive query counts, and `db function` and `db collate` add what an application needs. |
 | Sessions and their changesets, snapshots, resumable bulk updates, normalized SQL | Only C reaches them. |
 
-SQLite advises to open a file from someone else with `-defensive 1` and then `db config trusted_schema 0`, so that views and triggers in the file cannot call the application's own functions. An FTS5 table in it can still name one of these for its `rank`. Write `ORDER BY bm25(table)` there, and not `ORDER BY rank`.
+## A file from someone else
+
+A database file brings more than rows. Its triggers run when you write to it, its views answer what they like, and both can run without end. Open such a file alone, read-only if you only read, and copy what you need through Tcl:
+
+```tcl
+sqlite3 found $path -readonly 1 -create 0 -defensive 1
+found config trusted_schema 0
+set rows [found rows {SELECT id, name FROM customer}]
+```
+
+- Never attach it to your own data, nor your data to it. What looks like a table of the file can then be the list of your tables and their sizes.
+- Add no function to this connection that writes, reads files or tells secrets. The file can call it, with arguments of its choice. `trusted_schema 0` and `-directonly` close it to the views and triggers of the file, but two ways stay open. `ORDER BY rank` on an FTS5 table calls the function whose name that table has stored, also within a view or a trigger. And a generated column, a CHECK or an index calls a function that was added after the first statement on the connection.
+- `db progress`, or a worker with a deadline, ends what does not end by itself.
 
 ## Connection operations
 
