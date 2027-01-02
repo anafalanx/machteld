@@ -563,7 +563,9 @@ teardown failures as `CHILD oserror`.
 
 Closes exposed channels first, then attempts to kill a still-running tree and
 release its native resources. The token becomes invalid even if low-level
-teardown encounters an error.
+teardown encounters an error. `close` waits until the processes are gone. Windows
+cannot end a process that is stuck in a driver, one that waits for a lost network
+drive for example. After ten seconds `close` gives up on such a process and returns.
 
 #### Examples
 
