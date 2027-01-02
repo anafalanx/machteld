@@ -62,13 +62,13 @@ proc ::et::tclPath {path} {
 
 # Runs the host under test (or -exe) and returns exit, out, err and text
 # (err then out), decoded leniently, and the captured bytes as outBytes and
-# errBytes. Only the four options below are taken; anything else, such as
+# errBytes. Only the three options below are taken; anything else, such as
 # --docs or -encoding, is the host's first argument.
 proc ::et::host {args} {
     variable runtime
     set exe $runtime
     set options {}
-    while {[lindex $args 0] in {-exe -dir -env -stdin}} {
+    while {[lindex $args 0] in {-exe -dir -env}} {
         set args [lassign $args option value]
         if {$option eq "-exe"} {
             set exe $value
@@ -465,11 +465,17 @@ after 0 entry_post_start
                ![file exists $tkPoison]}] [dict get $result text]
 
     set stdinMarker [file join $work stdin-ran.txt]
-    set stdinProgram "package require machteld\nclose \[open [tclPath $stdinMarker] w\]\n"
+    # A file, and no pipe: the host refuses it unread, and is then gone before
+    # somebody has written into a pipe.
+    set stdinProgram [file join $work {stdin program.tcl}]
+    writeText $stdinProgram "package require machteld\nclose \[open [tclPath $stdinMarker] w\]\n"
     foreach arguments {{} {{}} -} {
-        set result [host -stdin $stdinProgram {*}$arguments]
+        set status {}
+        if {[catch {exec $runtime {*}$arguments < $stdinProgram 2>@1} text options]} {
+            set status [dict get $options -errorcode]
+        }
         check "a program on standard input is refused and never evaluated (arguments {$arguments})" \
-            [expr {[dict get $result exit] == 2 && ![file exists $stdinMarker]}] [dict get $result text]
+            [expr {[lindex $status 0] eq "CHILDSTATUS" && [lindex $status 2] == 2 && ![file exists $stdinMarker]}] "$status $text"
     }
 }
 
