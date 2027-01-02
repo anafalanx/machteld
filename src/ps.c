@@ -223,10 +223,12 @@ static ps_node *ps_snapshot(size_t *count) {
 static int ps_kill_tree(DWORD pid, Tcl_Obj *killed, Tcl_Obj *failed) {
     FILETIME now;
     size_t count = 0, members = 0;
-    ps_node *nodes = ps_snapshot(&count);
-    if (nodes == NULL) return 0;
+    /* Read before the snapshot. Read after it, a process that got its number in
+     * between would pass for the one in the snapshot. */
     GetSystemTimePreciseAsFileTime(&now);
     Tcl_WideInt taken = ft_to_100ns(&now);
+    ps_node *nodes = ps_snapshot(&count);
+    if (nodes == NULL) return 0;
     size_t *tree = (size_t *)malloc((count + 1) * sizeof(*tree)); /* places in nodes, parents first */
     if (tree == NULL) { free(nodes); return 0; }
 
