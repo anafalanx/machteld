@@ -43,12 +43,16 @@ product, the Windows file and the Tcl package alike.
    `C:\msys64`; the development loop reads `MSYS2_ROOT`, else `C:\msys64`.
    bash runs only inside MSYS2, for Tcl/Tk's configure and make.
    The integration gate additionally uses the UCRT64 OpenSSL development
-   package to compile its independent loopback NTS server. Its archive and
+   package to compile its independent loopback server for network time and
+   HTTPS. Its archive and
    digest are under `testTools.ntsOpenSsl` in `tools/dependencies.lock.json`.
    The server creates its certificates in memory. Machteld itself uses
    Windows Schannel, CryptoAPI and CNG.
-3. **The pinned sources** include Tcl/Tk 9.0.4, SQLite 3.53.4, yyjson 0.12.0,
-   cffi and its dependencies, Graphviz 16.1.2 and Expat 2.8.1. The bootstrap
+3. **The pinned sources** include Tcl/Tk 9.0.5, SQLite 3.53.4, yyjson 0.12.0,
+   cffi and its dependencies, Graphviz 16.1.2 and Expat 2.8.1. Tcl and Tk carry
+   no patch. The icon, `src/machteld.ico`, is drawn by `tools/draw-icon.tcl`:
+   after a change there, run the cache's `tclsh90s.exe` with `tools/draw-icon.tcl
+   src/machteld.ico`; a gate step compares the two. The bootstrap
    fetches their source archives and the matching upstream SQLite Tcl binding
    into `.cache\deps\downloads` with Windows' own
    `curl.exe`. It verifies each file by SHA-256 and reuses matching cached

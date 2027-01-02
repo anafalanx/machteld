@@ -103,16 +103,18 @@ machteld.exe supervise.tcl
 `run` returns captured **bytes**, not already-decoded text. A deadline expiring
 is a normal `status timeout` result; launch/option errors raise structured
 Tcl error codes. Check both status and exit code. Durations carry units, such
-as `500ms`, `30s`, `5m`, or `2h`. Captured output is bounded and reports drops;
-use explicitly drained channels or files for larger transfers, not an
-ever-growing Tcl result. `run` and other synchronous calls block Tk callbacks;
+as `500ms`, `30s`, `5m`, or `2h`. Captured output is bounded and reports drops, or
+fails with `-truncate error`; use explicitly drained channels or files for larger
+transfers, not an ever-growing Tcl result. `run` and other synchronous calls block Tk callbacks;
 use event-driven `child -channels` composition for responsive tools.
 
 ## The palette and its reference
 
 - Process control: supervised `run`, `child`, `wait`, and `scope`; independent
-  `detach`.
-- Interactive programs: `pty spawn/send/read/expect/strip/close` over ConPTY.
+  `detach`. `-desktop private` keeps the windows of a program off the screen, and
+  `child photo` takes a picture of them.
+- Interactive programs: `pty spawn/send/read/expect/resize/strip/close` over
+  ConPTY.
 - Machine observation: `watch`, `mtps`, `dirs`, `links`, and `canon`.
 - Data and network: `store`, `json`, `hash`, `http`, and `intervals`.
 - Desktop, sound and drawing: `desktop`, `clipboard`, `browser`, `audio`,
@@ -141,6 +143,12 @@ The executable carries its documentation in one SQLite database. Each page
 has a Markdown body, and `docs search` uses its FTS5 index. `docs extract`
 writes `reference.db` into a new directory for use with a SQLite reader.
 Use `help` for a quick lookup.
+
+When a program does not start, the reason is on its error stream, or in
+`%LOCALAPPDATA%\Machteld\errors.log` when nobody can read that stream. Exit codes
+of Machteld itself: 1 for a program or file that failed, 2 for a wrong command
+line, 70 when Tcl could not go on.
+
 Plain JSON uses Tcl representations and cannot preserve every JSON distinction;
 use typed JSON when string/number, boolean, null, and container identity matter.
 The [palette](docs/palette.md) and [exact reference](docs/reference/machteld/index.md)
@@ -204,7 +212,11 @@ coverage gaps. Off by default, each behind its own option: public TLS and
 interactive console checks (`--public-tls`, `--interactive-pty`), and the real
 Tk windows of `--interactive-gui`. The integration group always tests the
 MP3, AAC and HLS fixtures. A separate `--group audio-device` run plays silence
-through the Windows endpoint and requires a working output device. A gate run
+through the Windows endpoint and requires a working output device. For a new
+Tcl, Tk or toolchain, `--group upstream-tests` runs Tcl's and Tk's own test suites
+on the libraries of the dependency cache, in about ten minutes; Tk's half opens
+hundreds of hidden windows, which can hold up the screen of somebody who works at
+the PC. A gate run
 signs nothing and publishes no release; its build goes to `out/machteld.exe`
 only.
 
@@ -225,13 +237,11 @@ The record of each release says what its checks do not cover.
 
 ## Parts and licences
 
-The bundled Tcl and Tk are 9.0.4 with two upstream corrections, for tickets
-[d40d8db3](https://core.tcl-lang.org/tcl/tktview/d40d8db3fb) and
-[08203e40](https://core.tcl-lang.org/tcl/tktview/08203e40). Dependency
-versions, source hashes, and the identity of every patch are recorded in
-[the lock](tools/dependencies.lock.json). The author, publisher, and copyright
-holder in the Windows file properties are Vincent Vercauteren. Build paths are
-scrubbed from the packaged runtime.
+The bundled Tcl and Tk are 9.0.5, built from upstream's archives without a
+patch. Dependency versions, source hashes, and the identity of every patch are
+recorded in [the lock](tools/dependencies.lock.json). The author, publisher, and
+copyright holder in the Windows file properties are Vincent Vercauteren. Build
+paths are scrubbed from the packaged runtime.
 
 Start with [the documentation index](docs/index.md) or the
 [agent bootstrap](docs/reference/machteld/agent.md).
@@ -239,8 +249,8 @@ Start with [the documentation index](docs/index.md) or the
 Machteld's own code is licensed under the [Apache License 2.0](LICENSE).
 Bundled material retains its own terms; every notice is in `licenses/`:
 
-- [Tcl](licenses/Tcl-9.0.4.txt), [Tk](licenses/Tk-9.0.4.txt),
-  [zlib](licenses/zlib-1.3.2.txt), [LibTomMath](licenses/LibTomMath-1.3.0.txt),
+- [Tcl](licenses/Tcl-9.0.5.txt), [Tk](licenses/Tk-9.0.5.txt),
+  [zlib](licenses/zlib-1.4.txt), [LibTomMath](licenses/LibTomMath-1.3.0.txt),
   [yyjson](licenses/yyjson-0.12.0.txt) and [xxHash](licenses/xxHash-0.8.3.txt).
   The SQLite amalgamation is public domain.
 - The foreign-function interface includes [cffi](licenses/cffi-2.0.3.txt),
