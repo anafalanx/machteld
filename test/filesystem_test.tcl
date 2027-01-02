@@ -70,6 +70,21 @@ try {
     exec icacls.exe [file nativename $locked] /deny {*S-1-1-0:(OI)(CI)(RD)}
     check "fixture denies enumeration and file content reads" [expr {
         [catch {glob -directory $locked *}] && [catch {close [open $protected rb]}]}]
+    # "No access" and "not there" are different answers. A caller may drop what
+    # it knew about a tree on the second one only.
+    foreach command {dirs links} {
+        check "$command says that it may not list a directory" [expr {
+            [errcode_of [list $command $locked]] eq {MACHTELD DIRS denied}}]
+        check "$command says that a directory is not there" [expr {
+            [errcode_of [list $command [file join $ROOT missing]]] eq {MACHTELD DIRS notfound} &&
+            [errcode_of [list $command [file join $ROOT missing deeper]]] eq {MACHTELD DIRS notfound}}]
+        check "$command names the directory and the reason" [expr {
+            [catch [list $command $locked] message] && [string match "*\"$locked\"*Windows error 5*" $message]}]
+        check "$command does not call a server that does not answer a missing directory" [expr {
+            [errcode_of [list $command //localhost/machteld-no-such-share/x]] eq {MACHTELD DIRS oserror}}]
+        check "$command refuses a file as its root" [expr {
+            [errcode_of [list $command [file join $ROOT ordinary.txt]]] eq {MACHTELD DIRS badvalue}}]
+    }
     check "canon identifies the directory and file using metadata rights" [expr {
         [canon $locked] eq $expectedDir && [canon $protected] eq $expectedFile}]
     set rootOnly [links $locked -depth 0]
@@ -80,6 +95,22 @@ try {
     set rootOnly [dirs $locked -depth 0]
     check "depth-zero dirs inspects a non-listable directory" [expr {
         [dict get $rootOnly paths] eq [list $locked] && [dict get $rootOnly errors] eq {}}]
+
+    # Nobody may look into this one, not even at the attributes of what is in it.
+    set closed [file join $OUTSIDE closed]
+    file mkdir [file join $closed child]
+    exec icacls.exe [file nativename $closed] /inheritance:r /grant:r {*S-1-5-18:(OI)(CI)(F)}
+    try {
+        foreach command {dirs links canon} {
+            check "$command below a closed directory is denied" [expr {
+                [errcode_of [list $command [file join $closed child]]] eq {MACHTELD DIRS denied}}]
+        }
+        check "canon says what is not there" [expr {
+            [errcode_of [list canon [file join $ROOT missing]]] eq {MACHTELD DIRS notfound} &&
+            [errcode_of [list canon [file join $ROOT missing deeper]]] eq {MACHTELD DIRS notfound}}]
+    } finally {
+        exec icacls.exe [file nativename $closed] /reset
+    }
 
     set result [dirs $ROOT]
     set paths [dict get $result paths]

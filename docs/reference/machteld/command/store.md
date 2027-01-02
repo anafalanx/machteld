@@ -34,9 +34,10 @@ linked SQLite version. `open`, `put`, and `close` return empty.
 
 ## Errors
 
-Raised codes are `STORE badvalue`, `STORE notfound`, `STORE notopen`, and
-`STORE sqlite`, plus Tcl wrong-arity errors. `notfound` is specific to a missing
-key; operations before open report `notopen`.
+Raised codes are `STORE badvalue`, `STORE notfound`, `STORE denied`,
+`STORE busy`, `STORE notopen`, `STORE oserror`, and `STORE sqlite`, plus Tcl
+wrong-arity errors. For `get`, `notfound` is a missing key; for `open`, a missing
+folder. Operations before open report `notopen`.
 
 ## Lifetime and timeouts
 
@@ -87,7 +88,8 @@ an application-level guarantee that a sequence of separate calls is atomic.
 
 No path means `:memory:`. A path must be nonempty, contain valid Unicode,
 and contain no NUL. Invalid text is rejected before replacing the current
-connection or creating a file.
+connection or creating a file. The path may be longer than 260 characters, on
+every PC and without a setting of Windows.
 
 #### Results
 
@@ -95,7 +97,10 @@ Returns empty after opening and ensuring the key/value table exists.
 
 #### Errors
 
-Invalid path reports `badvalue`; SQLite open/schema failures report `sqlite`.
+An invalid path or a folder reports `badvalue`, a missing folder `notfound`, a
+file or folder without access `denied`, and a file that another program keeps to
+itself `busy`. The message names the path and gives Windows' own reason. What
+SQLite finds wrong with the contents reports `sqlite`.
 
 #### Lifetime and timeouts
 

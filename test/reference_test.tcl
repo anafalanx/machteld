@@ -424,19 +424,7 @@ check {host parser errors use typed failure envelope and nonzero result} [expr {
     [dict get $decodedBad error code] eq "usage" &&
     [dict get $jsonOptions -errorcode] eq {MACHTELD DOCS usage}}]
 set output [file join $work status.json]
-rename ::machteld::Publish ::machteld::ReferenceTestPublish
-proc ::machteld::Publish {staged destination} {
-    set ::referenceOutputSibling [expr {[file dirname [file normalize $staged]] eq
-        [file dirname [file normalize $destination]]}]
-    return [::machteld::ReferenceTestPublish $staged $destination]
-}
-try {
-    set outputResult [::machteld::DocsHost status --json --output $output]
-} finally {
-    rename ::machteld::Publish {}
-    rename ::machteld::ReferenceTestPublish ::machteld::Publish
-}
-check {docs output stages on the destination volume in its own directory} $::referenceOutputSibling
+set outputResult [::machteld::DocsHost status --json --output $output]
 set channel [open $output rb]
 set outputText [read $channel]
 close $channel

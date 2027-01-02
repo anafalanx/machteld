@@ -39,6 +39,8 @@ proc ::machteld::LogChan {} {
 
 proc ::machteld::LogWrite {level msg pairs} {
     variable LOG_LEVEL
+    variable LOG_CHAN
+    variable LOG_OWNED
     variable LOG_DROPPED
     if {[LogRank $level] < [LogRank $LOG_LEVEL]} { return 0 }
 
@@ -58,9 +60,15 @@ proc ::machteld::LogWrite {level msg pairs} {
     foreach {k v} $pairs { append line " $k=[LogQuote $v]" }
     if {$dangling ne ""} { append line " $dangling=?" }
     if {[catch {
-        set ch [LogChan]
-        puts $ch $line
-        flush $ch
+        if {$LOG_OWNED} {
+            # Other programs may write to this file as well. LogFile puts the
+            # record at the end in one write (src/log.c).
+            LogFile append $LOG_CHAN [encoding convertto -profile replace utf-8 $line\n]
+        } else {
+            set ch [LogChan]
+            puts $ch $line
+            flush $ch
+        }
     }]} {
         incr LOG_DROPPED
         return 0
@@ -135,16 +143,7 @@ proc ::machteld::log {args} {
         }
         # Commit only after the whole request is known to be valid. A bad final
         # option must not leave a different level or half-installed sink behind.
-        set staged ""
-        if {$sinkKind eq "file"} {
-            if {[catch {
-                set staged [open $sinkValue a]
-                fconfigure $staged -translation lf -buffering line
-            }]} {
-                if {$staged ne ""} { catch {close $staged} }
-                Fail LOG oserror "log: cannot open \"$sinkValue\" for appending"
-            }
-        }
+        if {$sinkKind eq "file"} { set staged [LogFile open $sinkValue] }
         if {$sinkKind ne "current" && $LOG_OWNED} { catch {close $LOG_CHAN} }
         set LOG_LEVEL $newLevel
         if {$sinkKind eq "channel"} {
@@ -164,7 +163,7 @@ proc ::machteld::log {args} {
 }
 
 ::machteld::MetaDefine log [dict create kind tcl args args domain LOG \
-    codes {badvalue oserror usage} options {-channel -file -level} doc machteld/command/log \
+    codes {badvalue busy denied notfound oserror usage} options {-channel -file -level} doc machteld/command/log \
     subcommands [dict create \
         configure [dict create options {-channel -file -level} doc machteld/command/log#configure] \
         debug [dict create options {} doc machteld/command/log#debug] \

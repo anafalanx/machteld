@@ -239,7 +239,9 @@ proc ::gate::plan {settings} {
                 addLane steps $runtime fast "Tcl scripts and app archives" archive_test.tcl
                 addLane steps $runtime fast "same-application workers and archive replacement" app_launch_test.tcl
                 addLane steps $runtime fast "atomic file publication" publish_test.tcl
+                addLane steps $runtime fast "log files with several writers" log_test.tcl
                 addLane steps $runtime fast "loopback HTTP server" httpd_test.tcl
+                addLane steps $runtime fast "HTTP requests" http_test.tcl
                 addLane steps $runtime fast "cross-process file locks" lock_test.tcl
                 addLane steps $runtime fast "clipboard ownership query" clipboard_test.tcl
                 addLane steps $runtime fast "desktop arguments and document paths" desktop_test.tcl
@@ -279,6 +281,7 @@ proc ::gate::plan {settings} {
                 addStep steps integration "independent OpenSSL NTS peer" [list $gcc {*}$strict \
                     [file join $test fixtures nts_server.c] -lssl -lcrypto -lws2_32 -o $ntsServer]
                 addLane steps $runtime integration "authenticated NTS time" nts_test.tcl $ntsServer
+                addLane steps $runtime integration "HTTPS certificates" https_test.tcl $ntsServer
                 addStep steps integration "SQLite test object" [list $gcc -O2 -w -DSQLITE_THREADSAFE=1 \
                     -DSQLITE_OMIT_LOAD_EXTENSION -c [file join $sqlite sqlite3.c] -o $sqliteObject]
                 addStep steps integration "fixture sqlite_lock_fixture.c" [list $gcc {*}$strict -municode \

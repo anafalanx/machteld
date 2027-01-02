@@ -47,8 +47,8 @@ public-network and visible-GUI acceptance remain separate opt-ins.
 | Command-line construction | Golden vectors, allocation-failure injection, Unicode/CRT round trips, malformed argument checks | Every third-party application's private argument parser |
 | Hash token allocation | Synthetic last-token/exhaustion test under undefined-behavior traps | Exhausting billions of tokens through the public interface |
 | JSON | Existing JSONTestSuite plus fixed-seed malformed-byte mutations, NUL/Unicode keys and strings, depth composition, retained child values and repeated error paths | Unbounded fuzzing or heap-safety instrumentation |
-| Filesystem/publication | Malformed path refusal preserves candidate/destination, exact Unicode filenames, synthetic final-path capacity boundary, checked allocation arithmetic | A transaction against hostile concurrent namespace changes |
-| Store/HTTP ownership | Injected SQLite step/finalization errors and repeated-header key destruction | Instrumented SQLite internals or general database functionality |
+| Filesystem/publication | Malformed path refusal preserves candidate/destination, exact Unicode filenames, synthetic final-path capacity boundary, checked allocation arithmetic; publication with each Windows call failing, and with the process ended after each step | A transaction against hostile concurrent namespace changes; a power failure |
+| Store/HTTP ownership | Injected SQLite step/finalization errors and repeated-header key destruction; where a redirect may lead, decided on URLs of both schemes; a whole Windows sign-in, with request bodies of one piece and of several | Instrumented SQLite internals or general database functionality |
 | Process ownership | Reused/closed/transferred channels, bounded mixed operations, active-interpreter deletion, ConPTY lifetimes, child termination and handle/private-memory observations | All scheduler interleavings or interactive terminal behavior |
 | Scaling | Idle children and pools at widths 1, 8 and 32; host handles, threads, private bytes, CPU time and cycle deltas | A portable performance threshold or total child memory |
 

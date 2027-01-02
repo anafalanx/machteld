@@ -43,7 +43,8 @@ the ordinary event loop, retrieving its results only once `done` is true.
 | `pmap -timeout d` | Batch wait, not setup or total wall time; raises `PMAP timeout` | Its cleanup closes the pool and terminates remaining workers |
 | `watch read -timeout d`, `pty read -timeout d` | Observation; empty result on timeout | Handle remains live |
 | `pty expect -timeout d` | Observation; runs timeout body or raises `PTY timeout` | PTY remains live |
-| `http ... -timeout d` | Per-network-phase timeout; raises `HTTP timeout` | Request handles released; a remote operation may already have happened |
+| `http ... -timeout d` | Longest silence of the network; raises `HTTP timeout` | Request handles released; a remote operation may already have happened |
+| `http ... -deadline d` | Limit on the whole exchange, redirects and body included; raises `HTTP timeout` | As above |
 
 Cleanup and callbacks can take additional time; none of these is a hard
 real-time bound on when Tcl regains control. `wait` has no timeout, PTYs have no

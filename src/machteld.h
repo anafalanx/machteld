@@ -55,6 +55,32 @@ Machteld_ValueBytes(Tcl_Obj *value, Tcl_Size *length, Tcl_DString *scratch)
     return (const unsigned char *)Tcl_DStringValue(scratch);
 }
 
+/* The one way to write a time in an option of a native command: decimal digits
+ * and a unit, as in 500ms, 30s, 5m or 2h. No sign, fraction, space or bare
+ * number, and no zero, which Windows' network functions take for "for ever".
+ * Raises {MACHTELD domain badvalue} with the value and what was expected. */
+static inline int
+Machteld_Duration(Tcl_Interp *interp, const char *domain, const char *option,
+                  Tcl_Obj *value, int most, Tcl_WideInt *milliseconds)
+{
+    static const struct { const char *unit; int factor; } units[] = {
+        {"ms", 1}, {"s", 1000}, {"m", 60000}, {"h", 3600000}
+    };
+    const char *digit = Tcl_GetString(value);
+    Tcl_WideInt n = 0;
+    while (*digit >= '0' && *digit <= '9' && n <= most) n = n * 10 + (*digit++ - '0');
+    for (size_t i = 0; n > 0 && i < sizeof units / sizeof *units; ++i) {
+        if (strcmp(digit, units[i].unit) == 0 && n <= most / units[i].factor) {
+            *milliseconds = n * units[i].factor;
+            return TCL_OK;
+        }
+    }
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad %s \"%s\": expected a time with its unit, such as 500ms, 30s, "
+        "5m or 2h, of at most %dms", option, Tcl_GetString(value), most));
+    Tcl_SetErrorCode(interp, "MACHTELD", domain, "badvalue", NULL);
+    return TCL_ERROR;
+}
+
 /* Locate and pin the script libraries in the executable's own zipfs mount.
  * Called by each host before Tcl_Init (and therefore before Tk_Init). */
 int Machteld_PreInit(Tcl_Interp *interp);

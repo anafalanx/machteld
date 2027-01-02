@@ -32,7 +32,7 @@ Returns the absolute path to the published executable. `--plan` returns a Tcl di
 
 ## Errors
 
-Failures use `MACHTELD WRAP` error codes. `usage` identifies invalid options, `badvalue` covers invalid properties or icons, `notfound` identifies missing inputs, and `inventory` identifies inconsistent archive contents. Entry checks distinguish `optin`, `encoding`, `syntax` and `version`. `oserror` reports a filesystem or Windows failure, and `unsupported` means the host cannot build wrapped applications. The Beta 1 `--with-docs` switch is unsupported. Signing, certificate selection and timestamping are external to Machteld. The publisher text in Windows Properties is supplied by the app author.
+Failures use `MACHTELD WRAP` error codes. `usage` identifies invalid options, `badvalue` covers invalid properties or icons, `notfound` identifies missing inputs, and `inventory` identifies inconsistent archive contents. Entry checks distinguish `optin`, `encoding`, `syntax` and `version`. `busy` means that another program has the output file open, or that it is running, `denied` that Windows gives no right to replace it or that it is marked read-only, and after both the old file is still there. `oserror` reports any other filesystem or Windows failure, and `unsupported` means the host cannot build wrapped applications. The Beta 1 `--with-docs` switch is unsupported. Signing, certificate selection and timestamping are external to Machteld. The publisher text in Windows Properties is supplied by the app author.
 
 ## Lifetime and timeouts
 

@@ -148,55 +148,18 @@ proc ::machteld::Fail {domain code msg} {
     return -code error -errorcode [list MACHTELD $domain $code] $msg
 }
 
-# Stage bytes beside the destination. Only a file successfully created by
-# this call is ours to remove; never truncate or remove a colliding name.
-proc ::machteld::PublishBytes {destination value args} {
-    if {$destination eq "" || [string first \u0000 $destination] >= 0 ||
-            [lindex [file system $destination] 0] ne "native"} {
-        Fail PUBLISH badvalue "publish: expected a native destination file path"
-    }
-    set directory [file dirname [file normalize $destination]]
-    if {![file isdirectory $directory]} {
-        Fail PUBLISH badvalue "publish: destination parent must be an existing directory"
-    }
-    set candidate [file join $directory ".machteld-save-[binary encode hex [hash random 16]].tmp"]
-    set channel [open $candidate {WRONLY CREAT EXCL BINARY} 0600]
-    try {
-        try {
-            set owned [PublishCleanup $channel]
-            PublishWrite $channel $value
-        } finally {
-            close $channel
-        }
-        set published [Publish $candidate $destination {*}$args]
-    } trap {MACHTELD PUBLISH unconfirmed} {message options} {
-        # The move consumed our staging file, so this name is no longer ours.
-        return -options $options $message
-    } on error {message options} {
-        if {[info exists owned]} {catch {PublishCleanup $candidate $owned}}
-        return -options $options $message
-    }
-    return $published
-}
-
 proc ::machteld::publish {args} {
     set options [lrange $args 3 end]
     if {[llength $args] < 3 || $options ni {{} -flush} || [lindex $args 0] ni {file bytes}} {
         Fail PUBLISH usage "usage: publish file path stagedFile ?-flush? | publish bytes path value ?-flush?"
     }
     lassign $args mode destination value
-    try {
-        if {$mode eq "file"} { return [Publish $value $destination {*}$options] }
-        return [PublishBytes $destination $value {*}$options]
-    } trap {MACHTELD PUBLISH} {message options} {
-        return -options $options $message
-    } on error {message options} {
-        Fail PUBLISH oserror $message
-    }
+    if {$mode eq "file"} { return [Publish $value $destination {*}$options] }
+    return [PublishBytes $destination $value {*}$options]
 }
 
 ::machteld::MetaDefine publish [dict create kind tcl args args domain PUBLISH \
-    codes {badvalue oserror unconfirmed usage} doc machteld/command/publish \
+    codes {badvalue busy denied notfound oserror unconfirmed usage} doc machteld/command/publish \
     subcommands [dict create \
         file [dict create options -flush doc machteld/command/publish#file] \
         bytes [dict create options -flush doc machteld/command/publish#bytes]]]

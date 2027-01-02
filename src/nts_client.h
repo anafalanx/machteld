@@ -18,6 +18,7 @@ typedef struct {
     DWORD trust_len;
     const char *stage;
     DWORD error;
+    LONG dropped;      /* replies that did not authenticate */
     int stratum;
     int64_t unixms;
     DWORD rttms;

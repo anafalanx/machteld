@@ -14,6 +14,14 @@
 #include <stdio.h>
 #include "machteld.h"
 
+/* MinGW's mswsock.h has the first of these, and neither is in winsock2.h. */
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#ifndef SIO_UDP_NETRESET
+#define SIO_UDP_NETRESET _WSAIOW(IOC_VENDOR, 15)
+#endif
+
 typedef struct Socket Socket;
 typedef struct {
     Tcl_Event header;
@@ -256,6 +264,20 @@ static int socket_cmd(void *data, Tcl_Interp *ip, int objc, Tcl_Obj *const objv[
     return TCL_OK;
 }
 
+/* Windows reports "port unreachable" and "time to live expired", messages about
+ * a datagram that this socket sent earlier, as an error of the next receive.
+ * One peer that closed its port would so stop a receiver for all the others.
+ * UDP promises no delivery, so there is nothing to report. */
+static int ignore_unreachable(SOCKET fd) {
+    static const DWORD reports[] = {SIO_UDP_CONNRESET, SIO_UDP_NETRESET};
+    for (int i = 0; i < 2; ++i) {
+        BOOL wanted = FALSE;
+        DWORD returned;
+        if (WSAIoctl(fd, reports[i], &wanted, sizeof wanted, NULL, 0, &returned, NULL, NULL) != 0) return 0;
+    }
+    return 1;
+}
+
 static int open_cmd(void *unused, Tcl_Interp *ip, int objc, Tcl_Obj *const objv[]) {
     (void)unused;
     if (objc != 4 || strcmp(Tcl_GetString(objv[1]), "open")) {
@@ -276,7 +298,7 @@ static int open_cmd(void *unused, Tcl_Interp *ip, int objc, Tcl_Obj *const objv[
         if (setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&yes, sizeof yes) == 0 &&
             (addr.ss_family != AF_INET6 ||
              setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&yes, sizeof yes) == 0) &&
-            ioctlsocket(fd, FIONBIO, &nonblocking) == 0 &&
+            ioctlsocket(fd, FIONBIO, &nonblocking) == 0 && ignore_unreachable(fd) &&
             bind(fd, (struct sockaddr *)&addr, len) == 0) ready = WSACreateEvent();
     }
     if (ready == WSA_INVALID_EVENT) {

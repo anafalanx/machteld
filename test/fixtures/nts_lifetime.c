@@ -77,7 +77,7 @@ int main(int argc,char **argv) {
         if(i==32) require(GetProcessHandleCount(GetCurrentProcess(),&before),"initial handle count");
         Tcl_Interp *ip=Tcl_CreateInterp();
         eval(ip,"namespace eval ::machteld::network {}");Machteldnts_Register(ip);
-        char str[128]; snprintf(str,sizeof str,"set j [::machteld::network::nts start 127.0.0.1 -port %u -timeout %d]",
+        char str[128]; snprintf(str,sizeof str,"set j [::machteld::network::nts start 127.0.0.1 -port %u -timeout %dms]",
                                 ntohs(addr.sin_port),i%4==3?250:5000);
         Tcl_CmdInfo cmd; const char *name=eval(ip,str);
         require(Tcl_GetCommandInfo(ip,name,&cmd),"request command");

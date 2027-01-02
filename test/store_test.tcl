@@ -86,6 +86,8 @@ store open
 store put memory-key memory-value
 check "store open without a path uses an in-memory database" [expr {
     [encoding convertfrom utf-8 [store get memory-key]] eq "memory-value"}]
+store open :memory:
+check "SQLite's own name for a database in memory works too, and is a new one" [expr {[store keys] eq {}}]
 store close
 file delete -force $WORK
 if {$fails} {

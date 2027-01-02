@@ -159,10 +159,12 @@ lifetime boundary.
 
 ## Saving files and coordinating writers
 
-For a settings file, `publish bytes $path $value` stages and replaces the
-file in one operation. For larger output, write and close a temporary file
-beside the target, then call `publish file $path $staged`. Applications that
-perform a read-modify-write operation can also coordinate across processes.
+For a settings file, `publish bytes $path $value` replaces the file in one
+step: a reader gets the old version or the new one, never half of one, and a
+program that crashes leaves one of them. For larger output, write and close a
+temporary file on the same volume, then call `publish file $path $staged`.
+Applications that perform a read-modify-write operation can also coordinate
+across processes.
 
 ```tcl
 set token [lock try [file join $directory settings.lock]]
@@ -202,29 +204,26 @@ store del image
 store close
 ```
 
-`http` uses WinHTTP for HTTPS, system trust, redirects, proxy discovery, and
-transport decoding. `get` and `post` return `status`, cooked lower-case `headers`,
-`rawheaders`, bytearray `body`, and `bytes`. Options include `-headers`,
-`-timeout`, `-agent`, `-type`, `-maxbody`, and `-redirect`. The size limit
-refuses an oversized body; it never returns a plausible truncation. A URL
-fragment is client-side and is not sent. HTTPS-to-HTTP redirects are refused.
+`http` uses WinHTTP for HTTPS, system trust, proxy discovery, and transport
+decoding. `get` and `post` return `status`, cooked lower-case `headers`,
+`rawheaders`, the final `url`, bytearray `body`, and `bytes`. An answer that
+breaks off, or is larger than `-maxbody`, is an error and never a shorter body.
 There is no insecure TLS option.
 
-`-redirect` takes exactly `none`: the first 3xx response returns normally -
-`status`, `headers` with its `location`, `body` - and **no second request is
-issued to anyone**, so nothing the caller supplied (an Authorization header, a
-Cookie) is forwarded anywhere. There is deliberately no follow-with-header-
-stripping mode: zero requests needs no guessing about which headers are
-sensitive. An authenticated request carrying manual credential headers should
-always say `-redirect none`. Omitting the option keeps the documented follow
-behavior exactly as before.
+A redirect is followed. At another origin the caller's headers and body stay
+behind: an Authorization header or a Cookie goes to the host it was given for and
+to no other. `-redirect carry` takes them along, and `-redirect none` makes the
+first 3xx the answer. Nothing goes from https to http. A server that asks for a
+Windows sign-in gets one only with `-signin server`, and the proxy only with
+`-signin proxy`.
 
-`-timeout` uses the exact duration grammar and refuses zero. WinHTTP applies the
-value separately to each network phase; it is not a single wall-clock deadline
-for the complete redirect/request/body operation. `-maxbody` uses the shared
-binary size grammar. When omitted, `-timeout` defaults to 30 seconds per phase
-and `-maxbody` to 64 MiB. On `post`, a caller-supplied `Content-Type` header is
-kept unless `-type` is explicitly supplied, in which case `-type` wins.
+`-timeout` is the longest silence, 30 seconds unless you say otherwise, and
+`-deadline` the limit on everything together. Each cause of failure has a code of
+its own, such as `HTTP refused`, `HTTP unknownhost` or `HTTP certificate`.
+
+`get` and `post` wait inside the call. `http stream` works beside a living window.
+It can send a body with `-method post` or `-method put`, and be cancelled at any
+moment. [HTTP](reference/machteld/command/http.md)
 
 `json` has two modes. PLAIN is the compatibility mapping: `decode` builds Tcl
 dict/list/scalar values and keeps number text exact; JSON `null` maps to the
@@ -334,7 +333,8 @@ usage` with generated usage; invalid specifications raise `CLI badvalue`.
 `cli duration` exposes the runtime duration parser.
 
 `log` has levels `debug`, `info`, `warn`, `error`, and `off`. Configure a
-`-channel` or append-only `-file`. Fields after the message are key/value pairs.
+`-channel` or append-only `-file`, which several programs can share. Fields after
+the message are key/value pairs.
 A write failure never interrupts the program; it increments `dropped`, reported
 by `log configure`.
 

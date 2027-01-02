@@ -198,17 +198,16 @@ static int local_source(IN_ADDR source, DWORD *error) {
 
 static int ping_cmd(void *unused, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)unused;
-    if (objc != 3 && objc != 4) {
-        Tcl_WrongNumArgs(interp, 1, objv, "sourceIPv4 destinationIPv4 ?timeoutMs?");
+    if (objc != 3 && !(objc == 5 && strcmp(Tcl_GetString(objv[3]), "-timeout") == 0)) {
+        Tcl_WrongNumArgs(interp, 1, objv, "sourceIPv4 destinationIPv4 ?-timeout duration?");
         return TCL_ERROR;
     }
     IN_ADDR src, dst;
     if (inet_pton(AF_INET, Tcl_GetString(objv[1]), &src) != 1 || !src.s_addr ||
         inet_pton(AF_INET, Tcl_GetString(objv[2]), &dst) != 1 || !dst.s_addr)
         return invalid(interp, "source and destination must be explicit nonzero IPv4 addresses");
-    int timeout = 1000;
-    if (objc == 4 && Tcl_GetIntFromObj(interp, objv[3], &timeout) != TCL_OK) return TCL_ERROR;
-    if (timeout < 1 || timeout > 60000) return invalid(interp, "timeout must be 1 through 60000 milliseconds");
+    Tcl_WideInt timeout = 1000;
+    if (objc == 5 && Machteld_Duration(interp, "NETWORK", "-timeout", objv[4], 60000, &timeout) != TCL_OK) return TCL_ERROR;
     DWORD code;
     Tcl_Obj *result = Tcl_NewDictObj();
     if (local_source(src, &code)) {

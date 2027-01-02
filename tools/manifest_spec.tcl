@@ -8,7 +8,7 @@ namespace eval ::machteld::manifest {}
 
 # Internal commands are registered for cooperation with the Tcl prelude, but
 # are intentionally absent from the public manifest.
-set ::machteld::manifest::private {AppDataRoot BrowserPeer BrowserStart BrowserStartupOwner DirectoryStage EntryCheck PayloadRoot Publish PublishCleanup PublishWrite StampIdentity ValidateIdentity WrapTemplate}
+set ::machteld::manifest::private {AppDataRoot BrowserPeer BrowserStart BrowserStartupOwner DirectoryStage EntryCheck LogFile PayloadRoot Publish PublishBytes StampIdentity ValidateIdentity WrapTemplate}
 
 set ::machteld::manifest::native {
     surface {
@@ -31,7 +31,7 @@ set ::machteld::manifest::native {
         limits {compressed_buffer_bytes 262144 playlist_bytes 1048576 segment_bytes 16777216}
     }
     canon {
-        kind c domain DIRS codes {badvalue dangling notfound oserror} options {}
+        kind c domain DIRS codes {badvalue busy dangling denied notfound oserror} options {}
         doc machteld/command/canon
         returns {file kind links path volume}
     }
@@ -77,7 +77,7 @@ set ::machteld::manifest::native {
         options {-arg0 -dir -env}
     }
     dirs {
-        kind c domain DIRS codes {badvalue notfound oserror usage}
+        kind c domain DIRS codes {badvalue busy denied notfound oserror usage}
         doc machteld/command/dirs
         options {-depth -prune}
         returns {depthlimited dirs errors links maxdepth paths pruned root}
@@ -116,15 +116,15 @@ set ::machteld::manifest::native {
     http {
         kind c domain HTTP
         doc machteld/command/http
-        codes {badvalue notfound oserror timeout tls toobig usage}
-        limits {stream_buffer_bytes 65536}
-        options {-agent -headers -maxbody -redirect -timeout -type}
+        codes {badvalue certificate closed oserror redirect refused timeout tls toobig unknownhost unreachable usage}
+        limits {redirects 10 stream_buffer_bytes 65536}
+        options {-agent -body -deadline -headers -maxbody -method -redirect -signin -timeout -type}
         subcommands {
-            get  {options {-agent -headers -maxbody -redirect -timeout} doc machteld/command/http#get}
-            post {options {-agent -headers -maxbody -redirect -timeout -type} doc machteld/command/http#post}
-            stream {options {-agent -headers -maxbody -redirect -timeout} doc machteld/command/http#stream}
+            get  {options {-agent -deadline -headers -maxbody -redirect -signin -timeout} doc machteld/command/http#get}
+            post {options {-agent -deadline -headers -maxbody -redirect -signin -timeout -type} doc machteld/command/http#post}
+            stream {options {-agent -body -deadline -headers -maxbody -method -redirect -signin -timeout -type} doc machteld/command/http#stream}
         }
-        returns {body bytes headers rawheaders status}
+        returns {body bytes headers rawheaders status url}
     }
     json {
         kind c domain JSON codes {absent depth limit parse strict type usage}
@@ -142,7 +142,7 @@ set ::machteld::manifest::native {
         }
     }
     links {
-        kind c domain DIRS codes {badvalue notfound oserror usage}
+        kind c domain DIRS codes {badvalue busy denied notfound oserror usage}
         doc machteld/command/links
         options {-depth -hardlinks -prune}
         returns {depthlimited dirs entered errors files links maxdepth multilinked pruned root}
@@ -187,7 +187,7 @@ set ::machteld::manifest::native {
         limits {capture_bytes_per_stream 1048576 callback_line_bytes 16777216 pump_bytes_per_stream 8192}
     }
     store {
-        kind c domain STORE codes {badvalue notfound notopen sqlite} options {}
+        kind c domain STORE codes {badvalue busy denied notfound notopen oserror sqlite} options {}
         doc machteld/command/store
         subcommands {
             open {options {} doc machteld/command/store#open}

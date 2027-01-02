@@ -35,9 +35,11 @@ Compare `{volume file}` pairs as opaque strings when physical identity matters.
 
 ## Errors
 
-Raised codes are `DIRS badvalue`, `DIRS dangling`, `DIRS notfound`, and
-`DIRS oserror`, plus Tcl wrong-arity errors. `dangling` means the path name
-exists as a reparse point but its target cannot be resolved.
+Raised codes are `DIRS notfound`, `DIRS dangling`, `DIRS denied`, `DIRS busy`,
+`DIRS badvalue`, and `DIRS oserror`, plus Tcl wrong-arity errors. `dangling` means
+the path name exists as a reparse point but its target cannot be resolved.
+`denied` means that Windows does not let you look; whether the path exists is
+then not known.
 
 ## Lifetime and timeouts
 

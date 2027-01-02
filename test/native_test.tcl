@@ -245,8 +245,8 @@ check "the canary logged ZERO requests" [expr {![file exists $hit_file]}]
 set r [http get $baseA/redir/302/rel -timeout 3s]
 check "omitted-option redirect still follows to the target" [expr {
     [dict get $r status] == 200 && [dict get $r body] eq "LOCAL-OK"}]
-check "-redirect rejects anything but none" [expr {
-    [errcode_of [list http get $baseA/ok -redirect follow]] eq {MACHTELD HTTP badvalue}}]
+check "-redirect rejects an unknown word" [expr {
+    [errcode_of [list http get $baseA/ok -redirect yes]] eq {MACHTELD HTTP badvalue}}]
 set result [child wait $serverA -timeout 8s]
 check "redirect fixture exits cleanly" [expr {[dict get $result status] eq "ok"}]
 child close $serverA
@@ -263,10 +263,10 @@ check "HTTP GET rejects the POST-only -type option" [expr {
     [errcode_of [list http get $base/ok -type text/plain]] eq {MACHTELD HTTP usage}}]
 check "HTTP manifest advertises exact GET options" [expr {
     [dict get $metadata http subcommands get options]
-        eq {-agent -headers -maxbody -redirect -timeout}}]
+        eq {-agent -deadline -headers -maxbody -redirect -signin -timeout}}]
 check "HTTP manifest advertises exact POST options" [expr {
     [dict get $metadata http subcommands post options]
-        eq {-agent -headers -maxbody -redirect -timeout -type}}]
+        eq {-agent -deadline -headers -maxbody -redirect -signin -timeout -type}}]
 foreach {label value} {
     "zero timeout" 0ms
     "bare timeout" 1
@@ -297,7 +297,7 @@ foreach {label script} [list \
 if {[info exists ::env(MACHTELD_TEST_PUBLIC_TLS)] && $::env(MACHTELD_TEST_PUBLIC_TLS) eq "1"} {
     foreach endpoint {expired.badssl.com self-signed.badssl.com wrong.host.badssl.com} {
         check "HTTP rejects $endpoint" [expr {
-            [errcode_of [list http get https://$endpoint/ -timeout 20s]] eq {MACHTELD HTTP tls}}]
+            [errcode_of [list http get https://$endpoint/ -timeout 20s]] eq {MACHTELD HTTP certificate}}]
     }
 }
 

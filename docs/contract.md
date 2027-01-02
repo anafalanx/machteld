@@ -77,10 +77,11 @@ add `namespace path ::machteld::palette` to use the same short names.
   interface, not a binary channel; see its reference before processing bytes.
   JSON container identity is preserved by `json`, subject to Tcl shimmering;
   use typed JSON when scalar distinctions must survive composition.
-- Where a command consumes bytes (`hash`, `store put`, `http post`, `run` and
-  `child start -stdin`), a bytearray is used byte-for-byte and any other value
-  as UTF-8, the bytes `encoding convertto utf-8` produces. The rule is
-  type-based: a string that merely looks binary is still text.
+- Where a command consumes bytes (`hash`, `store put`, the bodies and header
+  values of `http`, `run` and `child start -stdin`), a bytearray is used
+  byte-for-byte and any other value as UTF-8, the bytes
+  `encoding convertto utf-8` produces. The rule is type-based: a string that
+  merely looks binary is still text.
 - Filesystem results use normalized Tcl paths. A returned path is data, not a
   shell command line.
 - Process capture returns a dict containing `status`, `exit`, `pid`, `out`,
@@ -107,13 +108,13 @@ run -timeout 30s -dir C:/work -- tool.exe -its-own-option
 
 Durations are exactly one or more decimal digits followed by `ms`, `s`, `m`, or
 `h`: no sign, decimal point, whitespace, or bare number. Thus `500ms` and `2h`
-are valid while `0.5s`, `+5s`, and `100` are not. HTTP additionally refuses a
-zero timeout because WinHTTP defines zero as infinite, which would violate an
-explicit timeout. Finite process/observation timeouts and `cli duration` are
-bounded to `4294967294ms`; HTTP accepts `1` through `2147483647` milliseconds.
-CPU-time limits use a separate 100-nanosecond Job Object counter, not the
-finite-wait range. For `http`, timeout is applied by WinHTTP to each network
-phase, not as one wall-clock deadline over the complete operation. The
+are valid while `0.5s`, `+5s`, and `100` are not. The network commands (`http`,
+`nts` and `ping`) also refuse zero, which Windows would take for "no limit".
+Finite process/observation timeouts and `cli duration` are bounded to
+`4294967294ms`; `http` accepts up to `2147483647ms`. CPU-time limits use a
+separate 100-nanosecond Job Object counter, not the finite-wait range. For `http`,
+`-timeout` is the longest silence of the network and `-deadline` the limit on the
+complete operation. The
 [execution model](execution-model.md) distinguishes observation from lifetime
 deadlines and explains event-loop behavior.
 
@@ -154,6 +155,12 @@ try {
     store close
 }
 ```
+
+`publish`, `wrap`, `dirs`, `links`, `canon`, `store`, `log` and the files package use
+the same words for the same answers of Windows. `notfound` says that a name does not
+exist, `denied` that there is no access to it, and `busy` that another program
+keeps the file to itself. A server that does not answer is `oserror`. So only
+`notfound` tells a program that something is gone.
 
 The current domains are `ENTRY`, `RUN`, `CHILD`, `WAIT`, `DETACH`, `PTY`,
 `WATCH`, `MTPS`, `DIRS`, `HTTP`, `HASH`, `JSON`, `STORE`, `CLI`, `LOG`,
@@ -316,8 +323,9 @@ Doctrine for every future network organ and for every incubated network
 package at its admission gate (recorded from real WebSocket/CDP field work):
 
 This is an admission policy, not a claim that every existing command has an
-evented interface or a shared aggregate memory budget. In particular, `http`
-is synchronous and `run` line callbacks execute on the calling Tcl thread.
+evented interface or a shared aggregate memory budget. In particular, `http get`
+and `http post` are synchronous and `run` line callbacks execute on the calling
+Tcl thread.
 
 - OS, native, and channel callbacks ENQUEUE; they never evaluate application
   Tcl. Public timer and event scripts carry only opaque handles or delivery

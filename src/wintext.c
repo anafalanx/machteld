@@ -34,3 +34,15 @@ char *mt_wide_to_utf8(const wchar_t *wide, int count) {
     s[need] = '\0';
     return s;
 }
+
+char *mt_win_reason(unsigned long error) {
+    wchar_t *text = NULL;
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM
+                             | FORMAT_MESSAGE_IGNORE_INSERTS,
+                             NULL, error, 0, (wchar_t *)&text, 0, NULL);
+    if (n == 0 || text == NULL) return NULL;
+    while (n > 0 && (text[n - 1] == L'\r' || text[n - 1] == L'\n' || text[n - 1] == L' ')) n--;
+    char *s = mt_wide_to_utf8(text, (int)n);
+    LocalFree(text);
+    return s;
+}

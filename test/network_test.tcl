@@ -27,18 +27,18 @@ foreach a [dict get $wifi adapters] {
     }
 }
 set ping ::machteld::network::ping
-set here [$ping 127.0.0.1 127.0.0.1 1000]
+set here [$ping 127.0.0.1 127.0.0.1 -timeout 1s]
 check loopback {[dict get $here status] eq "ok" && [dict get $here winerror] == 0}
 check roundtrip {[string is entier -strict [dict get $here rttms]] && [dict get $here rttms] >= 0}
 foreach input {
     {0.0.0.0 127.0.0.1} {127.0.0.1 0.0.0.0}
     {hostname 127.0.0.1} {127.0.0.1 localhost} {::1 ::1}
-    {127.0.0.1 127.0.0.1 0} {127.0.0.1 127.0.0.1 60001}
+    {127.0.0.1 127.0.0.1 -timeout 0ms} {127.0.0.1 127.0.0.1 -timeout 1000} {127.0.0.1 127.0.0.1 -timeout 61s}
 } {
     catch {$ping {*}$input} msg opts
     check validation {[dict get $opts -errorcode] eq {MACHTELD NETWORK badvalue}}
 }
-set absent [$ping 192.0.2.241 127.0.0.1 50]
+set absent [$ping 192.0.2.241 127.0.0.1 -timeout 50ms]
 check explicit-source {[dict get $absent status] eq "error" && [dict get $absent winerror] != 0 && ![dict exists $absent rttms]}
 set child [interp create]
 try {
