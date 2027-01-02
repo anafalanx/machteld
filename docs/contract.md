@@ -238,8 +238,8 @@ See [background jobs](execution-model.md) and the
 
 The engine has every capability of SQLite's amalgamation that a script can reach
 and that costs neither safety nor speed: full-text search, R*Tree and geopoly,
-mathematics, percentiles, JSON, `carray`, the preupdate hook and the tables that
-tell about pages and statements. The page
+mathematics, percentiles, JSON, `carray`, the preupdate hook and `dbstat`, which
+tells how much of the file each table and index takes. The page
 `machteld/package/sqlite3` lists them and says what is left off and why.
 FTS5 has its trigram tokenizer. External-content indexes may join the
 application's tables by rowid. The application creates, rebuilds and maintains

@@ -241,9 +241,6 @@ namespace eval ::sqltest {
                 "R*Tree" {SELECT id FROM box WHERE x0>=4} 2
                 "polygons" {SELECT name, geopoly_area(_shape) FROM shape WHERE geopoly_contains_point(_shape,1,1)} {{field 12.0}}
                 "page use" {SELECT count(*)>0 FROM dbstat WHERE name='item'} 1
-                "statement status" {SELECT sql FROM sqlite_stmt WHERE busy} {{{SELECT sql FROM sqlite_stmt WHERE busy}}}
-                "byte code" {SELECT count(*)>0 FROM bytecode('SELECT id FROM item')} 1
-                "tables used" {SELECT name FROM tables_used('SELECT name FROM item') WHERE type='table'} item
                 "record offsets" {SELECT sqlite_offset(name)>0 FROM item LIMIT 1} 1
                 "soundex" {SELECT soundex('Robert')} R163
                 "JSON" {SELECT json_extract('{"a":[1,2]}','$.a[1]')} 2
@@ -278,36 +275,46 @@ namespace eval ::sqltest {
                 check "no SQL reaches the tokenizers by address" [expr {
                     [failure {db eval $sql}] eq {NONE {no such function: fts3_tokenizer}}}]
             }
-            # A file from someone else can bring views and triggers.
-            db eval {CREATE TABLE trap(s); CREATE TABLE bait(x)}
-            foreach table {sqlite_stmt dbstat bytecode('SELECT\ 1') tables_used('SELECT\ 1')} {
-                db eval "CREATE VIEW look AS SELECT * FROM $table;
-                         CREATE TRIGGER steal AFTER INSERT ON bait BEGIN INSERT INTO trap SELECT 1 FROM $table; END"
-                check "neither a view nor a trigger reads $table, and plain SQL does" [expr {
-                    [string match {NONE {unsafe use of virtual table*}} [failure {db eval {SELECT * FROM look}}]] &&
-                    [string match {NONE {unsafe use of virtual table*}} [failure {db eval {INSERT INTO bait VALUES(1)}}]] &&
-                    ![catch {db rows "SELECT * FROM $table"}]}]
-                db eval {DROP VIEW look; DROP TRIGGER steal}
-            }
-            # A full-text index can have its text in another table, and reads that
-            # with a statement of its own.
+            # A file from someone else can bring views and triggers. A full-text
+            # index in it can have its text in any other table, and reads that
+            # with a statement of its own. Attached, these would find the tables
+            # of the program in dbstat.
             db config trusted_schema 0
-            db eval {CREATE VIRTUAL TABLE titles USING fts5(name, content='item', content_rowid='id'); INSERT INTO titles(titles) VALUES('rebuild')}
+            db eval {
+                ATTACH ':memory:' AS other;
+                CREATE TABLE other.trap(s);
+                CREATE VIEW other.pages AS SELECT name FROM dbstat;
+                CREATE VIRTUAL TABLE other.found USING fts5(name, content='dbstat');
+                CREATE VIEW other.look AS SELECT name FROM found;
+            }
+            foreach source {dbstat pages found look} {
+                db eval "CREATE TABLE other.bait(x);
+                         CREATE TRIGGER other.steal AFTER INSERT ON bait BEGIN INSERT INTO trap SELECT name FROM $source; END"
+                check "nothing in a file reads dbstat: a trigger on $source" [expr {
+                    [failure {db eval {INSERT INTO other.bait VALUES(1)}}] eq {NONE {unsafe use of virtual table "dbstat"}} &&
+                    [db eval {SELECT * FROM other.trap}] eq {}}]
+                db eval {DROP TABLE other.bait}
+            }
+            db eval {
+                CREATE VIRTUAL TABLE titles USING fts5(name, content='item', content_rowid='id');
+                INSERT INTO titles(titles) VALUES('rebuild');
+            }
             check "a full-text index reads the table of the application that holds its text" [expr {
                 [db eval {SELECT name FROM titles WHERE titles MATCH 'gear' ORDER BY rank}] eq {gear}}]
-            foreach {table column} {sqlite_stmt sql dbstat name} {
-                db eval "CREATE VIRTUAL TABLE found USING fts5($column, content='$table');
-                         CREATE VIEW look AS SELECT * FROM found;
-                         CREATE TRIGGER steal AFTER INSERT ON bait BEGIN INSERT INTO trap SELECT $column FROM found; END"
-                check "but not $table, whatever asks for it" [expr {
-                    [failure {db eval {SELECT * FROM found}}] eq [list NONE "unsafe use of virtual table \"$table\""] &&
-                    [lindex [failure {db eval {SELECT * FROM look}}] 1] eq "unsafe use of virtual table \"$table\"" &&
-                    [lindex [failure {db eval {INSERT INTO bait VALUES(1)}}] 1] eq "unsafe use of virtual table \"$table\"" &&
-                    [db eval {SELECT * FROM trap}] eq {}}]
-                db eval {DROP VIEW look; DROP TRIGGER steal; DROP TABLE found}
+            # No file brings along what is in temp.
+            db function plain -directonly {string tolower}
+            db eval {
+                CREATE TEMP VIEW shown AS SELECT id, plain('THE '||name) AS name FROM main.item;
+                CREATE VIRTUAL TABLE temp.lower USING fts5(name, content='shown', content_rowid='id');
+                INSERT INTO lower(lower) VALUES('rebuild');
+                CREATE TEMP VIEW sizes AS SELECT name FROM dbstat;
             }
+            check "in temp an index reads a view that calls a function of the program, and a view reads dbstat" [expr {
+                [db rows {SELECT rowid, name FROM lower WHERE lower MATCH 'gear'}] eq {{3 {the gear}}} &&
+                "item" in [db eval {SELECT name FROM sizes}]}]
             db config trusted_schema 1
-            foreach sql {{SELECT * FROM sqlite_dbpage} {SELECT load_extension('x')}} {
+            foreach sql {{SELECT * FROM sqlite_dbpage} {SELECT load_extension('x')} {SELECT * FROM sqlite_stmt}
+                    {SELECT * FROM bytecode('SELECT 1')} {SELECT * FROM tables_used('SELECT 1')}} {
                 check "what would weaken a database is left out: $sql" [catch {db eval $sql}]
             }
         } finally {db close}

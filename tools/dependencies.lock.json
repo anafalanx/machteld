@@ -341,13 +341,13 @@
       "id": "sqlite-direct-only",
       "appliesTo": "sqlite@3.53.4",
       "kind": "machteld",
-      "reason": "Keep sqlite_stmt, bytecode and tables_used from views and triggers, as SQLite does with dbstat, and all four from an FTS5 index that takes its text from another table, as FTS3 does. A trigger in a file from someone else could write the statements of the program into that file.",
+      "reason": "Close dbstat to an FTS5 index that a file brings along, as it is to its views and triggers. FTS5 reads the table that an index names for its text with a statement of its own, and SQLite took that one for SQL of the program. A file from someone else, attached to the database of the program, could so copy the names and sizes of its tables. FTS3 sets the same flag. An index in temp, which only the program can make, works as upstream.",
       "regression": "test/sqlite3_test.tcl",
       "file": "patches/sqlite-3.53.4-direct-only.patch",
-      "sha256": "7b630f34d703d71e4db0c6af3cb686a8fab8f29d3e80a36e9bb0ac60d00be2f1",
+      "sha256": "12574f15f72b32a0e52c60708fb024e22282599d1f83a6e338e2d55dd0815fe0",
       "target": "sqlite/sqlite3.c",
       "beforeSha256": "b1dd5d74ec7f29055a6684fa06fb3c2f6821c87dd38f9a458dfd2e8a1db28189",
-      "afterSha256": "712c49e9a95d14141a3c604bf808a6fe3fabc4a9ff4a44930048a67f7df6e807"
+      "afterSha256": "44575133d68dad9a985f6b7ccf0eee353777c4093efc976e192e548442692aad"
     },
     {
       "id": "sqlite-tcl-parameters-profile",

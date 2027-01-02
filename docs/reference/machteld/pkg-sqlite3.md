@@ -111,13 +111,14 @@ The whole result is in memory at once. For a result without a bound use a row sc
 | Lists from Tcl | `carray`, with an array binding. |
 | JSON | `json_extract`, `json_each`, `jsonb` and the others. |
 | Similar names | `soundex`. |
-| Space and work | The tables `dbstat` (pages of each table and index) and `sqlite_stmt` (prepared statements and their counters), and the functions `bytecode(sql)`, `tables_used(sql)` and `sqlite_offset(column)`. Only SQL of the application reads these tables: a view, a trigger or a full-text index over one of them raises an error, since each can come with a file from someone else. |
+| Space | The table `dbstat` (pages of each table and index) and the function `sqlite_offset(column)`. Only SQL of the application reads `dbstat`. A view, a trigger or a full-text index in a database file raises an error when it does, since the file can come from someone else. |
 
 These are left off:
 
 | Left off | Why |
 | --- | --- |
 | Loadable extensions, `fts3_tokenizer`, `sqlite_dbpage` | SQL text could run code, hand over an address or overwrite raw pages. |
+| `sqlite_stmt`, `bytecode`, `tables_used` | They are there to find faults in SQLite, and give the text of the application's statements to SQL, also to SQL in a file from someone else. |
 | Shared cache and with it `unlock_notify`, the deprecated interfaces | SQLite advises against them. |
 | `STAT4` | After `ANALYZE` a statement's plan would depend on the values bound to it. |
 | Counters for each step of a statement, comments in `EXPLAIN` | They slow down every statement. |
