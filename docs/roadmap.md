@@ -885,10 +885,9 @@ Solid XML handling, validation included, was decided on 2026-08-20 as a
 palette organ beside `json` — runtime capability, not an extensions-covenant
 errand — and deferred on 2026-08-22 so the historical 0.12.0 release could stay
 focused. The capability remains decided, but no release is assigned. The
-deciding programs are those that read the XML exchange
-formats of other systems, each with its own schema: such XML is the
-data plane of long-lived programs, and a runtime that
-promises "just works for years" must read it in the box.
+deciding programs are those that read the XML exchange formats of other
+systems, each with its own schema. Such formats live long, and a runtime
+that promises "just works for years" must read them in the box.
 
 This is a dated proposal, not an implemented API or current dependency
 recommendation. Candidate versions and integration claims below have not been

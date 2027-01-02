@@ -208,8 +208,8 @@ The repairs still to come in this release are in the [roadmap](roadmap.md).
 
 # Machteld 0.51
 
-Released on 2026-11-28. The only public release with the X language, which is
-not described here any more.
+Released on 2026-11-28 and no longer offered. The only release with the X
+language, which is not described here any more.
 
 - `json children` lists the members of a typed container, and large strings and
   rows are encoded faster.
