@@ -59,6 +59,12 @@ jobs:
             $packages += "$ucrt/$prefix-$component-14.0.0.r37.g2bfe61fba-1-any.pkg.tar.zst"
           }
           $packages += "$ucrt/$prefix-isl-0.27-1-any.pkg.tar.zst"
+          # What the compiler and its tools stand on, in versions of the same time.
+          # Newer ones want the package libgcc, which these GCC libraries exclude.
+          foreach ($library in 'gettext-runtime-1.0-1','gmp-6.3.0-2','libiconv-1.19-1','mpc-1.4.1-1',
+                               'mpfr-4.2.2-3','tzdata-2026b-1','zlib-1.3.2-2','zstd-1.5.7-2') {
+            $packages += "$ucrt/$prefix-$library-any.pkg.tar.zst"
+          }
           # Independent loopback NTS test server. Neither packaged host links OpenSSL.
           $fixture = (Get-Content tools/dependencies.lock.json -Raw | ConvertFrom-Json).testTools.ntsOpenSsl
           $path = Join-Path "$env:MSYS2_ROOT/tmp" $fixture.file
