@@ -142,11 +142,17 @@ proc ::machteld::ScopeSleeps {coroutine} {
     return [expr {$coroutine ne {} && ![catch {coroprobe $coroutine list}]}]
 }
 
+proc ::machteld::ScopeCoroutine {number} {
+    variable SCOPES
+    return [lindex [lsearch -inline -exact -index 0 $SCOPES $number] 1]
+}
+
 # Runs each time before a coroutine with open scopes goes on. They are the innermost
 # ones now, and only an event loop that begins from here on runs within their bodies.
 # A trace on yield would see the same, but slow down every coroutine there is.
-proc ::machteld::ScopeResumed {coroutine args} {
+proc ::machteld::ScopeResumed {number args} {
     variable SCOPES
+    set coroutine [ScopeCoroutine $number]
     set loops [EventLoops]
     if {[lrange [lindex $SCOPES end] 1 2] eq [list $coroutine $loops]} return
     if {![ScopeSleeps $coroutine]} return ;# it runs already, and Tcl will say so
@@ -155,15 +161,24 @@ proc ::machteld::ScopeResumed {coroutine args} {
     set SCOPES [concat $others [lmap scope $own {lreplace $scope 2 2 $loops}]]
 }
 
+# A coroutine keeps its traces when it gets another name.
+proc ::machteld::ScopeRenamed {number old new op} {
+    variable SCOPES
+    lset SCOPES [lsearch -exact -index 0 $SCOPES $number] 1 $new
+}
+
 proc ::machteld::scope {body} {
     variable SCOPES
     variable SCOPE_LAST
     set number [incr SCOPE_LAST]
     set coroutine [info coroutine]
     # This variable ends with this procedure, also when the coroutine is deleted.
-    trace add variable number unset [list ::machteld::ScopeEnd $number $coroutine]
-    if {$coroutine ne {}} { trace add execution $coroutine enter [list ::machteld::ScopeResumed $coroutine] }
+    trace add variable number unset [list ::machteld::ScopeEnd $number]
     lappend SCOPES [list $number $coroutine [EventLoops]]
+    if {$coroutine ne {}} {
+        trace add execution $coroutine enter [list ::machteld::ScopeResumed $number]
+        trace add command $coroutine rename [list ::machteld::ScopeRenamed $number]
+    }
     catch {uplevel 1 $body} result options
     unset number
     # Returning through this procedure consumes one level. Restore that level
@@ -172,11 +187,15 @@ proc ::machteld::scope {body} {
     return -options $options $result
 }
 
-proc ::machteld::ScopeEnd {number coroutine args} {
+proc ::machteld::ScopeEnd {number args} {
     variable SCOPES
     variable POOL
+    set coroutine [ScopeCoroutine $number]
     set SCOPES [lsearch -all -inline -not -exact -index 0 $SCOPES $number]
-    if {$coroutine ne {}} { catch {trace remove execution $coroutine enter [list ::machteld::ScopeResumed $coroutine]} }
+    if {$coroutine ne {}} {
+        catch {trace remove execution $coroutine enter [list ::machteld::ScopeResumed $number]}
+        catch {trace remove command $coroutine rename [list ::machteld::ScopeRenamed $number]}
+    }
     dict for {token pool} $POOL {
         if {[dict get $pool scope] == $number} { catch {PoolClose $token} }
     }

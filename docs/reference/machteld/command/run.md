@@ -40,7 +40,8 @@ Use `--` when `command` or one of its arguments could be read as an option.
   starts no process in a directory whose path has more than 258 characters.
   Such a one is given to the child by its short name (`C:\LONGNA~1\...`), which
   most volumes keep. Where there is none, the call fails with
-  `{MACHTELD RUN launch}`.
+  `{MACHTELD RUN launch}`. So it does for a directory that is not there, and for an
+  empty path.
 - `-env dict` overlays environment names and values on the inherited
   environment. Names compare case-insensitively on Windows, so `Path` and
   `PATH` in one dictionary are an error. A value, and the environment as a whole,
@@ -162,8 +163,9 @@ value-conversion errors.
 
 The call blocks until the whole Job Object is empty, including descendants, or
 until its lifetime deadline kills that tree. With `-wait root` it blocks until
-the program itself has ended. Capture drains concurrently to
-avoid pipe deadlock. Callback mode reads output on the calling thread; it does
+the program itself has ended, and what it left behind is gone. The deadline is for
+the program then: when it ends in time, the status is its own. Capture drains
+concurrently to avoid pipe deadlock. Callback mode reads output on the calling thread; it does
 not promise to service unrelated Tcl events. A line is handed on as soon as it
 arrives. Reads of at most 65536 bytes from each stream take turns, so a
 continuous stdout burst cannot prevent stderr

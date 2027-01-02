@@ -38,11 +38,11 @@ set ::machteld::manifest::native {
     child {
         kind c domain CHILD
         doc machteld/command/child
-        codes {badvalue launch nohandle notfound oserror usage}
-        options {-arg0 -breakaway -channels -class -console -cpu -desktop -dir -env -mem -onexit -stdin -timeout -title -window}
+        codes {badvalue hung launch nohandle notfound oserror timeout usage}
+        options {-arg0 -breakaway -channels -class -console -cpu -desktop -dir -env -mem -onexit -source -stdin -timeout -title -window}
         subcommands {
             start {options {-arg0 -breakaway -channels -console -cpu -desktop -dir -env -mem -onexit -stdin -timeout -window} doc machteld/command/child#start}
-            photo {options {-class -title} doc machteld/command/child#photo}
+            photo {options {-class -source -timeout -title} doc machteld/command/child#photo}
             present {options {-class} returns {cloaked foreground iconic onScreen status visible} doc machteld/command/child#present}
             wait  {options -timeout returns {err exit out pid status truncated} doc machteld/command/child#wait}
             shutdown {options {} returns {stdin windows} doc machteld/command/child#shutdown}

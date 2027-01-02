@@ -369,6 +369,27 @@ static int no_program(Tcl_Interp *interp, const char *domain, const char *name) 
                : mt_errorf(interp, domain, "notfound", "no program \"%s\" in the folders of PATH", name);
 }
 
+/* A program that was found could not be started: why, in a text of ours or, when
+ * that is NULL, in Windows' own words for the error `code`. Some of these have a %1
+ * where the name of the file belongs. */
+static int launch_failed(Tcl_Interp *interp, const char *domain, const char *exe, const char *dir,
+                         const char *reason, unsigned long code) {
+    if (reason != NULL) return mt_error(interp, domain, "launch", reason);
+    Tcl_Obj *message = Tcl_ObjPrintf("cannot start \"%s\"", exe);
+    if (dir != NULL) Tcl_AppendPrintfToObj(message, " in \"%s\"", dir);
+    Tcl_AppendPrintfToObj(message, ": Windows error %lu", code);
+    char *words = mt_win_reason(code);
+    if (words != NULL) {
+        const char *slash = strrchr(exe, '\\');
+        char *gap = strstr(words, "%1");
+        if (gap != NULL) *gap = '\0';
+        Tcl_AppendStringsToObj(message, ", ", words, gap == NULL ? "" : slash != NULL ? slash + 1 : exe,
+                               gap == NULL ? "" : gap + 2, (char *)NULL);
+        free(words);
+    }
+    return mt_error_obj(interp, domain, "launch", message);
+}
+
 /* The text of a value, or NULL when it contains U+0000. Windows' strings end
  * there, so the rest would be lost without a word. Tcl keeps that character as
  * the two bytes C0 80. */
@@ -376,6 +397,18 @@ static const char *text_of(Tcl_Obj *value) {
     Tcl_Size length;
     const char *text = Tcl_GetStringFromObj(value, &length);
     return strstr(text, "\xC0\x80") == NULL && strlen(text) == (size_t)length ? text : NULL;
+}
+
+/* What is wrong with a text that Windows is to get, NULL when nothing is. Half of a
+ * surrogate pair stands for no character. A message must not show it: Tcl could not
+ * write such a message to a file or a terminal. */
+static const char *text_fault(Tcl_Obj *value) {
+    const char *text = text_of(value);
+    if (text == NULL) return "contains NUL";
+    wchar_t *wide = mt_utf8_to_wide(text);
+    int valid = wide != NULL;
+    free(wide);
+    return valid ? NULL : "is not valid Unicode";
 }
 
 /* One entry of a child's environment, NAME=VALUE. `order` keeps entries of the
@@ -563,7 +596,7 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
         if (option == OPT_INHERIT) { o->inherit = 1; continue; }
         if (++i >= objc) return mt_errorf(interp, dom, "usage", "option %s needs a value", name);
         Tcl_Obj *value = objv[i];
-        const char *text = text_of(value);
+        const char *fault;
         switch (option) {
         /* Options that take a Tcl VALUE rather than text. -stdin follows the
          * byte rule (machteld.h): a byte array is written exactly, anything
@@ -633,13 +666,15 @@ static int parse_opts(Tcl_Interp *interp, const char *dom, int objc,
             if (winsize_of(interp, dom, value, &o->winsize) != TCL_OK) return TCL_ERROR;
             break;
         case OPT_DIR:
-            if (text == NULL) return mt_error(interp, dom, "badvalue", "the folder in -dir contains NUL");
-            o->dir = text;
+            fault = text_fault(value);
+            if (fault != NULL) return mt_errorf(interp, dom, "badvalue", "the folder in -dir %s", fault);
+            o->dir = Tcl_GetString(value);
             break;
         case OPT_ARG0:
-            if (text == NULL) return mt_error(interp, dom, "badvalue", "-arg0 contains NUL");
+            fault = text_fault(value);
+            if (fault != NULL) return mt_errorf(interp, dom, "badvalue", "-arg0 %s", fault);
             /* Resolution uses the command name; -arg0 only changes argv[0]. */
-            o->arg0 = text;
+            o->arg0 = Tcl_GetString(value);
             break;
         }
     }
@@ -657,12 +692,13 @@ static const char **launch_words(Tcl_Interp *interp, const char *dom, int objc, 
     const char **words = (const char **)calloc((size_t)n, sizeof(char *));
     if (words == NULL) { mt_error(interp, dom, "oserror", "out of memory"); return NULL; }
     for (int i = 0; i < n; i++) {
-        words[i] = text_of(objv[o->cmd_index + i]);
-        if (words[i] == NULL) {
+        const char *fault = text_fault(objv[o->cmd_index + i]);
+        if (fault != NULL) {
             free(words);
-            mt_errorf(interp, dom, "badvalue", "word %d of the command contains NUL", i + 1);
+            mt_errorf(interp, dom, "badvalue", "word %d of the command %s", i + 1, fault);
             return NULL;
         }
+        words[i] = Tcl_GetString(objv[o->cmd_index + i]);
     }
     if (o->env_obj != NULL && (o->env_block = build_env_block(interp, dom, o->env_obj)) == NULL) {
         free(words);
@@ -763,7 +799,12 @@ static DWORD WINAPI child_supervisor(LPVOID arg) {
                 if (!GetExitCodeProcess(member, &code)) InterlockedExchange(&c->failed, 1);
                 c->exit_code = (long long)(unsigned long long)code;
                 program_ended = 1;
-                if (c->root_only) wj_job_terminate(c->job, 1);
+                if (c->root_only) {
+                    /* The program was in time. To end what it left behind takes as long
+                     * as it takes. */
+                    c->deadline = 0;
+                    wj_job_terminate(c->job, 1);
+                }
             } else if (member != NULL) {
                 CloseHandle(member);
             }
@@ -858,6 +899,7 @@ static Tcl_WideInt running_scope(Tcl_Interp *interp) {
 static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx, run_opts *o,
                              int cargc, const char **cargv, int track) {
     const char *reason = "out of memory", **err = &reason;
+    unsigned long code = 0;
     char *exe = wj_find_program(cargv[0], o->dir, o->env_block);
     if (exe == NULL) { no_program(interp, dom, cargv[0]); return NULL; }
 
@@ -936,7 +978,7 @@ static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx,
     argv = argv_with_arg0(o, cargc, cargv, err);
     if (argv == NULL) goto fail;
     start.argv = argv;
-    if (wj_launch(&start, &c->pid, &c->proc, err) != 0) goto fail;
+    if (wj_launch(&start, &c->pid, &c->proc, err, &code) != 0) goto fail;
     if (o->timeout_ms >= 0) c->deadline = GetTickCount64() + (ULONGLONG)o->timeout_ms;
 
     if (o->onexit != NULL) {
@@ -966,7 +1008,7 @@ static child_t *child_launch(Tcl_Interp *interp, const char *dom, proc_ctx *ctx,
     goto done;
 
 fail:
-    mt_error(interp, dom, "launch", reason);
+    (void)launch_failed(interp, dom, exe, o->dir, reason, code);
     if (c != NULL) child_discard(c);
     c = NULL;
 done:
@@ -1403,30 +1445,58 @@ static int png_result(Tcl_Interp *interp, const wj_picture *picture) {
 static int child_photo(Tcl_Interp *interp, child_t *c, int objc, Tcl_Obj *const objv[]) {
     const wchar_t *window_class = NULL;
     const char *title = NULL, *err = NULL;
+    long long patience = 120000;
+    int by_program = 0;
     Tcl_DString wide;
     Tcl_DStringInit(&wide);
     for (int i = 3; i < objc; i += 2) {
-        const char *option = Tcl_GetString(objv[i]);
-        int class_given = strcmp(option, "-class") == 0;
-        if (i + 1 == objc || (!class_given && strcmp(option, "-title") != 0)) {
+        const char *option = i + 1 < objc ? Tcl_GetString(objv[i]) : "";
+        int rc = TCL_OK;
+        if (strcmp(option, "-class") == 0) {
             Tcl_DStringFree(&wide);
-            return mt_error(interp, "CHILD", "usage", "child photo token ?-class name? ?-title pattern?");
-        }
-        if (!class_given) {
+            rc = class_of(interp, objv[i + 1], &wide, &window_class);
+        } else if (strcmp(option, "-title") == 0) {
             title = Tcl_GetString(objv[i + 1]);
+        } else if (strcmp(option, "-timeout") == 0) {
+            patience = wait_duration(interp, "CHILD", option, objv[i + 1]);
+            if (patience < 0) rc = TCL_ERROR;
+        } else if (strcmp(option, "-source") == 0) {
+            by_program = word_of(interp, "CHILD", option, objv[i + 1], (const char *const[]){ "screen", "program", NULL });
+            if (by_program < 0) rc = TCL_ERROR;
         } else {
-            Tcl_DStringFree(&wide);
-            if (class_of(interp, objv[i + 1], &wide, &window_class) != TCL_OK) return TCL_ERROR;
+            rc = mt_error(interp, "CHILD", "usage", "child photo token ?-class name? ?-title pattern? "
+                          "?-source screen|program? ?-timeout duration?");
         }
+        if (rc != TCL_OK) { Tcl_DStringFree(&wide); return TCL_ERROR; }
     }
     wj_picture picture = {0};
-    int found = c->reaped ? 0 : wj_photograph(c->job, c->desktop, window_class, title, &picture, &err);
+    wj_photo result = c->reaped ? WJ_PHOTO_NO_WINDOW
+                                : wj_photograph(c->job, c->desktop, window_class, title, by_program,
+                                                (unsigned long)patience, &picture, &err);
     Tcl_DStringFree(&wide);
-    if (found == 0) return mt_errorf(interp, "CHILD", "notfound", "\"%s\" shows no window%s", c->token,
-                                     window_class != NULL || title != NULL ? " of that class or title" : "");
-    if (found < 0) return mt_error(interp, "CHILD", "oserror", err);
-    int rc = png_result(interp, &picture);
-    free(picture.pixels);
+    char limit[32];
+    snprintf(limit, sizeof(limit), patience % 1000 != 0 ? "%lld ms" : "%lld s", patience % 1000 != 0 ? patience : patience / 1000);
+    int rc = TCL_ERROR;
+    switch (result) {
+    case WJ_PHOTO_NO_WINDOW:
+        rc = mt_errorf(interp, "CHILD", "notfound", "\"%s\" shows no window%s", c->token,
+                       window_class != NULL || title != NULL ? " of that class or title" : "");
+        break;
+    case WJ_PHOTO_HUNG:
+        rc = mt_errorf(interp, "CHILD", "hung", "\"%s\" has not answered for %s: its window cannot be drawn", c->token, limit);
+        break;
+    case WJ_PHOTO_BUSY:
+        rc = mt_errorf(interp, "CHILD", "timeout", "Windows has not drawn the window of \"%s\" within %s: its window manager is "
+                       "held up, perhaps by a program with very many windows", c->token, limit);
+        break;
+    case WJ_PHOTO_FAILED:
+        rc = mt_error(interp, "CHILD", "oserror", err);
+        break;
+    case WJ_PHOTO_DONE:
+        rc = png_result(interp, &picture);
+        free(picture.pixels);
+        break;
+    }
     return rc;
 }
 
@@ -1719,6 +1789,7 @@ static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
     HANDLE      nul = NULL;
     void       *proch = NULL;
     int         pid = 0;
+    unsigned long code = 0;
 
     exe = wj_find_program(cargv[0], o.dir, o.env_block);
     if (exe == NULL) { no_program(interp, "DETACH", cargv[0]); goto cleanup; }
@@ -1732,10 +1803,10 @@ static int DetachCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
     if (dargv == NULL) { mt_error(interp, "DETACH", "oserror", err); goto cleanup; }
     const wj_start start = { .exe = exe, .argc = cargc, .argv = dargv, .dir = o.dir,
                              .env = o.env_block, .io = &io };
-    int drc = wj_launch(&start, &pid, &proch, &err);
+    int drc = wj_launch(&start, &pid, &proch, &err, &code);
     if (owns_argv) free((void *)dargv);
     if (drc != 0) {
-        mt_error(interp, "DETACH", "launch", err);
+        (void)launch_failed(interp, "DETACH", exe, o.dir, err, code);
         goto cleanup;
     }
     Tcl_SetObjResult(interp, Tcl_NewIntObj(pid));
@@ -1980,6 +2051,7 @@ static int pty_free(proc_ctx *ctx, pty_t *p) {
 /* Errors as in child_launch. */
 static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int cargc, const char **cargv) {
     const char *reason = NULL, **err = &reason;
+    unsigned long code = 0;
     char *exe = wj_find_program(cargv[0], o->dir, o->env_block);
     if (exe == NULL) { no_program(interp, "PTY", cargv[0]); return NULL; }
     const int owns_argv = o->arg0 != NULL;
@@ -2015,7 +2087,7 @@ static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int carg
 
     result = (pty_t *)calloc(1, sizeof(*result));
     if (result == NULL) { *err = "out of memory"; goto done; }
-    if (wj_launch(&start, &pid, &proc, err) != 0) goto done;
+    if (wj_launch(&start, &pid, &proc, err, &code) != 0) goto done;
 
     result->hpc = hpc; result->job = job; result->proc = proc; result->winsize = o->winsize;
     result->pid = pid; result->inW = inW; result->outR = outR;
@@ -2025,7 +2097,6 @@ static pty_t *pty_spawn(Tcl_Interp *interp, proc_ctx *ctx, run_opts *o, int carg
 
 done:
     if (owns_argv) free((void *)pargv);
-    free(exe);
     if (inR) CloseHandle(inR);
     if (outW) CloseHandle(outW);
     if (result == NULL) { /* failure: unwind what we made */
@@ -2043,7 +2114,8 @@ done:
         if (hpc) ClosePseudoConsole(hpc);
         if (job) wj_job_free(job);
     }
-    if (result == NULL) mt_error(interp, "PTY", "launch", reason);
+    if (result == NULL) (void)launch_failed(interp, "PTY", exe, o->dir, reason, code);
+    free(exe);
     return result;
 }
 

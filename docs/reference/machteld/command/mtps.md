@@ -26,7 +26,8 @@ Windows tells only the number of the process that started another one, and gives
 the number of an ended process to a new one. So `-tree` also compares ages: a
 process older than its supposed parent was started by an earlier process with
 the same number, and is left alone. So is one whose number has changed hands
-since the snapshot.
+since the snapshot. The processes that count are those that were there when the
+command began.
 
 ## Results
 
@@ -170,7 +171,7 @@ No ownership survives return.
 
 #### Constraints
 
-Descendants born after the snapshot can escape. A descendant whose own parent has
+Descendants born while the command runs can escape. A descendant whose own parent has
 already ended is not found: Windows keeps no record of that parent.
 
 #### See also

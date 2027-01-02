@@ -140,6 +140,11 @@ proc ::na::trappedSteps {layout gcc out {runtime {}}} {
     lappend steps [dict create label "trapped process tree: compile" argv [list $gcc {*}$flags \
         [file join $fixtures process_tree_driver.c] [file join $src wintext.c] {*}$tcl -o $tree]]
     lappend steps [dict create label "trapped process tree" argv [list $tree]]
+    set child [file join $out child-trap.exe]
+    lappend steps [dict create label "trapped supervised child: compile" argv [list $gcc {*}$flags \
+        [file join $fixtures child_driver.c] [file join $src wintext.c] \
+        {*}[lmap part {cmdline job launch program} {file join $src winjob_$part.c}] {*}$tcl -o $child]]
+    lappend steps [dict create label "trapped supervised child" argv [list $child]]
     set watch [file join $out watch-trap.exe]
     lappend steps [dict create label "trapped directory watch: compile" argv [list $gcc {*}$flags \
         [file join $fixtures watch_driver.c] [file join $src wintext.c] {*}[lsort [glob [file join $src winjob*.c]]] {*}$tcl -o $watch]]
@@ -307,6 +312,7 @@ proc ::na::main {argv} {
             {SQLite result cleanup and HTTP header-key ownership}
             {hash contexts, their tokens and their teardown}
             {descendants of a process whose number was used before}
+            {the deadline of a child, and pictures of its window while it or Windows does not answer}
             {changes, losses and failures of a directory watch}
             {aligned PCM allocation, startup failures and owner teardown order}
             {Cloud Files provider outcomes and encoding detector availability}
@@ -346,7 +352,7 @@ proc ::na::main {argv} {
         }
         foreach relative {
             tools/native-analysis.tcl tools/buildlib.tcl test/cmdline_test.c test/cmdline_alloc_test.c
-            test/wintext_test.c test/hash_boundary_test.c test/fixtures/process_tree_driver.c test/fixtures/watch_driver.c test/fixtures/localfiles_driver.c test/fixtures/encoding_driver.c test/fixtures/network_driver.c test/fixtures/udp_driver.c
+            test/wintext_test.c test/hash_boundary_test.c test/fixtures/process_tree_driver.c test/fixtures/child_driver.c test/fixtures/watch_driver.c test/fixtures/localfiles_driver.c test/fixtures/encoding_driver.c test/fixtures/network_driver.c test/fixtures/udp_driver.c
             test/fixtures/nts_crypto.c test/fixtures/nts_lifetime.c test/fixtures/nts_server.c test/nts_test.tcl
             test/json_test.tcl test/native_adversarial_test.tcl
             test/fixtures/native_analysis_canary.c test/fixtures/native_analysis_driver.c test/fixtures/audio_output_startup.c

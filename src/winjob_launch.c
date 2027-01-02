@@ -16,7 +16,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdlib.h>
-#include <stdio.h>
 
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D
@@ -55,21 +54,6 @@ static char *comspec_path(const char **err) {
     return NULL;
 }
 
-/* What CreateProcess objected to, in Windows' own words where it has some. */
-static const char *launch_error(const wj_start *s, DWORD code) {
-    static char text[2048];
-    wchar_t wide[256];
-    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code,
-                             0, wide, (DWORD)(sizeof(wide) / sizeof(wide[0])), NULL);
-    while (n > 0 && (wide[n - 1] == L'\r' || wide[n - 1] == L'\n' || wide[n - 1] == L'.')) n--;
-    char *reason = n > 0 ? mt_wide_to_utf8(wide, (int)n) : NULL;
-    snprintf(text, sizeof(text), "cannot start \"%.700s\"%s%.700s%s: Windows error %lu%s%s", s->exe,
-             s->dir ? " in \"" : "", s->dir ? s->dir : "", s->dir ? "\"" : "",
-             (unsigned long)code, reason ? ", " : "", reason ? reason : "");
-    free(reason);
-    return text;
-}
-
 /* A process that is to outlive us may not stay in a job that ends with us.
  *
  * Being in a job says little by itself: current Windows keeps every process of
@@ -100,31 +84,32 @@ static int may_outlive_us(DWORD *flags, const char **err) {
 
 /* CreateProcess takes a working directory of at most 258 characters, in no form
  * that lifts that limit. */
-static wchar_t *working_directory(const wj_start *s, const char **err) {
-    wchar_t *dir = wj_short_path(s->dir, MAX_PATH - 2);
+static wchar_t *working_directory(const char *path, unsigned long *code) {
+    wchar_t *dir = wj_short_path(path, MAX_PATH - 2);
     if (dir != NULL) return dir;
-    wchar_t *full = wj_long_path(s->dir);
+    wchar_t *full = wj_long_path(path);
     DWORD attributes = full != NULL ? GetFileAttributesW(full) : INVALID_FILE_ATTRIBUTES;
     free(full);
-    *err = launch_error(s, attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
-                               ? ERROR_FILENAME_EXCED_RANGE : ERROR_DIRECTORY);
+    *code = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)
+                ? ERROR_FILENAME_EXCED_RANGE : ERROR_DIRECTORY;
     return NULL;
 }
 
 /* The command line that lets cmd.exe run a batch file. cmd opens no file whose
  * path has 260 characters or more, so such a one goes by its short name. */
-static char *batch_line(const wj_start *s, const char **err) {
+static char *batch_line(const wj_start *s, const char **err, unsigned long *code) {
     char *line = NULL;
     wchar_t *wide = wj_short_path(s->exe, MAX_PATH - 1);
     char *script = wide != NULL ? mt_wide_to_utf8(wide, -1) : NULL;
     free(wide);
-    if (script == NULL) *err = launch_error(s, ERROR_FILENAME_EXCED_RANGE);
+    if (script == NULL) *code = ERROR_FILENAME_EXCED_RANGE;
     else (void)wj_make_batch_cmdline(script, s->argc - 1, s->argv + 1, &line, err);
     free(script);
     return line;
 }
 
-int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
+int wj_launch(const wj_start *s, int *pid, void **proc, const char **err, unsigned long *code) {
+    *err = NULL;
     for (int i = 0; i < s->njobs; i++) {
         if (s->jobs[i] == NULL) { *err = "the job is closed"; return -1; }
     }
@@ -148,7 +133,7 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
         if (comspec == NULL) return -1;
         wApp = wj_long_path(comspec);
         free(comspec);
-        cmdText = batch_line(s, err);
+        cmdText = batch_line(s, err, code);
         if (cmdText == NULL) goto done;
     } else {
         wApp = wj_long_path(s->exe);
@@ -157,7 +142,7 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
     }
     wCmd = mt_utf8_to_wide(cmdText); /* CreateProcessW may modify this buffer: it's our own copy */
     if (wApp == NULL || wCmd == NULL) { *err = "bad executable path or command line"; goto done; }
-    if (s->dir != NULL && (wDir = working_directory(s, err)) == NULL) goto done;
+    if (s->dir != NULL && (wDir = working_directory(s->dir, code)) == NULL) goto done;
 
     /* JOB_LIST: born into the jobs at spawn time. HANDLE_LIST: restrict
      * inheritance to exactly the stdio dups. All buffers outlive the spawn. */
@@ -252,7 +237,7 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
     }
     if (!CreateProcessW(wApp, wCmd, NULL, NULL, s->pseudoconsole == NULL, flags, s->env, wDir,
                         &six.StartupInfo, &pi)) {
-        *err = launch_error(s, GetLastError());
+        *code = GetLastError();
         goto done;
     }
     if (s->window == WJ_WINDOW_VISIBLE) {
@@ -260,7 +245,7 @@ int wj_launch(const wj_start *s, int *pid, void **proc, const char **err) {
          * an attended child can be used without taking the user's focus. */
         (void)AllowSetForegroundWindow(pi.dwProcessId);
         if (ResumeThread(pi.hThread) == (DWORD)-1) {
-            *err = launch_error(s, GetLastError());
+            *code = GetLastError();
             TerminateProcess(pi.hProcess, 1);
             WaitForSingleObject(pi.hProcess, INFINITE);
             CloseHandle(pi.hThread);

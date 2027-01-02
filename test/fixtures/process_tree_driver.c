@@ -10,7 +10,8 @@
 #include <string.h>
 #include "../../src/machteld.h"
 
-/* The snapshot is taken at 1000. `closed` processes cannot be opened. */
+/* The snapshot is taken at 1000, and ready at 2000. `closed` processes cannot be
+ * opened. */
 typedef struct {
     DWORD pid, ppid, created;
     int closed, killed;
@@ -30,9 +31,10 @@ static made_up world[] = {
 };
 enum { COUNT = sizeof(world) / sizeof(world[0]) };
 static int place, open_handles;
+static DWORD hour = 1000;
 
 static made_up *from_handle(HANDLE h) { return &world[(size_t)h - 1000]; }
-static HANDLE fake_snapshot(DWORD flags, DWORD pid) { (void)flags; (void)pid; open_handles++; return (HANDLE)(size_t)1; }
+static HANDLE fake_snapshot(DWORD flags, DWORD pid) { (void)flags; (void)pid; open_handles++; hour = 2000; return (HANDLE)(size_t)1; }
 static BOOL fake_next(HANDLE snapshot, PROCESSENTRY32W *e) {
     (void)snapshot;
     if (place >= COUNT) { SetLastError(ERROR_NO_MORE_FILES); return FALSE; }
@@ -64,7 +66,7 @@ static BOOL fake_times(HANDLE h, FILETIME *created, FILETIME *exited, FILETIME *
 static BOOL fake_terminate(HANDLE h, UINT code) { (void)code; from_handle(h)->killed++; return TRUE; }
 static BOOL fake_exit_code(HANDLE h, DWORD *code) { *code = from_handle(h)->killed ? 1 : STILL_ACTIVE; return TRUE; }
 static DWORD fake_wait(HANDLE h, DWORD patience) { (void)patience; return from_handle(h)->killed ? WAIT_OBJECT_0 : WAIT_TIMEOUT; }
-static void fake_now(FILETIME *now) { *now = (FILETIME){ .dwLowDateTime = 1000 }; }
+static void fake_now(FILETIME *now) { *now = (FILETIME){ .dwLowDateTime = hour }; }
 
 #define CreateToolhelp32Snapshot fake_snapshot
 #define Process32FirstW fake_first

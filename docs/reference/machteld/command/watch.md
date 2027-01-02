@@ -80,7 +80,8 @@ try {
 
 A watch on a local disk can take in more than ten thousand changes at once
 (Windows collects them in a buffer of 1 MiB), one on a file server about a
-thousand (64 KiB). They wait for `read`, up to 32 MiB for each watch. Nothing is
+thousand (64 KiB). Each watch has two such buffers, 2 MiB of memory on a local disk.
+The changes wait for `read`, up to 32 MiB for each watch. Nothing is
 lost without notice: when there was no more room, or when a name is not valid
 Unicode, `read` starts with a row whose `action` is `overflow`, and the watch goes
 on. Then look at the directory itself to have a complete view. The `count` in

@@ -246,15 +246,20 @@ done:
 
 /* ---- a photograph ------------------------------------------------------- *
  *
- * Only a thread on the desktop of a window can have Windows draw it, so a thread
- * of its own does that. It has a copy of all it needs: when the program hangs in
- * the middle of it, we leave the thread behind. */
+ * Only a thread on the desktop of a window can have it drawn, so a thread of its own
+ * does that. It waits for two others, the program and the window manager of Windows,
+ * and nothing can call it back from there. So it has a copy of all it needs. When the
+ * time is up we leave it behind, and it cleans up when it is through. */
 
 typedef struct {
     HDESK   desktop;
     HWND    window;
+    DWORD   patience;
+    int     by_program;
+    volatile LONG answered; /* the program has; from then on Windows is waited for */
+    volatile LONG through;  /* one of the two threads is, so the other one frees this */
     wj_picture picture;
-    const char *error;
+    const char *error;      /* NULL without a picture: the program did not answer */
 } photograph;
 
 typedef struct {
@@ -315,27 +320,27 @@ static int visible_part(HWND window, SIZE *whole, RECT *part) {
     return 1;
 }
 
-static DWORD WINAPI photo_thread(LPVOID arg) {
-    photograph *p = (photograph *)arg;
+static void take_picture(photograph *p) {
     SIZE whole;
     RECT part;
-    DWORD_PTR answer;
     HDC dc = NULL;
     HBITMAP bitmap = NULL;
     void *bits = NULL;
-    p->error = "the window is gone";
-    if (!SetThreadDesktop(p->desktop) || !visible_part(p->window, &whole, &part)) return 0;
-    if (!SendMessageTimeoutW(p->window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 5000, &answer)) {
-        if (IsWindow(p->window)) p->error = "the program does not answer: its window cannot be drawn";
-        return 0;
-    }
+    if (!visible_part(p->window, &whole, &part)) return;
     p->error = "Windows cannot draw the window";
     BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(info.bmiHeader), .biWidth = whole.cx, .biHeight = -whole.cy,
                                        .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
     dc = CreateCompatibleDC(NULL);
     if (dc != NULL) bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
     HGDIOBJ before = bitmap != NULL ? SelectObject(dc, bitmap) : NULL;
-    if (before != NULL && PrintWindow(p->window, dc, PW_RENDERFULLCONTENT)) {
+    BOOL drawn = before != NULL && PrintWindow(p->window, dc, p->by_program ? 0 : PW_RENDERFULLCONTENT);
+    /* For a picture Windows has the window painted at once. Tcl looks whether there is
+     * a message, and then waits for it in a second step. When it has seen that there is
+     * something to paint, and the picture sees to that in between, no message comes:
+     * the program stands still, with all its timers, until somebody touches it. On a
+     * desktop that nobody sees, that is for ever. So give it a message. */
+    PostMessageW(p->window, WM_NULL, 0, 0);
+    if (drawn) {
         GdiFlush();
         wj_picture picture = { .width = part.right - part.left, .height = part.bottom - part.top };
         picture.size = ((size_t)picture.width * 3 + 1) * (size_t)picture.height;
@@ -355,27 +360,51 @@ static DWORD WINAPI photo_thread(LPVOID arg) {
     if (before != NULL) SelectObject(dc, before);
     if (bitmap != NULL) DeleteObject(bitmap);
     if (dc != NULL) DeleteDC(dc);
+}
+
+static DWORD WINAPI photo_thread(LPVOID arg) {
+    photograph *p = (photograph *)arg;
+    DWORD_PTR answer;
+    p->error = "the window is gone";
+    if (SetThreadDesktop(p->desktop)) {
+        /* A program may be busy with something else for a while, that is no failure. */
+        if (SendMessageTimeoutW(p->window, WM_NULL, 0, 0, SMTO_NORMAL, p->patience, &answer)) {
+            InterlockedExchange(&p->answered, 1);
+            take_picture(p);
+        } else if (IsWindow(p->window)) {
+            p->error = NULL;
+        }
+    }
+    if (InterlockedExchange(&p->through, 1)) { free(p->picture.pixels); free(p); }
     return 0;
 }
 
-int wj_photograph(wj_job *job, wj_desktop *desktop, const wchar_t *window_class, const char *title,
-                  wj_picture *picture, const char **err) {
+wj_photo wj_photograph(wj_job *job, wj_desktop *desktop, const wchar_t *window_class, const char *title,
+                       int by_program, unsigned long patience_ms, wj_picture *picture, const char **err) {
     photo_search search = { .job = job, .window_class = window_class, .title = title };
     EnumDesktopWindows(desktop_handle(desktop), photo_consider, (LPARAM)&search); /* from the top down */
-    if (search.found == NULL) return 0;
+    if (search.found == NULL) return WJ_PHOTO_NO_WINDOW;
     photograph *p = (photograph *)calloc(1, sizeof(*p));
     HANDLE thread = NULL;
     if (p != NULL) {
         p->desktop = desktop_handle(desktop);
         p->window = search.found;
+        p->patience = patience_ms;
+        p->by_program = by_program;
         thread = CreateThread(NULL, 0, photo_thread, p, 0, NULL);
     }
-    if (thread == NULL) { free(p); *err = "out of memory"; return -1; }
-    DWORD ended = WaitForSingleObject(thread, 15000);
+    if (thread == NULL) { free(p); *err = "out of memory"; return WJ_PHOTO_FAILED; }
+    DWORD ended = WaitForSingleObject(thread, patience_ms);
     CloseHandle(thread);
-    if (ended != WAIT_OBJECT_0) { *err = "the program does not answer: its window cannot be drawn"; return -1; }
-    *err = p->error;
+    if (ended != WAIT_OBJECT_0) {
+        /* Who has not come to an end? The program, when it has not answered, or when
+         * Windows has come to think that it hangs: then it does so while it paints. */
+        int windows = p->answered && !by_program && !IsHungAppWindow(search.found);
+        if (!InterlockedExchange(&p->through, 1)) return windows ? WJ_PHOTO_BUSY : WJ_PHOTO_HUNG;
+    }
+    wj_photo result = p->picture.pixels != NULL ? WJ_PHOTO_DONE : p->error == NULL ? WJ_PHOTO_HUNG : WJ_PHOTO_FAILED;
     *picture = p->picture;
+    *err = p->error;
     free(p);
-    return *err == NULL ? 1 : -1;
+    return result;
 }

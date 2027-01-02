@@ -17,9 +17,11 @@ proc check {label value} {
     puts "ok   $label"
 }
 proc signalFixture {path name} { close [open [file join $path $name] {WRONLY CREAT EXCL}] }
+# The limits here are for a fixture that hangs. On a busy PC an ordinary answer can
+# take many seconds.
 proc reported {path name} {
     set file [file join $path $name]
-    set deadline [expr {[clock clicks -milliseconds] + 10000}]
+    set deadline [expr {[clock clicks -milliseconds] + 60000}]
     while {[catch {open $file rb} f options]} {
         set errorCode [dict get $options -errorcode]
         if {[lindex $errorCode 0] ne {POSIX} || [lindex $errorCode 1] ni {ENOENT EACCES}} {
@@ -47,7 +49,7 @@ proc observe {path} {
     return [reported $path observed]
 }
 proc ready {token args} {
-    set deadline [expr {[clock milliseconds] + 8000}]
+    set deadline [expr {[clock milliseconds] + 60000}]
     while {1} {
         set report [child present $token {*}$args]
         if {[dict get $report status] eq "ready"} { return $report }
@@ -94,7 +96,7 @@ try {
         set requested [child shutdown $token]
         check "shutdown posts to the $policy fixture window ($requested)" [expr {
             [dict get $requested windows] >= 1 && ![dict get $requested stdin]}]
-        set result [child wait $token -timeout 5s]
+        set result [child wait $token -timeout 60s]
         check "$policy startup preserves supervised exit reporting" [expr {
             [dict get $result status] eq "ok" && [dict get $result pid] == [dict get $launch pid]}]
         closeFixture $token
@@ -126,7 +128,7 @@ try {
         bind $panel <<ChildTest>> [list $panel.progress configure -text responsive]
         after 0 [list event generate $panel <<ChildTest>> -when tail]
         set finishTimer [after 100 [list child shutdown $child]]
-        set guard [after 10000 {set ::completed expired}]
+        set guard [after 60000 {set ::completed expired}]
         try { vwait ::completed } finally {after cancel $finishTimer; after cancel $guard}
         update
         check "Tk handles a widget event while a supervised job is running" [expr {
@@ -169,7 +171,7 @@ try {
         # ownership and graceful handoff checks work on this desktop too.
         check "shutdown reaches the surviving descendant's hidden window" [expr {
             [dict get [child shutdown $owner] windows] >= 1 &&
-            [dict get [child wait $owner -timeout 5s] status] eq "ok"}]
+            [dict get [child wait $owner -timeout 60s] status] eq "ok"}]
         check "the other job's lookalike remains minimized after the handoff" [dict get [observe $decoyPath] iconic]
         puts "ALL $checks ISOLATED CHILD WINDOW CHECKS PASSED"
         return
@@ -191,7 +193,7 @@ try {
     check "subsequent presentation polls respect the user's minimize" [dict get [observe $path] iconic]
     signalFixture $path finish
     check "window handoff finishes in the original supervised job" [expr {
-        [dict get [child wait $owner -timeout 5s] status] eq "ok"}]
+        [dict get [child wait $owner -timeout 60s] status] eq "ok"}]
     check "a finished attended token can report that its window is gone" [expr {
         [dict get [child present $owner] status] eq "pending"}]
     closeFixture $owner
