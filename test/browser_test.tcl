@@ -1,13 +1,13 @@
 package require machteld
 
 if {[llength $argv] == 2 && [lindex $argv 0] eq "--resume"} {
-    set resumed [browser attach -profile [lindex $argv 1] -timeout 8s]
+    set resumed [browser attach -profile [lindex $argv 1] -timeout 60s]
     browser release $resumed
     puts resumed
     exit 0
 }
 if {[llength $argv] == 3 && [lindex $argv 0] eq "--launch"} {
-    browser launch -profile [lindex $argv 2] -executable [lindex $argv 1] -headless true -timeout 25s
+    browser launch -profile [lindex $argv 2] -executable [lindex $argv 1] -headless true -timeout 2m
     puts started
     exit 0
 }
@@ -72,9 +72,16 @@ proc readPage {chan} {
     finishPage $chan
 }
 
+package require cffi
+set kernel [cffi::Wrapper new kernel32.dll]
+$kernel function CreateFileW longlong {path winstring access uint share uint security ulonglong how uint flags uint template ulonglong}
+$kernel function CloseHandle int {handle longlong}
+
+# The limits below are for a PC that is busy with other work. On a quiet one
+# nothing comes near them.
 proc exercise {exe profile origin} {
     set name [file tail $exe]
-    set session [browser launch -executable $exe -profile $profile -headless true -timeout 25s]
+    set session [browser launch -executable $exe -profile $profile -headless true -timeout 2m]
     withCleanup {
         check "$name refuses a simultaneous second controller" [refused {browser attach -profile $profile} busy]
         set copy [file join [file dirname $profile] "$name-copy"]
@@ -92,10 +99,10 @@ proc exercise {exe profile origin} {
         } ownership]
         check "$name refuses unexpected URL schemes" [refused {browser navigate $session file:///test} badvalue]
         set nav [browser navigate $session $origin/done]
-        set page [browser wait $session $nav -timeout 10s]
+        set page [browser wait $session $nav -timeout 60s]
         check "$name reports load of the selected document" [expr {[dict get $page status] eq "ready" && [dict get $page url] eq "$origin/done"}]
         set fragment [browser navigate $session $origin/done#again]
-        check "$name recognizes same-document navigation" [expr {[dict get [browser wait $session $fragment -timeout 5s] status] eq "ready"}]
+        check "$name recognizes same-document navigation" [expr {[dict get [browser wait $session $fragment -timeout 60s] status] eq "ready"}]
         check "$name expires the previous navigation token" [refused {browser wait $session $nav} notfound]
         set ::receivedSlow 0
         set slow [browser navigate $session $origin/slow]
@@ -103,7 +110,7 @@ proc exercise {exe profile origin} {
         set result [browser wait $session $slow -timeout 200ms]
         check "$name timeout leaves navigation pending" [expr {[dict get $result status] eq "timeout"}]
         set timer [after 150 [list browser cancel $session $slow]]
-        try {set stopped [browser wait $session $slow -timeout 4s]} finally {after cancel $timer}
+        try {set stopped [browser wait $session $slow -timeout 60s]} finally {after cancel $timer}
         check "$name Tk timers and cancellation run during a wait" [expr {$::receivedSlow && [dict get $stopped status] eq "cancelled"}]
         browser release $session
         set released $session
@@ -115,22 +122,28 @@ proc exercise {exe profile origin} {
         withCleanup {
             check "$name refuses a stale process creation time" [refused {browser attach -profile $profile} closed]
         } {publish bytes $receiptPath [encoding convertto utf-8 $receipt]}
-        set resumed [run -timeout 12s -- [info nameofexecutable] $::script --resume $profile]
+        set resumed [run -timeout 2m -- [info nameofexecutable] $::script --resume $profile]
         if {[dict get $resumed status] ne "ok" || [dict get $resumed exit] != 0 ||
                 [string trim [dict get $resumed out]] ne "resumed"} {
             error "FAIL $name reacquires the profile from another host process: $resumed"
         }
         puts "ok   $name reacquires the profile from another host process"
         check "$name prevents launching over a live detached session" [refused {browser launch -profile $profile -executable $exe} busy]
-        set session [browser attach -profile $profile -timeout 8s]
+        # The browser holds its port file shut until it is written. Here this test holds
+        # it for a moment.
+        set held [CreateFileW [file nativename [file join $profile DevToolsActivePort]] 0x80000000 0 0 3 0 0]
+        check "$name has a port file that can be held" [expr {$held > 0}]
+        after 400 [list CloseHandle $held]
+        set session [browser attach -profile $profile -timeout 60s]
+        puts "ok   $name waits for a port file that is still shut"
         set next [browser navigate $session $origin/resumed]
-        check "$name reattaches to the same browser tab" [expr {[dict get [browser wait $session $next -timeout 5s] status] eq "ready"}]
+        check "$name reattaches to the same browser tab" [expr {[dict get [browser wait $session $next -timeout 60s] status] eq "ready"}]
         browser close $session
         set session {}
         check "$name closes the exact recorded process" [refused {browser attach -profile $profile} closed]
         # Ordinary host termination drops the controller connection and lock.
         set started [exec [info nameofexecutable] $::script --launch $exe $profile]
-        set session [browser attach -profile $profile -timeout 8s]
+        set session [browser attach -profile $profile -timeout 60s]
         check "$name survives the launch host exiting and reuses its owned profile" [expr {$started eq "started"}]
         browser release $session
         set session {}

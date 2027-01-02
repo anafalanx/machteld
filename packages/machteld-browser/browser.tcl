@@ -161,8 +161,10 @@ proc ::machteld::browser::Configure {t deadline starting pid stamp} {
             set alive [::machteld::BrowserPeer $pid $stamp]
         }
         if {!$alive} {Fail closed {owned browser process exited before connection}}
-        if {[file exists $file]} {
-            set report [string trimright [ReadSmall $file] "\r\n"]
+        # The browser writes this file while we look: it can still be shut or half
+        # written. Then look again, until the time is up.
+        if {[file exists $file] && ![catch {ReadSmall $file} report]} {
+            set report [string trimright $report "\r\n"]
             if {[regexp {^([1-9][0-9]{0,4})\r?\n(/devtools/browser/[0-9a-fA-F-]{36})$} $report -> port resource] &&
                     $port <= 65535 && [dict get $s previousEndpoint] ne [list $port $resource]} {
                 if {$starting} {
