@@ -186,12 +186,13 @@ corrections, which 9.0.5 contains.
   with the kind of each value: 20,000 rows of 8 typed columns in 47 ms, where a
   script around `db eval -typed` took 102. It gives every row or an error.
 - **SQLite can do more**: mathematics, `median` and percentiles, R*Tree and
-  geopoly, FTS4 beside FTS5, `soundex` and `dbstat`. The page
+  geopoly, FTS4 beside FTS5, `soundex`, `dbstat` and `sqlite_stmt`. The page
   `machteld/package/sqlite3` lists everything, and what is left off and why.
 - **Give a list to a query**: `db rows -parameters {1 {integers {3 5 8}}} {SELECT
   name FROM item WHERE id IN carray(?1)}`.
 - **`db changeset` records what a script changes** in a database, as a value that
-  can be applied elsewhere or turned around to undo it.
+  can be applied elsewhere or turned around to undo it. It is applied as a whole or
+  not at all.
 - `db eval` returns text behind a NUL in full, and `db inspect` also says from
   which table and column each result column comes.
 
