@@ -320,7 +320,8 @@ proc ::upstream::main {argv} {
     set lock [json decode [::boot::readText [file join $root tools dependencies.lock.json]]]
     set entries [readList [file join $root tools upstream-tests.list]]
     set parts [list [string trim [::boot::readText [file join $cache lock.sha256]]]]
-    foreach file {tools/upstream-tests.tcl test/fixtures/upstream_guard.c test/fixtures/desktop_runner.c} {
+    foreach file {tools/upstream-tests.tcl test/fixtures/upstream_guard.c test/fixtures/desktop_runner.c
+            test/fixtures/quiet_start.h} {
         lappend parts [hash file sha256 [file join $root $file]]
     }
     set work [file join $root .cache upstream-tests [string range [hash sum sha256 [encoding convertto utf-8 $parts]] 0 15]]
