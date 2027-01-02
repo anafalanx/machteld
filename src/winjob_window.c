@@ -335,7 +335,14 @@ static DWORD WINAPI photo_thread(LPVOID arg) {
     dc = CreateCompatibleDC(NULL);
     if (dc != NULL) bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
     HGDIOBJ before = bitmap != NULL ? SelectObject(dc, bitmap) : NULL;
-    if (before != NULL && PrintWindow(p->window, dc, PW_RENDERFULLCONTENT)) {
+    BOOL drawn = before != NULL && PrintWindow(p->window, dc, PW_RENDERFULLCONTENT);
+    /* For a picture Windows has the window painted at once. Tcl looks whether there is
+     * a message, and then waits for it in a second step. When it has seen that there is
+     * something to paint, and the picture sees to that in between, no message comes:
+     * the program stands still, with all its timers, until somebody touches it. On a
+     * desktop that nobody sees, that is for ever. So give it a message. */
+    PostMessageW(p->window, WM_NULL, 0, 0);
+    if (drawn) {
         GdiFlush();
         wj_picture picture = { .width = part.right - part.left, .height = part.bottom - part.top };
         picture.size = ((size_t)picture.width * 3 + 1) * (size_t)picture.height;

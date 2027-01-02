@@ -285,7 +285,8 @@ answer, or that Windows cannot draw the window. A bad class name reports
 #### Lifetime and timeouts
 
 A picture takes some hundredths of a second. For a program that hangs the call
-gives up after 5 seconds, 15 at most. Nothing changes in the program.
+gives up after 5 seconds, 15 at most. For a picture Windows has the program paint
+its window once more. Nothing else changes in the program.
 
 #### Examples
 

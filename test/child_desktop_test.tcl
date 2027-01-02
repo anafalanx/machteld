@@ -41,23 +41,32 @@ puts $channel {package require machteld
     update
     raise .front
     update
-    close [open $ready w]
-    if {$then eq "hang"} { after 60000 }
+    # A timer that goes on makes this file again, whenever somebody takes it away.
+    proc beat {} { if {![file exists $::ready]} { close [open $::ready w] }; after 10 beat }
+    beat
+    switch $then {
+        hang { after 60000 }
+        busy { while 1 { update; after 1 } }
+    }
     vwait forever
 }
 close $channel
 proc show {name then args} {
     set ready [file join $::work $name]
-    set token [child start -timeout 2m {*}$args -- [info nameofexecutable] $::program $ready $then]
+    set token [child start -timeout 5m {*}$args -- [info nameofexecutable] $::program $ready $then]
     lappend ::tokens $token
-    set deadline [expr {[clock milliseconds] + 60000}]
-    while {![file exists $ready]} {
-        if {[clock milliseconds] > $deadline || ![dict get [child info $token] running]} {
-            error "the program shows nothing: [child wait $token -timeout 0ms]"
-        }
-        after 20
-    }
+    if {![appears $ready]} { error "the program shows nothing: [child wait $token -timeout 0ms]" }
     return $token
+}
+proc appears {path} {
+    for {set round 0} {$round < 1500 && ![file exists $path]} {incr round} { after 20 }
+    return [file exists $path]
+}
+# Whether the program of that name goes on. It can have its file open just now.
+proc beats {name} {
+    set ready [file join $::work $name]
+    for {set round 0} {$round < 1500 && [catch {file delete $ready}]} {incr round} { after 5 }
+    return [appears $ready]
 }
 # Size and colors of a picture, read by Tk and not by what has written it.
 proc seen {png} {
@@ -117,6 +126,19 @@ try {
     check "child shutdown asks the windows on the private desktop to close ($asked)" [expr {
         [dict get $asked windows] >= 1 && [dict get [child wait $token -timeout 30s] exit] == 5}]
     check "a program that has ended has no photograph" [expr {[code {child photo $token}] eq {MACHTELD CHILD notfound}}]
+
+    # For a picture Windows has the program paint at once. That once took away the
+    # message on which the program was about to wait, and it stood still from then on.
+    foreach {then rounds} {busy 25 {} 25} {
+        set name goes-on-[incr programs]
+        set token [show $name $then -desktop private]
+        for {set round 0} {$round < $rounds} {incr round} {
+            child photo $token
+            if {![beats $name]} break
+        }
+        check "a program goes on after each of $rounds pictures ($then, $round)" [expr {$round == $rounds}]
+        child close $token
+    }
 
     set token [show hanging hang -desktop private]
     set failed [catch {child photo $token} message options]
