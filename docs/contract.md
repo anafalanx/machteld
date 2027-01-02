@@ -22,8 +22,8 @@ the contracted floor, and ARM64 is not a target. These are the platform policy,
 not a claim of acceptance on every listed OS. The baseline was tested on the
 Windows 11 build PC and in hosted Windows Server 2025 CI. Record fresh
 acceptance results for every release on both target families.
-The binary may start on older builds — ConPTY has existed since Windows 10
-1809 — but that API minimum does not widen the supported platform policy.
+On an older Windows the host says what it needs and ends before it does
+anything else. Windows itself refuses the executable before Windows 10 1809.
 
 ## Entry and package
 
@@ -57,6 +57,14 @@ file fails with `{MACHTELD ENTRY notfound}` and a file without the opt-in fails
 with `{MACHTELD ENTRY optin}`. A missing or damaged embedded prelude fails with
 `{MACHTELD ENTRY payload}`. These startup failures exit before the program can
 be evaluated. Programs from stdin are not accepted.
+
+The host's own verbs, its exit codes and the places where a failed start
+leaves its message are on the page `machteld/application/host`.
+
+Packages, modules, script libraries and encodings come from the executable
+alone, in every interpreter of the process. No environment variable and no
+folder beside the executable adds a place to search. A program adds the folders
+it needs to `auto_path` or with `::tcl::tm::path add`.
 
 When the full host runs an application archive, `argv0` identifies the archive
 by its absolute native path, `info script` identifies the mounted entry, and

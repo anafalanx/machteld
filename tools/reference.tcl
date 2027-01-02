@@ -1941,6 +1941,7 @@ proc ::ref::main {argv} {
             "" "```text" \
             "machteld.exe --version" \
             "machteld.exe app.tcl" \
+            "machteld.exe check app.tcl" \
             "machteld.exe pack app-directory -o app.machteld" \
             "machteld.exe app.machteld" \
             "machteld.exe wrap app.dict -o MyApp.exe --gui" "```" \

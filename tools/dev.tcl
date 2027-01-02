@@ -147,7 +147,7 @@ proc resource_candidate {candidate} {
 }
 
 proc version_resource {obj} {
-    set spec [dict create files [list [Rp src machteld.h] [Rp src machteld.manifest] [Rp tools generate-version-resource.tcl] \
+    set spec [dict create files [list [Rp src machteld.h] [Rp src machteld.manifest] [Rp src machteld.ico] [Rp tools generate-version-resource.tcl] \
         [Rp tools buildlib.tcl] $::TCLSH] values [list $::TOOLCHAIN_KEY $::BUILD_ENV]]
     return [::machteld::devcache::ensure $obj.verified.record $spec $obj resource_candidate remember_record]
 }
@@ -267,7 +267,7 @@ proc dev_build_unlocked {{forceRef 0}} {
     set consoleVersionObj [file join $::OBJ machteld-console-resource.o]
     incr changed [version_resource $consoleVersionObj]
     set appResource [file join $::OBJ wrapped-resource.o]
-    set spec [dict create files [list [Rp src wrapped.rc] [Rp src machteld.manifest] [Rp tools buildlib.tcl]] \
+    set spec [dict create files [list [Rp src wrapped.rc] [Rp src machteld.manifest] [Rp src machteld.ico] [Rp tools buildlib.tcl]] \
         values [list $::TOOLCHAIN_KEY $::BUILD_ENV]]
     incr changed [::machteld::devcache::ensure $appResource.verified.record $spec $appResource \
         wrapped_resource_candidate remember_record]

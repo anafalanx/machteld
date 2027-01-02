@@ -35,6 +35,9 @@ puts [::examplemath::add 20 22]
 This code needs the built example bundle; the DLL is not part of Machteld.
 For other reviewed packages, ordinary `auto_path` selects `pkgIndex.tcl`
 directories and `::tcl::tm::path add` selects directories of `.tm` modules.
+Both start with the executable's own folders and nothing else. The variables
+that add folders to other Tcl shells, such as `TCLLIBPATH`, have no effect, nor
+has a `lib` folder near the executable.
 Adding either path permits package-loading Tcl code to execute; it does not
 audit that code or install a missing package. Script-only packages may be
 selected as application archive members, provided the application configures

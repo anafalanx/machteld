@@ -14,6 +14,9 @@
 #define BUFFER_MOUNT_MAX (64u * 1024u * 1024u)
 #define MOUNT "machteld-app"
 #define TOKEN_CHARS 32
+/* The name under which the temporary filesystem below offers the one file it
+ * knows. `zipfs mount` shows it as the source of what was mounted from it. */
+#define SNAPSHOT_PATH "//machteld-snapshot:/archive"
 
 typedef struct {
     HANDLE section;
@@ -53,7 +56,7 @@ static int
 snapshot_path(Tcl_Obj *path, void **unused)
 {
     (void)unused;
-    return strcmp(Tcl_GetString(path), MACHTELD_SNAPSHOT_PATH) == 0 ? TCL_OK : -1;
+    return strcmp(Tcl_GetString(path), SNAPSHOT_PATH) == 0 ? TCL_OK : -1;
 }
 
 static Tcl_Obj *
@@ -105,7 +108,7 @@ Machteld_MountPinnedFile(Tcl_Interp *interp, void *file, const char *mount)
     }
     mount_source = file;
     mount_open_error = ERROR_SUCCESS;
-    int status = TclZipfs_Mount(interp, MACHTELD_SNAPSHOT_PATH, mount, NULL);
+    int status = TclZipfs_Mount(interp, SNAPSHOT_PATH, mount, NULL);
     if (status != TCL_OK && interp != NULL) {
         status = mount_open_error == ERROR_SUCCESS ? mount_error(interp) :
             os_error(interp, "cannot open the archive snapshot", mount_open_error);

@@ -23,7 +23,8 @@ package require machteld 0.21
 #   integration          the C fixtures, the command-line golden vectors, the
 #                        development cache, and the process, store, native and
 #                        streaming-bounds lanes
-#   packaging            the runtime's build identity, entry, package and
+#   packaging            the runtime's build identity, entry, failed starts on a
+#                        private desktop, panics, package and
 #                        publication, VERSIONINFO, 0.21 executable compatibility,
 #                        archive inventories, relocated examples and the Tcl
 #                        application corpus in source, archive and wrapped form
@@ -238,6 +239,8 @@ proc ::gate::plan {settings} {
                 addLane steps $runtime fast "background jobs" job_test.tcl
                 addLane steps $runtime fast "Tcl scripts and app archives" archive_test.tcl
                 addLane steps $runtime fast "same-application workers and archive replacement" app_launch_test.tcl
+                addLane steps $runtime fast "packages from the executable alone" package_search_test.tcl
+                addLane steps $runtime fast "replacing a copy that runs" replace_running_test.tcl
                 addLane steps $runtime fast "atomic file publication" publish_test.tcl
                 addLane steps $runtime fast "log files with several writers" log_test.tcl
                 addLane steps $runtime fast "loopback HTTP server" httpd_test.tcl
@@ -332,6 +335,10 @@ proc ::gate::plan {settings} {
                 addStep steps packaging "build identity of the runtime" [list $tclsh [file join $test build_identity_test.tcl] $runtime]
                 addStep steps packaging entry [list $driver [file join $test entry_test.tcl] $runtime \
                     --fixture $processFixture]
+                set startFixture [file join $out start_fixture.exe]
+                addStep steps packaging "fixture start_fixture.c" [list $gcc {*}$strict -municode \
+                    [file join $test fixtures start_fixture.c] -luser32 -o $startFixture]
+                addLane steps $runtime packaging "failed starts, panics and faults" start_failure_test.tcl $startFixture
                 addStep steps packaging "package and publication" [list $driver [file join $test package_test.tcl] --tclsh $tclsh]
                 addStep steps packaging VERSIONINFO [list $driver [file join $test version_resource_test.tcl] $runtime --cache $cache]
                 addLane steps $runtime packaging "legacy application compatibility" legacy_wrapper_test.tcl $driver

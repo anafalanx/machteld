@@ -1,4 +1,5 @@
-# Generate one Windows VERSIONINFO resource from Machteld's canonical header.
+# Generate the Windows resources of machteld.exe: the VERSIONINFO from
+# Machteld's canonical header, and the manifest and icon beside that header.
 #
 # Usage:
 #   tclsh generate-version-resource.tcl HEADER OUTPUT.rc
@@ -42,8 +43,10 @@ file mkdir [file dirname [file normalize $output]]
 set channel [open $output w]
 fconfigure $channel -encoding utf-8 -translation lf
 try {
-    set manifest [file join [file dirname [file normalize $header]] machteld.manifest]
-    puts $channel "1 24 \"$manifest\""
+    set source [file dirname [file normalize $header]]
+    puts $channel "1 24 \"[file join $source machteld.manifest]\""
+    # Tk gives its windows the icon of this name.
+    puts $channel "tk ICON \"[file join $source machteld.ico]\""
     puts $channel "1 VERSIONINFO"
     puts $channel " FILEVERSION $fixed"
     puts $channel " PRODUCTVERSION $fixed"

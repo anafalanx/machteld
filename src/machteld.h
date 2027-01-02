@@ -81,12 +81,18 @@ Machteld_Duration(Tcl_Interp *interp, const char *domain, const char *option,
     return TCL_ERROR;
 }
 
-/* Locate and pin the script libraries in the executable's own zipfs mount.
- * Called by each host before Tcl_Init (and therefore before Tk_Init). */
+/* Where both hosts mount the ZIP appended to their own executable. Everything
+ * the runtime loads of itself lies below it. */
+#define MACHTELD_PAYLOAD "//zipfs:/app"
+int Machteld_MountImage(int wrapped);
+
+/* Make the payload the only source of script libraries, packages and
+ * encodings. Called by each host before Tcl_Init (and therefore before
+ * Tk_Init). */
 int Machteld_PreInit(Tcl_Interp *interp);
 
 /* Register the statically-linked native libraries and source the Tcl prelude
- * from the payload retained by Machteld_PreInit. */
+ * from the payload. */
 int Machteld_RegisterLibs(Tcl_Interp *interp);
 
 /*
@@ -94,35 +100,33 @@ int Machteld_RegisterLibs(Tcl_Interp *interp);
  * after the machteld package has been registered but before Tcl_Main evaluates
  * a user entry file.  It is the opt-in boundary for direct script execution.
  */
-int Machteld_EntryGate(Tcl_Interp *interp, Tcl_Obj *payload_root);
-int Machteld_PinWrappedImage(const wchar_t *path);
-int Machteld_MountWrappedImage(void);
-int Machteld_IsWrappedHost(void);
-/* The temporary Tcl filesystem adapter opens a duplicate of an existing
- * read-only Windows handle. Its path identifies the source in zipfs mounts. */
-#define MACHTELD_SNAPSHOT_PATH "//machteld-snapshot:/archive"
+int Machteld_EntryGate(Tcl_Interp *interp);
 int Machteld_MountPinnedFile(Tcl_Interp *interp, void *file, const char *mount);
-int Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *root, Tcl_Obj *prefix);
-int Machteld_WrapTemplate(void *root, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]);
+int Machteld_SelectWrappedApp(Tcl_Interp *interp, Tcl_Obj *prefix);
+int Machteld_WrapTemplate(void *unused, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]);
 int Machteld_MountApp(Tcl_Interp *interp, Tcl_Obj *origin, Tcl_Obj *ticket, Tcl_Obj *prefix);
 int Machteld_SnapshotSha256(Tcl_Interp *interp, const unsigned char *data, size_t size, char hex[65]);
 int Machteld_EntryError(Tcl_Interp *interp, const char *code,
                         const char *message);
 TCL_NORETURN void Machteld_Fatal(Tcl_Interp *interp);
 
+/* How the host ends when it is not a program that decides: the command line is
+ * wrong, or Tcl or native code could not go on (fault.c). Everything else that
+ * fails ends with 1. */
+#define MACHTELD_EXIT_USAGE 2
+#define MACHTELD_EXIT_PANIC 70
+void Machteld_ContainFaults(void);
+void Machteld_WatchStack(Tcl_Interp *interp);
+void Machteld_StartFailed(const char *message);
+TCL_NORETURN void Machteld_Refuse(int status, const wchar_t *format, ...);
+
 enum {
     MACHTELD_HOST_NORMAL = 0,
-    MACHTELD_HOST_HELP,
-    MACHTELD_HOST_VERSION,
-    MACHTELD_HOST_DOCS,
-    MACHTELD_HOST_CHECK,
-    MACHTELD_HOST_MANIFEST,
-    MACHTELD_HOST_STDIN,
-    MACHTELD_HOST_ENCODING,
     MACHTELD_HOST_GENERATION,
     MACHTELD_HOST_COMPANION,
     MACHTELD_HOST_WRAPPED
 };
 void Machteld_SetHostMode(int mode);
+void Machteld_SetHostVerb(const char *command);
 
 #endif /* MACHTELD_H */

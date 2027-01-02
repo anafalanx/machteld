@@ -5,7 +5,9 @@
 #include "machteld.h"
 #include "tk.h"
 
-#define MACHTELD_PAYLOAD_ASSOC "machteld::payload-root"
+extern int Registry_Init(Tcl_Interp *interp);     /* Tcl's own Windows packages */
+extern int Dde_Init(Tcl_Interp *interp);
+extern int Dde_SafeInit(Tcl_Interp *interp);
 extern int Cffi_Init(Tcl_Interp *interp);
 extern int Machteldgraphviz_Init(Tcl_Interp *interp);
 extern int Machteldintervals_Init(Tcl_Interp *interp);
@@ -46,134 +48,58 @@ extern int Machteldclipboard_Init(Tcl_Interp *interp); /* src/clipboard.c */
 extern int Machtelddesktop_Init(Tcl_Interp *interp); /* src/desktop.c */
 extern int Machteldbrowser_Init(Tcl_Interp *interp); /* src/browser.c */
 
-static void
-payload_root_delete(void *client_data, Tcl_Interp *interp)
-{
-    (void)interp;
-    Tcl_DecrRefCount((Tcl_Obj *)client_data);
-}
-
-static Tcl_Obj *
-payload_path(Tcl_Obj *root, const char *first, const char *second)
-{
-    Tcl_Obj *parts[2];
-    Tcl_Size count = second == NULL ? 1 : 2;
-
-    parts[0] = Tcl_NewStringObj(first, -1);
-    Tcl_IncrRefCount(parts[0]);
-    if (second != NULL) {
-        parts[1] = Tcl_NewStringObj(second, -1);
-        Tcl_IncrRefCount(parts[1]);
-    }
-    Tcl_Obj *path = Tcl_FSJoinToPath(root, count, parts);
-    if (path != NULL) {
-        Tcl_IncrRefCount(path);
-    }
-    Tcl_DecrRefCount(parts[0]);
-    if (second != NULL) {
-        Tcl_DecrRefCount(parts[1]);
-    }
-    return path;
-}
-
-static int
-find_payload_root(Tcl_Interp *interp, Tcl_Obj **root_out)
-{
-    *root_out = NULL;
-    if (TclZipfs_Mount(interp, NULL, NULL, NULL) != TCL_OK) {
-        return Machteld_EntryError(interp, "payload",
-            "cannot query the embedded runtime payload");
-    }
-
-    Tcl_Obj *mounts = Tcl_DuplicateObj(Tcl_GetObjResult(interp));
-    Tcl_IncrRefCount(mounts);
-    Tcl_Size mountc;
-    Tcl_Obj **mountv;
-    if (Tcl_ListObjGetElements(interp, mounts, &mountc, &mountv) != TCL_OK ||
-            (mountc % 2) != 0) {
-        Tcl_DecrRefCount(mounts);
-        return Machteld_EntryError(interp, "payload",
-            "embedded runtime mount state is invalid");
-    }
-
-    const char *executable_name = Tcl_GetNameOfExecutable();
-    if (executable_name == NULL || executable_name[0] == '\0') {
-        Tcl_DecrRefCount(mounts);
-        return Machteld_EntryError(interp, "state",
-            "host executable path is unavailable");
-    }
-    Tcl_Obj *executable = Tcl_NewStringObj(executable_name, -1);
-    Tcl_IncrRefCount(executable);
-
-    for (Tcl_Size i = 0; i < mountc; i += 2) {
-        Tcl_Size partc;
-        Tcl_Obj *parts = Tcl_FSSplitPath(mountv[i], &partc);
-        if (parts == NULL) {
-            Tcl_DecrRefCount(executable);
-            Tcl_DecrRefCount(mounts);
-            return Machteld_EntryError(interp, "payload",
-                "embedded runtime mount path is invalid");
-        }
-        Tcl_IncrRefCount(parts);
-        Tcl_Obj **partv;
-        Tcl_Size listed;
-        int split_ok = Tcl_ListObjGetElements(interp, parts, &listed, &partv);
-        int is_app = split_ok == TCL_OK && listed == partc && partc == 2 &&
-                     strcmp(Tcl_GetString(partv[1]), "app") == 0;
-        Tcl_DecrRefCount(parts);
-        if (split_ok != TCL_OK) {
-            Tcl_DecrRefCount(executable);
-            Tcl_DecrRefCount(mounts);
-            return Machteld_EntryError(interp, "payload",
-                "embedded runtime mount path is invalid");
-        }
-        int expected_source = Machteld_IsWrappedHost() ?
-            strcmp(Tcl_GetString(mountv[i + 1]), MACHTELD_SNAPSHOT_PATH) == 0 :
-            Tcl_FSEqualPaths(mountv[i + 1], executable);
-        if (!is_app || !expected_source) {
-            continue;
-        }
-        if (*root_out != NULL) {
-            Tcl_DecrRefCount(*root_out);
-            *root_out = NULL;
-            Tcl_DecrRefCount(executable);
-            Tcl_DecrRefCount(mounts);
-            return Machteld_EntryError(interp, "payload",
-                "embedded runtime payload mount is ambiguous");
-        }
-        *root_out = Tcl_DuplicateObj(mountv[i]);
-        Tcl_IncrRefCount(*root_out);
-    }
-
-    Tcl_DecrRefCount(executable);
-    Tcl_DecrRefCount(mounts);
-    if (*root_out == NULL) {
-        return Machteld_EntryError(interp, "payload",
-            "the executable has no trusted embedded runtime payload");
-    }
-    return TCL_OK;
-}
+/* Tcl evaluates this before init.tcl in every interpreter it initializes,
+ * also in those of `interp create`. Left alone, Tcl takes its script library
+ * from TCL_LIBRARY and Tk's from TK_LIBRARY, and searches for packages in
+ * TCLLIBPATH, in the module path variables and in ../lib beside the
+ * executable. Another user can often write there, and what is found runs as
+ * part of the program. Everything that ships is in the executable, and a
+ * program that needs more adds the folder itself.
+ *
+ * Tcl calls a tclInit command that exists instead of searching for init.tcl
+ * on its own. It also announces its two Windows packages there, so this one
+ * does the same. auto_path is set before init.tcl runs, because that keeps
+ * TCLLIBPATH out, and again afterwards, because init.tcl adds ../lib.
+ *
+ * tm.tcl is loaded when a module is first looked for, and once more after
+ * auto_reset. Each time it asks where the executable is and which variables
+ * are set. A command in its own namespace answers, so that ../lib is the
+ * embedded one and no variable exists. */
+static const char embedded_libraries[] =
+    "proc tclInit {} {\n"
+    "    rename tclInit {}\n"
+    "    global tcl_library tk_library auto_path\n"
+    "    set tcl_library " MACHTELD_PAYLOAD "/tcl_library\n"
+    "    set tk_library " MACHTELD_PAYLOAD "/tk_library\n"
+    "    set auto_path {}\n"
+    "    uplevel #0 {source $tcl_library/init.tcl}\n"
+    "    set auto_path [list $tcl_library " MACHTELD_PAYLOAD "]\n"
+    "    package ifneeded registry 1.3.7 {load {} Registry}\n"
+    "    package ifneeded dde 1.4.6 {load {} Dde}\n"
+    "    namespace eval ::tcl::tm {}\n"
+    "    proc ::tcl::tm::info {question args} {\n"
+    "        switch -- $question {\n"
+    "            nameofexecutable {return " MACHTELD_PAYLOAD "/bin/machteld.exe}\n"
+    "            exists {if {[string match env(* [lindex $args 0]]} {return 0}}\n"
+    "        }\n"
+    "        tailcall ::info $question {*}$args\n"
+    "    }\n"
+    "}\n";
 
 static int
-require_payload_file(Tcl_Interp *interp, Tcl_Obj *root, const char *directory,
-                     const char *name, const char *message)
+require_payload_file(Tcl_Interp *interp, const char *name, const char *message)
 {
-    Tcl_Obj *path = payload_path(root, directory, name);
     Tcl_StatBuf info;
-    int exists = path != NULL && Tcl_FSStat(path, &info) == 0 &&
-                 S_ISREG(info.st_mode);
-    if (path != NULL) {
-        Tcl_DecrRefCount(path);
-    }
-    if (!exists) {
-        return Machteld_EntryError(interp, "payload", message);
-    }
-    return TCL_OK;
+    Tcl_Obj *path = Tcl_NewStringObj(name, -1);
+    Tcl_IncrRefCount(path);
+    int exists = Tcl_FSStat(path, &info) == 0 && S_ISREG(info.st_mode);
+    Tcl_DecrRefCount(path);
+    return exists ? TCL_OK : Machteld_EntryError(interp, "payload", message);
 }
 
-/* Private accessor for services that must stay anchored to the executable's
- * identity-checked mount.  In particular, documentation must never select an
- * ambient zipfs mount merely because it happens to contain /reference. */
+/* Private accessor for services that read the runtime's own files. In
+ * particular, documentation must never select an ambient zipfs mount merely
+ * because it happens to contain /reference. */
 static int
 PayloadRootCmd(void *client_data, Tcl_Interp *interp, int objc,
                Tcl_Obj *const objv[])
@@ -184,72 +110,36 @@ PayloadRootCmd(void *client_data, Tcl_Interp *interp, int objc,
         return Machteld_EntryError(interp, "badvalue",
             "wrong # args: should be \"::machteld::PayloadRoot\"");
     }
-    Tcl_Obj *root = Tcl_GetAssocData(interp, MACHTELD_PAYLOAD_ASSOC, NULL);
-    if (root == NULL) {
-        return Machteld_EntryError(interp, "state",
-            "embedded runtime payload root is unavailable");
-    }
-    Tcl_SetObjResult(interp, root);
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(MACHTELD_PAYLOAD, -1));
     return TCL_OK;
 }
 
 int
 Machteld_PreInit(Tcl_Interp *interp)
 {
-    if (Tcl_GetAssocData(interp, MACHTELD_PAYLOAD_ASSOC, NULL) != NULL) {
-        return Machteld_EntryError(interp, "state",
-            "runtime pre-initialization was attempted more than once");
-    }
-
-    Tcl_Obj *root;
-    if (find_payload_root(interp, &root) != TCL_OK) {
-        return TCL_ERROR;
-    }
-    if (require_payload_file(interp, root, "tcl_library", "init.tcl",
+    if (require_payload_file(interp, MACHTELD_PAYLOAD "/tcl_library/init.tcl",
             "embedded Tcl library is missing or corrupt") != TCL_OK ||
-            require_payload_file(interp, root, "tk_library", "tk.tcl",
+            require_payload_file(interp, MACHTELD_PAYLOAD "/tk_library/tk.tcl",
             "embedded Tk library is missing or corrupt") != TCL_OK ||
-            require_payload_file(interp, root, "machteld.tcl", NULL,
+            require_payload_file(interp, MACHTELD_PAYLOAD "/machteld.tcl",
             "embedded machteld prelude is missing or corrupt") != TCL_OK) {
-        Tcl_DecrRefCount(root);
         return TCL_ERROR;
     }
+    (void)Tcl_SetPreInitScript(embedded_libraries);
 
-    Tcl_Obj *tcl_library = payload_path(root, "tcl_library", NULL);
-    Tcl_Obj *tk_library = payload_path(root, "tk_library", NULL);
-    if (tcl_library == NULL || tk_library == NULL ||
-            Tcl_SetVar2Ex(interp, "tcl_library", NULL, tcl_library,
-                          TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) == NULL ||
-            Tcl_SetVar2Ex(interp, "tk_library", NULL, tk_library,
-                          TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG) == NULL) {
-        if (tcl_library != NULL) {
-            Tcl_DecrRefCount(tcl_library);
-        }
-        if (tk_library != NULL) {
-            Tcl_DecrRefCount(tk_library);
-        }
-        Tcl_DecrRefCount(root);
-        return Machteld_EntryError(interp, "state",
-            "cannot pin embedded Tcl/Tk library paths");
-    }
-    Tcl_DecrRefCount(tcl_library);
-    Tcl_DecrRefCount(tk_library);
-
-    Tcl_SetAssocData(interp, MACHTELD_PAYLOAD_ASSOC, payload_root_delete, root);
-    Tcl_ResetResult(interp);
-    return TCL_OK;
+    /* Tcl has appended the encoding folders beside TCL_LIBRARY and beside the
+     * executable. This list is the process's, not the interpreter's. */
+    Tcl_Obj *encodings = Tcl_NewStringObj(MACHTELD_PAYLOAD "/tcl_library/encoding", -1);
+    Tcl_Obj *search = Tcl_NewListObj(1, &encodings);
+    Tcl_IncrRefCount(search);
+    int status = Tcl_SetEncodingSearchPath(search);
+    Tcl_DecrRefCount(search);
+    return status;
 }
 
 int
 Machteld_RegisterLibs(Tcl_Interp *interp)
 {
-    Tcl_Obj *payload_root = Tcl_GetAssocData(interp, MACHTELD_PAYLOAD_ASSOC,
-                                             NULL);
-    if (payload_root == NULL) {
-        return Machteld_EntryError(interp, "state",
-            "runtime payload was not pinned before initialization");
-    }
-
     if (Tcl_CreateObjCommand(interp, "::machteld::PayloadRoot",
             PayloadRootCmd, NULL, NULL) == NULL) {
         return Machteld_EntryError(interp, "state",
@@ -258,7 +148,10 @@ Machteld_RegisterLibs(Tcl_Interp *interp)
 
     if (Machteldresource_Init(interp) != TCL_OK ||
             Tcl_CreateObjCommand(interp, "::machteld::WrapTemplate",
-                Machteld_WrapTemplate, payload_root, NULL) == NULL) return TCL_ERROR;
+                Machteld_WrapTemplate, NULL, NULL) == NULL) return TCL_ERROR;
+    /* Every interpreter's tclInit announces these two. */
+    Tcl_StaticLibrary(NULL, "Registry", Registry_Init, NULL);
+    Tcl_StaticLibrary(NULL, "Dde", Dde_Init, Dde_SafeInit);
     Tcl_StaticLibrary(NULL, "Machteldfiles", Machteldfiles_Init, NULL);
     Tcl_StaticLibrary(NULL, "Machteldnetwork", Machteldnetwork_Init, NULL);
     if (Tcl_EvalEx(interp, "package ifneeded machteld::network 1.0 {load {} Machteldnetwork}",
@@ -377,11 +270,8 @@ Machteld_RegisterLibs(Tcl_Interp *interp)
         return Machteld_EntryError(interp, "state",
             "cannot record the linked Tk version");
     }
-    Tcl_Obj *prelude = payload_path(payload_root, "machteld.tcl", NULL);
-    if (prelude == NULL) {
-        return Machteld_EntryError(interp, "payload",
-            "cannot resolve the embedded machteld prelude");
-    }
+    Tcl_Obj *prelude = Tcl_NewStringObj(MACHTELD_PAYLOAD "/machteld.tcl", -1);
+    Tcl_IncrRefCount(prelude);
     if (Tcl_FSEvalFileEx(interp, prelude, "utf-8") != TCL_OK) {
         Tcl_Obj *detail = Tcl_DuplicateObj(Tcl_GetObjResult(interp));
         Tcl_IncrRefCount(detail);
@@ -399,5 +289,5 @@ Machteld_RegisterLibs(Tcl_Interp *interp)
             "cannot retain the embedded machteld prelude path");
     }
     Tcl_DecrRefCount(prelude);
-    return Machteld_EntryGate(interp, payload_root);
+    return Machteld_EntryGate(interp);
 }

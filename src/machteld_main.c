@@ -1,5 +1,5 @@
 /* Windows console host for opted-in programs and the interactive REPL.
- * It requires a Unicode, static Tcl/Tk build so AppHook can self-mount zipfs. */
+ * It requires a Unicode, static Tcl/Tk build. */
 #undef USE_TCL_STUBS
 #include "tk.h"
 #define WIN32_LEAN_AND_MEAN
@@ -7,7 +7,6 @@
 #undef WIN32_LEAN_AND_MEAN
 #include <locale.h>
 #include <tchar.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include "machteld.h"
 #include "wintext.h"
@@ -18,145 +17,133 @@ int _CRT_glob = 0; /* keep the mingw CRT from glob-expanding argv */
 
 static int Machteld_AppInit(Tcl_Interp *interp);
 
-/* Select a matching sibling of the actual process image. argv[0] and the
- * working directory are caller-controlled and cannot identify the host. */
 #ifndef MACHTELD_WRAPPED_APP
+/* Tcl_Main takes the first word for the program when it has no dash, and
+ * leaves the words after it in ::argv. This takes the place of a word that
+ * the host has understood itself. */
+static TCHAR understood[] = _T("machteld");
+
+/* Select a matching sibling of the actual process image. argv[0] and the
+ * working directory are caller-controlled and cannot identify the host.
+ * Returns whether there is one. */
 static int
 select_companion(void)
 {
     WCHAR image[32768];
     DWORD length = GetModuleFileNameW(NULL, image, (DWORD)(sizeof(image) / sizeof(*image)));
     if (!length || length >= sizeof(image) / sizeof(*image)) {
-        fputs("cannot resolve the Windows host image path\n", stderr);
-        return TCL_ERROR;
+        Machteld_Refuse(1, L"cannot resolve the Windows host image path");
     }
     WCHAR *base = wcsrchr(image, L'\\');
     base = base ? base + 1 : image;
     WCHAR *extension = wcsrchr(base, L'.');
     if (!extension || extension == base || _wcsicmp(extension, L".exe") != 0 ||
-            _wcsicmp(base, L"machteld.exe") == 0) return TCL_OK;
+            _wcsicmp(base, L"machteld.exe") == 0) return 0;
     wcscpy(extension, L".tcl");
     DWORD attributes = GetFileAttributesW(image);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return TCL_OK;
-        fprintf(stderr, "cannot inspect the companion script (Windows error %lu)\n", error);
-        return TCL_ERROR;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return 0;
+        Machteld_Refuse(1, L"cannot inspect the companion script %ls (Windows error %lu)", image, error);
     }
-    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return TCL_OK;
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
     char *path = mt_wide_to_utf8(image, -1);
     if (!path) {
-        fputs("cannot represent the companion script path in Tcl\n", stderr);
-        return TCL_ERROR;
+        Machteld_Refuse(1, L"cannot represent the companion script path %ls in Tcl", image);
     }
     for (char *p = path; *p; ++p) if (*p == '\\') *p = '/';
     Tcl_SetStartupScript(Tcl_NewStringObj(path, -1), "utf-8");
     free(path);
     Machteld_SetHostMode(MACHTELD_HOST_COMPANION);
-    return TCL_OK;
+    return 1;
+}
+
+/* The first word is a verb, with or without two dashes, or it names a program.
+ * A file with a verb's name does not change that: ./pack names the file. */
+static void
+select_verb(int argc, TCHAR **argv)
+{
+    static const struct {
+        const WCHAR *word;
+        const char *command;
+    } verbs[] = {
+        {L"check", "::machteld::CheckHost"},
+        {L"docs", "::machteld::DocsHost"},
+        {L"help", "::machteld::help"},
+        {L"manifest", "::machteld::ManifestHost"},
+        {L"pack", "::machteld::PackArchive"},
+        {L"version", "::machteld::VersionHost"},
+        {L"wrap", "::machteld::wrap"}
+    };
+    DWORD mode;
+    const WCHAR *given = argc >= 2 ? argv[1] : L"";
+    if (argc < 2 && GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode)) return;
+    if (*given == L'\0' || wcscmp(given, L"-") == 0) {
+        Machteld_Refuse(MACHTELD_EXIT_USAGE, L"no program to run: name a program file."
+            L" Programs are not read from standard input, and the prompt needs a console.");
+    }
+    const WCHAR *word = wcsncmp(given, L"--", 2) == 0 ? given + 2 : given;
+    if (wcscmp(given, L"-h") == 0 || wcscmp(given, L"-?") == 0 || wcscmp(given, L"/?") == 0) word = L"help";
+    if (wcscmp(word, L"project") == 0) {
+        Machteld_Refuse(MACHTELD_EXIT_USAGE, L"%ls: the X language left Machteld with version 31;"
+            L" 0.51 is the last version with it", given);
+    }
+    size_t i = 0, count = sizeof(verbs) / sizeof(*verbs);
+    while (i < count && wcscmp(word, verbs[i].word) != 0) i++;
+    if (i == count) {
+        if (*given != L'-') return;
+        Machteld_Refuse(MACHTELD_EXIT_USAGE,
+            L"unknown option \"%ls\"; machteld.exe --help shows what there is", given);
+    }
+    Machteld_SetHostVerb(verbs[i].command);
+    argv[1] = understood;
 }
 #endif
 
 /*
- * _tmain -- console entry (wmain under -municode). Normalize argv[0], let
- * TclZipfs_AppHook self-mount the zip appended to this executable, then hand off to
- * Tcl_Main. argv[1..] reach the interpreter as $argv.
+ * _tmain -- console entry (wmain under -municode). Mount the zip appended to
+ * this executable, select what to run, then hand off to Tcl_Main. argv[1..]
+ * reach the interpreter as $argv.
  */
 int
 _tmain(
     int argc,
     TCHAR *argv[])
 {
-    TCHAR *p;
-
     setlocale(LC_ALL, "C");
-
-#ifdef MACHTELD_WRAPPED_APP
-    WCHAR image[32768];
-    DWORD length = GetModuleFileNameW(NULL, image, (DWORD)(sizeof(image) / sizeof(*image)));
-    if (!length || length >= sizeof(image) / sizeof(*image) ||
-            Machteld_PinWrappedImage(image) != TCL_OK) {
-        fprintf(stderr, "cannot pin wrapped executable (Windows error %lu)\n", GetLastError());
-        return 1;
-    }
-    argv[0] = image;
-#else
-    if (argc >= 2 && _tcscmp(argv[1], _T("--machteld-wrapped-generation")) == 0) {
-        fputs("wrapped application generation requires its original executable\n", stderr);
-        return 1;
-    }
-#endif
-    for (p = argv[0]; *p != '\0'; p++) {
+    Machteld_ContainFaults();
+    for (TCHAR *p = argv[0]; *p != '\0'; p++) {
         if (*p == '\\') {
             *p = '/';
         }
     }
 
 #ifdef MACHTELD_WRAPPED_APP
-    /* Mount only our own image. An application argument is never a Tcl
-     * startup selector, even if this executable is missing its payload. */
-    Tcl_FindExecutable(NULL);
-    if (Machteld_MountWrappedImage() != TCL_OK) {
-        fputs("cannot mount the pinned wrapped executable\n", stderr);
-        return 1;
-    }
-    int mount_argc = 1;
-    TCHAR *mount_words[] = {argv[0], NULL};
-    TCHAR **mount_argv = mount_words;
-    TclZipfs_AppHook(&mount_argc, &mount_argv);
+    /* An application argument is never a Tcl startup selector. */
     Tcl_SetStartupScript(Tcl_NewStringObj("machteld-wrapped-entry", -1), "utf-8");
     Machteld_SetHostMode(MACHTELD_HOST_WRAPPED);
+    int wrapped = 1;
 #else
-#if defined(UNICODE)
-    TclZipfs_AppHook(&argc, &argv);
-#endif
-
-    /* Application arguments follow the selected program on the command line. */
-    Tcl_Obj *startup = Tcl_GetStartupScript(NULL);
     /* A previously captured archive worker must still verify its supplied
      * generation, even if a sibling script was installed in the meantime. */
-    if (!startup && !(argc >= 2 && _tcscmp(argv[1], _T("--machteld-generation")) == 0)) {
-        if (select_companion() != TCL_OK) return 1;
-        startup = Tcl_GetStartupScript(NULL);
-    }
-    if (startup == NULL && argc >= 2 &&
-            _tcscmp(argv[1], _T("--docs")) == 0) {
-        /* Tcl_Main needs a startup-shaped word in order to preserve the
-         * remaining words as $argv until AppInit dispatches the host route.
-         * The replacement is shorter than the writable CRT argument buffer. */
-        _tcscpy(argv[1], _T("docs"));
-        Machteld_SetHostMode(MACHTELD_HOST_DOCS);
-    } else if (startup == NULL && argc >= 2 &&
-            _tcscmp(argv[1], _T("--check")) == 0) {
-        _tcscpy(argv[1], _T("check"));
-        Machteld_SetHostMode(MACHTELD_HOST_CHECK);
-    } else if (startup == NULL && argc >= 2 &&
-            _tcscmp(argv[1], _T("--manifest")) == 0) {
-        _tcscpy(argv[1], _T("manifest"));
-        Machteld_SetHostMode(MACHTELD_HOST_MANIFEST);
-    } else if (startup == NULL && argc >= 2 &&
-            _tcscmp(argv[1], _T("--machteld-generation")) == 0) {
-        _tcscpy(argv[1], _T("generation"));
+    if (argc >= 2 && _tcscmp(argv[1], _T("--machteld-generation")) == 0) {
         Machteld_SetHostMode(MACHTELD_HOST_GENERATION);
-    } else if (startup == NULL && argc == 2 &&
-            _tcscmp(argv[1], _T("--help")) == 0) {
-        Machteld_SetHostMode(MACHTELD_HOST_HELP);
-        argc = 1;
-    } else if (startup == NULL && argc >= 2 &&
-            _tcscmp(argv[1], _T("--version")) == 0) {
-        _tcscpy(argv[1], _T("version"));
-        Machteld_SetHostMode(MACHTELD_HOST_VERSION);
-    } else if (startup == NULL && argc >= 2 &&
-            _tcscmp(argv[1], _T("-encoding")) == 0) {
-        Machteld_SetHostMode(MACHTELD_HOST_ENCODING);
-    } else if (startup == NULL && argc >= 2 &&
-            _tcscmp(argv[1], _T("-")) == 0) {
-        Machteld_SetHostMode(MACHTELD_HOST_STDIN);
+        argv[1] = understood;
+    } else if (!select_companion()) {
+        select_verb(argc, argv);
     }
+    int wrapped = 0;
 #endif
+    Tcl_FindExecutable(NULL);
+    if (Machteld_MountImage(wrapped) != TCL_OK) {
+        Machteld_Refuse(1, L"the executable cannot be read or has lost its embedded runtime payload");
+    }
+    /* The mount is there; this finds the script library and encodings in it. */
+    TclZipfs_AppHook(&argc, &argv);
 
-    Tcl_Main(argc, argv, Machteld_AppInit);
-    return 0; /* Tcl_Main does not return; silences a warning. */
+    /* Not Tcl_Main: that macro puts Tcl's own panic procedure in place. */
+    Tcl_MainEx(argc, argv, Machteld_AppInit, Tcl_CreateInterp());
+    return 0; /* Tcl_MainEx does not return; silences a warning. */
 }
 
 /*
@@ -168,6 +155,7 @@ static int
 Machteld_AppInit(
     Tcl_Interp *interp)
 {
+    Machteld_WatchStack(interp);
     if (Machteld_PreInit(interp) != TCL_OK) {
         Machteld_Fatal(interp);
     }

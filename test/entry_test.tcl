@@ -3,8 +3,8 @@ package require machteld 0.21
 # test/entry_test.tcl -- the host's front door: the literal opt-in gate, argv
 # and exit status, startup-file quirks (BOM, CRLF, Ctrl-Z, top-level return),
 # no lock on the startup file, pinned embedded libraries, refused stdin
-# programs, the host modes (--help, --version, --docs) and their precedence
-# over same-name files, a hard host kill taking its supervised tree with it,
+# programs, the host's verbs, which no file replaces, the exit code of every
+# wrong command line, a hard host kill taking its supervised tree with it,
 # and a host started below a folder whose parent cannot be listed.
 #
 #     machteld.exe test/entry_test.tcl RUNTIME ?--fixture EXE?
@@ -327,14 +327,6 @@ proc ::et::entryTests {versionRe version} {
             [dict get $result text]
     }
 
-    # The retired engine switch has no direct-host dispatch. With no selected
-    # startup script, the ordinary host path fails closed on redirected stdin,
-    # here an empty pipe.
-    set result [host -dir $work -stdin "" --machteld-engine]
-    check "--machteld-engine has no direct-host dispatch" \
-        [expr {[dict get $result exit] == 1 && [string match {*redirected stdin is not accepted*} [dict get $result text]]}] \
-        [dict get $result text]
-
     set exitProgram [file join $work exit-seven.tcl]
     writeText $exitProgram "package require machteld\nexit 7\n"
     set result [host $exitProgram]
@@ -424,14 +416,16 @@ after 0 entry_post_start
     check "post-start callbacks see an empty info script context" \
         [expr {[dict get $result exit] == 0 && [file isfile $marker] && [file size $marker] == 0}] [dict get $result text]
 
-    writeText [file join $work pack] "package require machteld\nputs ENTRY-LITERAL-PACK\n"
-    set result [host -dir $work pack]
-    check "an existing startup file literally named pack wins over host convenience dispatch" \
-        [expr {[dict get $result exit] == 0 && [string match *ENTRY-LITERAL-PACK* [dict get $result text]]}] [dict get $result text]
+    set absent [file join $work does-not-exist.tcl]
+    set result [host $absent]
+    check "a missing program is named and ends with status one" [expr {[dict get $result exit] == 1 &&
+        [string trimright [dict get $result text] "\r\n"] eq "cannot start \"$absent\": the startup program does not exist"}] \
+        [dict get $result text]
 
-    set result [host [file join $work does-not-exist.tcl]]
-    check "direct invocation reports a missing startup with status one" \
-        [expr {[dict get $result exit] == 1 && [string length [dict get $result text]] > 0}] [dict get $result text]
+    set result [host $work]
+    check "a folder is not a program, and the message says so" [expr {[dict get $result exit] == 1 &&
+        [string trimright [dict get $result text] "\r\n"] eq "cannot start \"$work\": it is a folder; name the program file in it"}] \
+        [dict get $result text]
 
     set missing [file join $work missing-opt-in.tcl]
     writeText $missing "puts SHOULD-NOT-RUN\n"
@@ -452,7 +446,7 @@ after 0 entry_post_start
     writeText $encodingProgram "package require machteld\nset f \[open [tclPath $encodingMarker] w\]\nputs \$f ran\nclose \$f\n"
     set result [host -encoding utf-8 $encodingProgram]
     check "direct invocation rejects Tcl_Main -encoding before entry eval" \
-        [expr {[dict get $result exit] == 1 && ![file exists $encodingMarker]}] [dict get $result text]
+        [expr {[dict get $result exit] == 2 && ![file exists $encodingMarker]}] [dict get $result text]
 
     set hostileTcl [file join $work hostile-tcl]
     set hostileTk [file join $work hostile-tk]
@@ -470,13 +464,93 @@ after 0 entry_post_start
         [expr {[dict get $result exit] == 0 && [string match *TK-LIB://zipfs:/app/tk_library* [dict get $result out]] &&
                ![file exists $tkPoison]}] [dict get $result text]
 
-    set result [host -stdin "puts SHOULD-NOT-RUN\n" -]
-    check "stdin programs are refused with status one" [expr {[dict get $result exit] == 1}] [dict get $result text]
-
     set stdinMarker [file join $work stdin-ran.txt]
-    set result [host -stdin "set f \[open [tclPath $stdinMarker] w\]\nputs \$f ran\nclose \$f\n"]
-    check "redirected stdin without a startup file exits without eval" \
-        [expr {[dict get $result exit] == 1 && ![file exists $stdinMarker]}] [dict get $result text]
+    set stdinProgram "package require machteld\nclose \[open [tclPath $stdinMarker] w\]\n"
+    foreach arguments {{} {{}} -} {
+        set result [host -stdin $stdinProgram {*}$arguments]
+        check "a program on standard input is refused and never evaluated (arguments {$arguments})" \
+            [expr {[dict get $result exit] == 2 && ![file exists $stdinMarker]}] [dict get $result text]
+    }
+}
+
+# The first word is a verb or a program. What is neither ends with exit code 2
+# and one line that names it; nothing starts a prompt by mistake. `run` gives
+# the host the null device for its input, which Tcl takes for a terminal.
+proc ::et::commandLineTests {version} {
+    variable work
+    set folder [file join $work {command lines}]
+    file mkdir $folder
+    writeText [file join $folder app.tcl] "package require machteld\nputs APP:\$argv\n"
+    foreach {arguments message} {
+        --bogus {unknown option "--bogus"}
+        -x {unknown option "-x"}
+        {--chek app.tcl} {unknown option "--chek"}
+        {--bogus app.tcl} {unknown option "--bogus"}
+        {-encoding utf-8 app.tcl} {unknown option "-encoding"}
+        -version {unknown option "-version"}
+        --Version {unknown option "--Version"}
+        --version=1 {unknown option "--version=1"}
+        {-- app.tcl} {unknown option "--"}
+        --machteld-engine {unknown option "--machteld-engine"}
+        {--machteld-wrapped-generation x} {unknown option "--machteld-wrapped-generation"}
+        {--machteld-generation x} {cannot start "machteld": invalid application generation arguments}
+        {} {no program to run}
+        - {no program to run}
+        {{}} {no program to run}
+        {pack --bogus} {pack: unknown option "--bogus"}
+        {pack app.tcl --bogus -o app.machteld} {pack: unknown option "--bogus"}
+        {pack app.tcl extra -o app.machteld} {pack: unexpected argument "extra"}
+        {pack app.tcl} {usage: pack }
+        {wrap app.tcl -o app.exe --bogus} {wrap: unknown option "--bogus"}
+        wrap {usage: wrap }
+        {check --bogus app.tcl} {check: unknown option "--bogus"}
+        check {usage: check }
+        {manifest --bogus} {manifest: unknown option "--bogus"}
+        {manifest nonsense} {usage: manifest }
+        {docs --bogus} {docs: unknown subcommand "--bogus"}
+        {docs search canvas --bogus 1} {docs: unknown option "--bogus"}
+        {version extra} {version: unexpected argument "extra"}
+        {project check} {project: the X language left Machteld with version 31; 0.51 is the last version with it}
+        {--project build} {--project: the X language left Machteld with version 31; 0.51 is the last version with it}
+    } {
+        set result [host -dir $folder {*}$arguments]
+        set line [string trimright [dict get $result err] "\r\n"]
+        check "a wrong command line ends with 2 and one line that tells why: {$arguments}" [expr {
+            [dict get $result exit] == 2 && [dict get $result out] eq "" &&
+            [string first $message $line] == 0 && [string first \n $line] < 0}] [dict get $result text]
+    }
+    check "a wrong command line leaves nothing behind" [expr {[glob -tails -directory $folder *] eq "app.tcl"}]
+
+    set help [host -dir $folder --help]
+    foreach word {-h -? /? help} {
+        set result [host -dir $folder $word]
+        check "$word shows the help" [expr {[dict get $result exit] == 0 && [dict get $result out] eq [dict get $help out] &&
+            [string first "Machteld $version" [dict get $result out]] >= 0}] [dict get $result text]
+    }
+
+    # A verb is the verb, with and without its dashes, also beside a file of
+    # that name. The file is a program like any other: ./pack.
+    set verbs {check docs help manifest pack project version wrap}
+    foreach round {{} {beside a file of that name}} {
+        foreach {arguments expected} [list \
+                {check app.tcl} {*kind script*} {--check app.tcl} {*kind script*} \
+                {docs outline tcl/command/dict} {tcl/command/dict --*} {--docs outline tcl/command/dict} {tcl/command/dict --*} \
+                {help version} {*# version*} {manifest command version} {*command version*} \
+                version $version --version $version \
+                {pack app.tcl -o made.machteld} {*made.machteld} {--pack app.tcl -o made.machteld} {*made.machteld} \
+                {wrap app.tcl -o made.exe --plan} {*app/main.tcl*} {--wrap app.tcl -o made.exe --plan} {*app/main.tcl*}] {
+            set result [host -dir $folder {*}$arguments]
+            check "the verb of {$arguments} is the host's $round" [expr {[dict get $result exit] == 0 &&
+                [string match $expected [string trimright [dict get $result out] "\r\n"]]}] [dict get $result text]
+        }
+        check "project stays gone $round" [expr {[dict get [host -dir $folder project] exit] == 2}]
+        foreach verb $verbs {writeText [file join $folder $verb] "package require machteld\nputs FILE:$verb:\$argv\n"}
+    }
+    foreach verb $verbs {
+        set result [host -dir $folder ./$verb --version]
+        check "./$verb starts the file" [expr {[dict get $result exit] == 0 &&
+            [string trimright [dict get $result out] "\r\n"] eq "FILE:$verb:--version"}] [dict get $result text]
+    }
 }
 
 proc ::et::inspectionTests {version} {
@@ -528,7 +602,7 @@ proc ::et::inspectionTests {version} {
             [list --manifest package Tk --probe] unsupported [list --manifest --json] usage] {
         set result [host {*}$args --json]
         set decoded [decodeJson [dict get $result err]]
-        check "inspection diagnostic for $args" [expr {[dict get $result exit] == 1 &&
+        check "inspection diagnostic for $args" [expr {[dict get $result exit] == ($code eq "usage" ? 2 : 1) &&
             $decoded ne "" && ![dict get $decoded ok] && [dict get $decoded error code] eq $code}] [dict get $result text]
     }
     set manifest [decodeJson [dict get [host --manifest --json] out]]
@@ -594,8 +668,8 @@ proc ::et::hostModeTests {version versionRe} {
             [dict get $result err] eq {}}] [dict get $result text]
     foreach invalid {--api --product extra} {
         set result [host --version $invalid]
-        check "--version takes no $invalid" [expr {[dict get $result exit] == 1 && [dict get $result out] eq {} &&
-            [string trimright [dict get $result err] "\r\n"] eq {usage: machteld.exe --version}}] [dict get $result text]
+        check "--version takes no $invalid" [expr {[dict get $result exit] == 2 && [dict get $result out] eq {} &&
+            [string trimright [dict get $result err] "\r\n"] eq "version: unexpected argument \"$invalid\""}] [dict get $result text]
     }
 
     set status [host --docs status --json]
@@ -629,34 +703,12 @@ proc ::et::hostModeTests {version versionRe} {
                [string match *tcl/command/dict* [dict get $result out]] &&
                [regexp -nocase {synopsis} [dict get $result out]]}] [dict get $result text]
 
-    set shadow [file join $work route-directory-shadow]
-    file mkdir [file join $shadow docs] [file join $shadow pack]
-    set result [host -dir $shadow docs status --json]
-    set decoded [expr {[dict get $result exit] == 0 ? [decodeJson [dict get $result out]] : ""}]
-    check "a same-name directory does not hide the docs convenience route" \
-        [expr {[dict get $result exit] == 0 && [envelopeOk $decoded]}] [dict get $result text]
-
-    set result [host -dir $shadow pack]
-    check "a same-name directory does not hide the pack convenience route" \
-        [expr {[dict get $result exit] == 1 && [regexp -nocase {pack} [dict get $result text]] &&
-               ![regexp -nocase {regular file|startup program} [dict get $result text]]}] [dict get $result text]
-
     set result [host --docs get no-such-product/no-such-page --json]
     set decoded [decodeJson [dict get $result text]]
     check "docs host route fails closed for an unknown page" \
         [expr {[dict get $result exit] == 1 && $decoded ne "" && [dict exists $decoded ok] &&
                [dict get $decoded ok] == 0 && [regexp -nocase {not found|notfound} [dict get $result text]]}] \
         [dict get $result text]
-
-    writeText [file join $work docs] "package require machteld\nputs REAL-DOCS-PROGRAM\n"
-    set result [host -dir $work docs]
-    check "a real opted-in file named docs wins over the convenience route" \
-        [expr {[dict get $result exit] == 0 && [string match *REAL-DOCS-PROGRAM* [dict get $result out]]}] [dict get $result text]
-    set result [host -dir $work --docs status --json]
-    set decoded [expr {[dict get $result exit] == 0 ? [decodeJson [dict get $result out]] : ""}]
-    check "the reserved --docs route wins even beside a real file named docs" \
-        [expr {[dict get $result exit] == 0 && [envelopeOk $decoded] &&
-               ![string match *REAL-DOCS-PROGRAM* [dict get $result out]]}] [dict get $result text]
 }
 
 proc ::et::companionTests {} {
@@ -774,6 +826,7 @@ proc ::et::main {argv} {
     try {
         aclTests $versionRe
         entryTests $versionRe $version
+        commandLineTests $version
         companionTests
         if {$fixture ne ""} {
             crashTests $fixture

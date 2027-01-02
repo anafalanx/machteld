@@ -128,8 +128,9 @@ check {the integration group compiles its own fixtures and the process fixture} 
         {fixture sqlite_lock_fixture.c} {fixture cmdline_test.c} \
         {fixture desktop_runner.c} {fixture window_fixture.c} {fixture desktop_catalog.c} \
         {fixture cffi_dependency.c} {fixture cffi_fixture.c}]}]
-check {the packaging group compiles only the process fixture} \
-    [expr {[compiled [::gate::plan [settings {--group packaging}]]] eq {{fixture process_fixture.c}}}]
+check {the packaging group compiles only the process fixture and the one for starts} \
+    [expr {[compiled [::gate::plan [settings {--group packaging}]]] eq
+        {{fixture process_fixture.c} {fixture start_fixture.c}}}]
 check {the release packaging group verifies standalone wrapping as well as legacy compatibility} \
     [expr {"wrap_test.tcl" in [scripts [::gate::plan [settings {--group packaging}]]] &&
         "legacy_wrapper_test.tcl" in [scripts [::gate::plan [settings {--group packaging}]]]}]
