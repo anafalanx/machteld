@@ -310,6 +310,9 @@ foreach {label name search expected} [list \
 }
 check "a file that is no program is a failed launch" [expr {
     [found tools/plain -dir $here] eq {RUN launch}}]
+catch {run -dir $here -- tools/plain} message
+check "Windows' words for it have the name of the file in them" [expr {
+    [regexp {: Windows error 193, .*\mplain\M} $message] && [string first % $message] < 0}]
 check "a relative path is not looked up in Windows' own folders" [expr {
     [found WindowsPowerShell/v1.0/powershell.exe -dir $here] eq {RUN notfound}}]
 set missing [list PATH [file nativename $here]]
@@ -346,7 +349,7 @@ foreach {label script answer} {
         [dict get $options -errorcode] eq {MACHTELD RUN launch} && [string match "*Windows error 206*" $result]}]
 }
 check "a program with a long path runs" [expr {[dict get [run -- [file join $long tool.exe] exit 7] exit] == 7}]
-foreach folder [list [file join $WORK missing] [file join $long missing]] {
+foreach folder [list [file join $WORK missing] [file join $long missing] C:/[string repeat \u4e16 400]] {
     set failed [catch {run -dir $folder -- $FIXTURE ok x} message options]
     check "a missing folder of [string length $folder] characters is named in the error" [expr {
         $failed && [dict get $options -errorcode] eq {MACHTELD RUN launch} &&
@@ -400,6 +403,9 @@ foreach {label script code text} [list \
     "a value with NUL" {run -env [list name a\0b] -- x} {RUN badvalue} {the value of "name" in -env contains NUL} \
     "an argument with NUL" {child start -- cmd.exe a\0b} {CHILD badvalue} {word 2 of the command contains NUL} \
     "a folder with NUL" {detach -dir a\0b -- x} {DETACH badvalue} {the folder in -dir contains NUL} \
+    "a folder with half a character" {run -dir C:/\ud83d -- cmd.exe} {RUN badvalue} {the folder in -dir is not valid Unicode} \
+    "a program with half a character" {pty spawn -- \ud83d} {PTY badvalue} {word 1 of the command is not valid Unicode} \
+    "an argument with half a character" {child start -- cmd.exe \ud83d} {CHILD badvalue} {word 2 of the command is not valid Unicode} \
     "a duration without its unit" {run -timeout 5 -- x} {RUN badvalue} {bad -timeout "5": expected a duration*} \
     "a duration that is too long" {run -timeout 2000h -- x} {RUN badvalue} {*4294967294ms} \
     "a size that is none" {child start -mem much -- x} {CHILD badvalue} {bad -mem "much": expected a size*} \

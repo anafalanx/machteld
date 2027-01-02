@@ -225,9 +225,9 @@ typedef struct {
  * it and lets none leave, nothing is started.
  *
  * On success sets *pid and *proc (a process HANDLE the caller waits then closes)
- * and returns 0; on failure returns -1 and sets *err, which lasts until the next
- * failure. */
-int wj_launch(const wj_start *start, int *pid, void **proc, const char **err);
+ * and returns 0. On failure returns -1. Then *err is a static text that says why, or
+ * NULL when it was Windows that refused, with the number of its error in *code. */
+int wj_launch(const wj_start *start, int *pid, void **proc, const char **err, unsigned long *code);
 
 /* Close a process handle returned by wj_launch. */
 #define WJ_INFINITE 0xFFFFFFFFu
