@@ -199,6 +199,15 @@ check "the next coroutine with that name works for the body that calls it ([aliv
     [info exists ::started(ofNamesake)] && [alive_ones] eq {}}]
 close_ones
 
+# A coroutine can get another name while a scope in it is open.
+coroutine old_name suspended
+rename old_name new_name
+start_hanging ofMain
+new_name
+check "a scope knows its coroutine under another name ([alive_ones])" [expr {
+    [lsort [array names ::started]] eq {ofCoroutineAfter ofCoroutineBefore ofMain} && [alive_ones] eq {ofMain}}]
+close_ones
+
 # A timer resumes a coroutine, and the scope in it waits too. A handler there calls
 # the coroutine once more, which Tcl refuses, since it runs already.
 proc waiting {} {
