@@ -13,8 +13,11 @@ product, the Windows file and the Tcl package alike.
 
 1. **The build runtime: the signed 0.21 at `dist\0.21\machteld.exe`,** a copy
    of the 0.21 release's executable that git ignores (SHA-256
-   `1027eef12fdb5512fb28cebb539abfac798fa32f055ec62c82e48a56ca51f3f7`, signed
-   by Open Source Developer Vincent Vercauteren). The build tools and the
+   `4f8db743233945bc08cc78a1f8fad5a604e0879f1ad60b832db17380c2617544`, signed
+   by Open Source Developer Vincent Vercauteren). It was signed a second time on
+   2 January 2027, after two pages of the manual in it had been put right; the
+   program in it is the same. Older records name the checksum of the first file,
+   `1027eef1…`. The build tools and the
    driver tests are machteld programs whose first line requires 0.21. A change
    of this driver is a change of its own, made and tested apart from a release.
    Three interpreters share the work:

@@ -80,7 +80,7 @@ jobs:
           $dir = New-Item -ItemType Directory -Path dist/0.21 -Force
           $driver = Join-Path $dir.FullName 'machteld.exe'
           Invoke-WebRequest -Uri 'https://github.com/anafalanx/machteld/releases/download/v0.21/machteld.exe' -OutFile $driver
-          $expected = '1027eef12fdb5512fb28cebb539abfac798fa32f055ec62c82e48a56ca51f3f7'
+          $expected = '4f8db743233945bc08cc78a1f8fad5a604e0879f1ad60b832db17380c2617544'
           $actual = (Get-FileHash -LiteralPath $driver -Algorithm SHA256).Hash
           if ($actual -ne $expected) { throw "Build runtime SHA-256 mismatch: $actual" }
 
