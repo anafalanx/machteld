@@ -339,6 +339,15 @@ namespace eval ::sqltest {
             check "the preupdate hook gives old and new values in their own form" [expr {
                 $::sqltest::seen eq [list [list INSERT p 7 7 0 [list 7 none $bytes]] \
                     [list UPDATE p 7 7 0 [list 7 none $bytes 7 1.5 $bytes]] [list DELETE p 7 7 0 [list 7 1.5 $bytes]]]}]
+            db eval {INSERT INTO p VALUES(8,NULL,$bytes)}
+            set ::sqltest::seen {}
+            set channel [db incrblob p b 8]
+            puts -nonewline $channel x
+            close $channel
+            check "a write into a blob comes as DELETE, with the row as it was" [expr {
+                $::sqltest::seen eq [list [list DELETE p 8 8 0 [list 8 none $bytes]]] &&
+                [db eval {SELECT id, substr(b,1,1) FROM p}] eq {8 x}}]
+            db eval {DELETE FROM p}
             db preupdate hook {}
             # Whether a DELETE of all rows asks for this hook is decided when it is
             # compiled, and a connection keeps what it has compiled.
