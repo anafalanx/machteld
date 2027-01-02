@@ -1,12 +1,12 @@
 ---
 id: machteld/package/sqlite3
 type: package
-title: SQLite connections, inspection, typed queries, changesets and FTS5
-summary: Inspect statements, bind parameters and lists, read all rows at once or storage-class-tagged values, record and undo changes, and use every capability of the shared SQLite engine.
-commands: sqlite3, package require sqlite3, sqlite3 eval, sqlite3 eval -parameters, sqlite3 eval -typed, sqlite3 rows, sqlite3 rows -typed, sqlite3 inspect, sqlite3 readonly, sqlite3 changeset, sqlite3 preupdate, carray, FTS5, FTS4, rtree, geopoly, percentile, trigram, ::sqlite3
+title: SQLite connections, inspection, typed queries and FTS5
+summary: Inspect statements, bind parameters and lists, read all rows at once or storage-class-tagged values, and use every capability of the shared SQLite engine.
+commands: sqlite3, package require sqlite3, sqlite3 eval, sqlite3 eval -parameters, sqlite3 eval -typed, sqlite3 rows, sqlite3 rows -typed, sqlite3 inspect, sqlite3 readonly, sqlite3 preupdate, carray, FTS5, FTS4, rtree, geopoly, percentile, trigram, ::sqlite3
 ---
 
-# SQLite connections, inspection, typed queries, changesets and FTS5
+# SQLite connections, inspection, typed queries and FTS5
 
 ## Open a database
 
@@ -102,32 +102,6 @@ foreach row $found {lassign $row id name price}
 
 The whole result is in memory at once. For a result without a bound use a row script or pages with `LIMIT`.
 
-## Record, undo and apply changes
-
-A changeset is a value that says which rows were inserted, updated and deleted. It can be kept, sent to another copy of the database, applied there, or turned around to undo.
-
-| Command | Result |
-| --- | --- |
-| `db changeset record tables script` | Runs the script and returns the changeset of what this connection changed meanwhile in the named tables of `main`. Cascades and triggers count. An empty bytearray means that nothing changed. |
-| `db changeset invert changeset` | The changeset that takes these changes back. |
-| `db changeset apply ?-conflict abort\|omit\|replace? changeset` | Makes the changes in `main`, all of them or none, and returns the number of conflicts. |
-
-```tcl
-set step [db changeset record {item stock} {
-    db eval {UPDATE item SET price=price*1.1; DELETE FROM stock WHERE n=0}
-}]
-db changeset apply [db changeset invert $step]   ;# undo
-db changeset apply $step                         ;# redo
-```
-
-- `record` names ordinary tables. A name that is no table, a view or a virtual table raises `MACHTELD SQLITE table`. A table without a primary key is recorded by its rowid, and raises the same error when it has a column named `_rowid_`, which hides that. A row whose primary key holds NULL is passed over. When the script raises an error, that is the result, and its changes stay as the script left them.
-- A conflict is a change that does not find the row as it was, or that a constraint or a trigger refuses. With `abort`, the default, it raises `MACHTELD SQLITE conflict` and nothing is changed. `omit` leaves such changes out. `replace` lets them win where a row is in the way or has other values, leaves out those whose row is not there, and raises the error for what a constraint or a trigger refuses.
-- Some errors leave nothing changed under every policy. A trigger with `RAISE(ROLLBACK)`, a constraint with `ON CONFLICT ROLLBACK` and changes that would break foreign keys raise `MACHTELD SQLITE conflict`. A table that is missing or has other columns raises `MACHTELD SQLITE table`. Bytes that are no changeset, an interrupt and a commit that fails raise `MACHTELD SQLITE changeset`. As with any statement, a rollback or an interrupt can take the transaction around the command with it.
-- Triggers run while changes are applied. When rows exchange the values of a unique column, all changes are taken back and applied once more, and SQLite then deletes such a row and inserts it with its new values. What the triggers wrote the first time is taken back too, but a function of the application that they call runs again. When the changeset holds what the triggers did too, turn them off meanwhile with `db config enable_trigger 0`.
-- Recording uses the connection's preupdate hook, so a recording and `db preupdate hook` exclude each other.
-
-Applying a changeset writes to the database. Take one only from where you would take the rows.
-
 ## What the engine has
 
 | Capability | How SQL reaches it |
@@ -139,22 +113,35 @@ Applying a changeset writes to the database. Take one only from where you would 
 | Lists from Tcl | `carray`, with an array binding. |
 | JSON | `json_extract`, `json_each`, `jsonb` and the others. |
 | Similar names | `soundex`. |
-| Space and work | The tables `dbstat` (pages of each table and index) and `sqlite_stmt` (prepared statements and their counters), and the functions `bytecode(sql)`, `tables_used(sql)` and `sqlite_offset(column)`. Only SQL of the application reads these tables: a view, a trigger or a full-text index over one of them raises an error, since each can come with a file from someone else. |
+| Space | The table `dbstat` (pages of each table and index) and the function `sqlite_offset(column)`. Only SQL of the application reads `dbstat`. A view, a trigger or a full-text index in a database file raises an error when it does, since the file can come from someone else. |
 
 These are left off:
 
 | Left off | Why |
 | --- | --- |
 | Loadable extensions, `fts3_tokenizer`, `sqlite_dbpage` | SQL text could run code, hand over an address or overwrite raw pages. |
+| `sqlite_stmt`, `bytecode`, `tables_used` | They are there to find faults in SQLite, and give the text of the application's statements to SQL, also to SQL in a file from someone else. |
 | Shared cache and with it `unlock_notify`, the deprecated interfaces | SQLite advises against them. |
 | `STAT4` | After `ANALYZE` a statement's plan would depend on the values bound to it. |
 | Counters for each step of a statement, comments in `EXPLAIN` | They slow down every statement. |
 | Unknown functions in `EXPLAIN` | The plan of a misspelt function would pass for one. |
 | `DELETE ... LIMIT`, `WITHIN GROUP` | The amalgamation's parser is generated without them. Use a subquery with `LIMIT`, and `percentile_cont(value, 0.5)`. |
 | `generate_series`, `decimal`, ICU, the formatter of `db format` | They are not part of the amalgamation. A recursive query counts, and `db function` and `db collate` add what an application needs. |
-| Snapshots, resumable bulk updates, normalized SQL | Only C reaches them. |
+| Sessions and their changesets, snapshots, resumable bulk updates, normalized SQL | Only C reaches them. |
 
-SQLite advises to open a file from someone else with `-defensive 1` and then `db config trusted_schema 0`, so that views and triggers in the file cannot call the application's own functions. An FTS5 table in it can still name one of these for its `rank`. Write `ORDER BY bm25(table)` there, and not `ORDER BY rank`.
+## A file from someone else
+
+A database file brings more than rows. Its triggers run when you write to it, its views answer what they like, and both can run without end. Open such a file alone, read-only if you only read, and copy what you need through Tcl:
+
+```tcl
+sqlite3 found $path -readonly 1 -create 0 -defensive 1
+found config trusted_schema 0
+set rows [found rows {SELECT id, name FROM customer}]
+```
+
+- Never attach it to your own data, nor your data to it. What looks like a table of the file can then be the list of your tables and their sizes.
+- Add no function to this connection that writes, reads files or tells secrets. The file can call it, with arguments of its choice. `trusted_schema 0` and `-directonly` close it to the views and triggers of the file, but two ways stay open. `ORDER BY rank` on an FTS5 table calls the function whose name that table has stored, also within a view or a trigger. And a generated column, a CHECK or an index calls a function that was added after the first statement on the connection.
+- `db progress`, or a worker with a deadline, ends what does not end by itself.
 
 ## Connection operations
 
@@ -184,7 +171,7 @@ The connection calls Tcl synchronously. Use a fully qualified command prefix whe
 | `db commit_hook script` | None | Return integer 0 to allow the commit. A nonzero integer or Tcl error rolls the transaction back. |
 | `db rollback_hook script` | None | Notification after rollback. The hook has no veto. |
 | `db update_hook prefix` | `operation schema table rowid` for changes to rowid tables. The operation is `INSERT`, `UPDATE` or `DELETE`. | Notification only. SQLite omits some changes, including those to WITHOUT ROWID tables. |
-| `db preupdate hook prefix` | `operation schema table oldRowid newRowid` before each change to an ordinary table. In a WITHOUT ROWID table the rowids mean nothing. | Notification only. Inside the callback `db preupdate count` gives the number of columns, `db preupdate old n` and `db preupdate new n` the values of column `n` from 0 on, and `db preupdate depth` how deep in triggers the change lies. There is no old row for an `INSERT` and no new one for a `DELETE`. The callback must not use the connection otherwise. |
+| `db preupdate hook prefix` | `operation schema table oldRowid newRowid` before each change to an ordinary table. In a WITHOUT ROWID table the rowids mean nothing. A write through `db incrblob` comes as `DELETE`, though the row stays. | Notification only. Inside the callback `db preupdate count` gives the number of columns, `db preupdate old n` and `db preupdate new n` the values of column `n` from 0 on, and `db preupdate depth` how deep in triggers the change lies. There is no old row for an `INSERT` and no new one for a `DELETE`. The callback must not use the connection otherwise. |
 | `db wal_hook prefix` | `schema frameCount` after a write commits in WAL mode. The count is the number of frames in the WAL. | Return integer 0 for success. A SQLite error code can reach the caller after the transaction has committed. |
 | `db busy prefix` | `attempt`, starting at zero | Return 0 to retry the lock or a nonzero integer to give up. Installing `db timeout milliseconds` replaces this handler. |
 | `db progress n script` | None, about every `n` SQLite virtual-machine instructions | Return 0 to continue. A nonzero integer or Tcl error interrupts the query. |

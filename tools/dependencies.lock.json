@@ -280,10 +280,10 @@
       "id": "cffi-checks",
       "appliesTo": "cffi@2.0.3",
       "kind": "machteld",
-      "reason": "Correct checks that end the process. Tcl 9 leaves clientData NULL for object commands, so every declaration that named a structure failed an assertion. The alignment assertions do not hold for packed structures, nor the argument count of a variadic function with a result parameter, nor the end mark of an array that the function shortened, nor the array of pointers to dispose of when it is left out or has no elements. Refuse sizes beyond an int, arrays of types without a size and short binary values; take bytes only from text that is bytes; leave the list of tags of pointer castable as it is; stop at the end of a full character array and of the structure that was passed; read nothing where a function returned no address or left its output alone.",
+      "reason": "Correct checks that end the process. Tcl 9 leaves clientData NULL for object commands, so every declaration that named a structure failed an assertion. The alignment assertions do not hold for packed structures, nor the argument count of a variadic function with a result parameter, nor the end mark of an array that the function shortened, nor the array of pointers to dispose of when it is left out or has no elements. Refuse sizes beyond an int, arrays of types without a size and short binary values; take bytes only from text that is bytes; leave the list of tags of pointer castable as it is; stop at the end of a full character array and of the structure that was passed; read the count of its last array in full width; read nothing where a function returned no address or left its output alone.",
       "regression": "test/cffi_test.tcl",
       "file": "patches/cffi-2.0.3-checks.patch",
-      "sha256": "49733d9130b383794e7c1758ed82290d4539dcb5c9b6006d46eedb230823b8f7",
+      "sha256": "81edd8a8b22dc13b709498d699e3983b2a05ce70087fc8cac97170711961abd4",
       "targets": [
         {
           "target": "tclh-6afd30630d13404cfe5ea49de7018f2c30dd9e30/include/tclhEncodingImpl.c",
@@ -308,7 +308,7 @@
         {
           "target": "tcl-cffi-2.0.3/generic/tclCffiInt.h",
           "beforeSha256": "5a655deefbf5cbf51acb57d3058d1c676573cb6ce9c2af94a8c2920e11e358fa",
-          "afterSha256": "fc331644e40259991884849bc8db621e3f21f892ff57657c02d2f5ccf09efb9f"
+          "afterSha256": "ab57ce2f44d3aa1d4b2f48def0ca8c53afcceaa4979d86145b597e34e8bd04b3"
         },
         {
           "target": "tcl-cffi-2.0.3/generic/tclCffiInterface.c",
@@ -328,12 +328,12 @@
         {
           "target": "tcl-cffi-2.0.3/generic/tclCffiStruct.c",
           "beforeSha256": "0029aa410537a49709534929b95d4649a2531888068d96452d5451f3836f41bd",
-          "afterSha256": "e0f8c023cc6466479c2f215a7ab8a3fbf866719a0a0f196d90809b6928a03056"
+          "afterSha256": "5daf7ae0141f5c85e2c2086a51c9440b3a2eaa30e9f3a7e1e791dd86bc0f179d"
         },
         {
           "target": "tcl-cffi-2.0.3/generic/tclCffiTypes.c",
           "beforeSha256": "bcdee0f76d94dbe79497a95a0a835169adef524da66b5956932ea50bba980f2d",
-          "afterSha256": "4249041da42bda92994c141675b946a3afa45bdcf0f9c10cee0c7a39389b4d9d"
+          "afterSha256": "099e807ef65204fcf2b1f050ecfc20665bc4f515c7af334cea15e0711b2c1f2b"
         }
       ]
     },
@@ -341,25 +341,25 @@
       "id": "sqlite-direct-only",
       "appliesTo": "sqlite@3.53.4",
       "kind": "machteld",
-      "reason": "Keep sqlite_stmt, bytecode and tables_used from views and triggers, as SQLite does with dbstat, and all four from an FTS5 index that takes its text from another table, as FTS3 does. A trigger in a file from someone else could write the statements of the program into that file.",
+      "reason": "Close dbstat to an FTS5 index that a file brings along, as it is to its views and triggers. FTS5 reads the table that an index names for its text with a statement of its own, and SQLite took that one for SQL of the program. A file from someone else, attached to the database of the program, could so copy the names and sizes of its tables. FTS3 sets the same flag. An index in temp, which only the program can make, works as upstream.",
       "regression": "test/sqlite3_test.tcl",
       "file": "patches/sqlite-3.53.4-direct-only.patch",
-      "sha256": "7b630f34d703d71e4db0c6af3cb686a8fab8f29d3e80a36e9bb0ac60d00be2f1",
+      "sha256": "12574f15f72b32a0e52c60708fb024e22282599d1f83a6e338e2d55dd0815fe0",
       "target": "sqlite/sqlite3.c",
       "beforeSha256": "b1dd5d74ec7f29055a6684fa06fb3c2f6821c87dd38f9a458dfd2e8a1db28189",
-      "afterSha256": "712c49e9a95d14141a3c604bf808a6fe3fabc4a9ff4a44930048a67f7df6e807"
+      "afterSha256": "44575133d68dad9a985f6b7ccf0eee353777c4093efc976e192e548442692aad"
     },
     {
       "id": "sqlite-tcl-parameters-profile",
       "appliesTo": "sqlite-tcl@3.53.4",
       "kind": "machteld",
-      "reason": "Inspect SQLite-prepared statements, return all rows at once and storage-class-tagged results, read text behind a NUL, bind typed numbered parameters and arrays, record and apply changesets, give preupdate values in their own form, and verify optional connection safeguards at open.",
+      "reason": "Inspect SQLite-prepared statements, return all rows at once and storage-class-tagged results, read text behind a NUL, bind typed numbered parameters and arrays, give preupdate values in their own form, tell the preupdate hook also of a DELETE that was compiled before it was set, and verify optional connection safeguards at open.",
       "regression": "test/sqlite3_test.tcl",
       "file": "patches/sqlite-3.53.4-tcl-parameters-profile.patch",
-      "sha256": "cd0ddaaad794b660fd95a196227e57861569b84856d706c88d2613b80e9a6fc9",
+      "sha256": "eb51ca52cedb566f3e937f33fdc6b520f4c09e33d3909c79829f920ccb757c51",
       "target": "sqlite/tclsqlite.c",
       "beforeSha256": "036e8a6e692122a815e4b4bb0b1e18ad0aeb828d584571622611707d8225ceb6",
-      "afterSha256": "86758aa7aed335cabff571a43d37d85e8ea47336ed8a230c3eeb9bdab8bed826"
+      "afterSha256": "4b53a4f4c140807d20867161a0067f3376b52ed4c547999abdca18e30eb0c1cd"
     }
   ]
 }

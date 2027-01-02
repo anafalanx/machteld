@@ -1,39 +1,6 @@
 --- a/sqlite/tclsqlite.c
 +++ b/sqlite/tclsqlite.c
-@@ -225,6 +225,8 @@
-   int nTransaction;          /* Number of nested [transaction] methods */
-   int openFlags;             /* Flags used to open.  (SQLITE_OPEN_URI) */
-   int nRef;                  /* Delete object when this reaches 0 */
-+  int nRecording;            /* Number of nested [changeset record] methods */
-+  const char *zUndo;         /* What an interrupted [changeset apply] left to do */
- #ifdef SQLITE_TEST
-   int bLegacyPrepare;        /* True to use sqlite3_prepare() */
- #endif
-@@ -1297,6 +1299,15 @@
- #endif
- 
- 
-+/* Runs pDb->zUndo, if an interrupt does not stop it again. */
-+static void dbUndo(SqliteDb *pDb){
-+  if( pDb->zUndo ){
-+    pDb->disableAuth++;
-+    if( sqlite3_exec(pDb->db, pDb->zUndo, 0, 0, 0)!=SQLITE_INTERRUPT ) pDb->zUndo = 0;
-+    pDb->disableAuth--;
-+  }
-+}
-+
- /*
- ** This function is part of the implementation of the command:
- **
-@@ -1324,6 +1335,7 @@
-   zEnd = azEnd[(rc==TCL_ERROR)*2 + (pDb->nTransaction==0)];
- 
-   pDb->disableAuth++;
-+  dbUndo(pDb);
-   if( sqlite3_exec(pDb->db, zEnd, 0, 0, 0) ){
-       /* This is a tricky scenario to handle. The most likely cause of an
-       ** error is that the exec() above was an attempt to commit the
-@@ -1389,8 +1401,19 @@
+@@ -1389,8 +1389,17 @@
  ** If successful, TCL_OK is returned. Otherwise, TCL_ERROR is returned
  ** and an error message loaded into interpreter pDb->interp.
  */
@@ -44,8 +11,6 @@
 +extern int MachteldSqlRows(Tcl_Interp *, int, int, const char *, int (*)(void *, sqlite3_stmt **), void *);
 +extern Tcl_Obj *MachteldSqlValue(Tcl_Interp *, sqlite3_value *, const char *);
 +extern int MachteldSqlOpened(sqlite3 *);
-+extern int MachteldSqlChangeset(Tcl_Interp *, sqlite3 *, int (*)(void *), int *, const char **, int *, int, int,
-+                                Tcl_Obj *const*);
 +
  static int dbPrepareAndBind(
    SqliteDb *pDb,                  /* Database object */
@@ -53,7 +18,7 @@
    char const *zIn,                /* SQL to compile */
    char const **pzOut,             /* OUT: Pointer to next SQL statement */
    SqlPreparedStmt **ppPreStmt     /* OUT: Object used to cache statement */
-@@ -1490,7 +1513,15 @@
+@@ -1490,7 +1499,15 @@
    /* Bind values to parameters that begin with $ or : */
    for(i=1; i<=nVar; i++){
      const char *zVar = sqlite3_bind_parameter_name(pStmt, i);
@@ -70,7 +35,7 @@
        Tcl_Obj *pVar = Tcl_GetVar2Ex(interp, &zVar[1], 0, 0);
        if( pVar==0 && pDb->zBindFallback!=0 ){
          Tcl_Obj *pCmd;
-@@ -1627,6 +1658,8 @@
+@@ -1627,6 +1644,8 @@
  struct DbEvalContext {
    SqliteDb *pDb;                  /* Database handle */
    Tcl_Obj *pSql;                  /* Object holding string zSql */
@@ -79,7 +44,7 @@
    const char *zSql;               /* Remaining SQL to execute */
    SqlPreparedStmt *pPreStmt;      /* Current statement */
    int nCol;                       /* Number of columns returned by pStmt */
-@@ -1637,6 +1670,7 @@
+@@ -1637,6 +1656,7 @@
  
  #define SQLITE_EVAL_WITHOUTNULLS  0x00001  /* Unset array(*) for NULL */
  #define SQLITE_EVAL_ASDICT        0x00002  /* Use dict instead of array */
@@ -87,7 +52,7 @@
  
  /*
  ** Release any cache of column names currently held as part of
-@@ -1766,11 +1800,15 @@
+@@ -1766,11 +1786,15 @@
  static int dbEvalStep(DbEvalContext *p){
    const char *zPrevSql = 0;       /* Previous value of p->zSql */
  
@@ -104,7 +69,7 @@
        if( rc!=TCL_OK ) return rc;
      }else{
        int rcs;
-@@ -1780,6 +1818,9 @@
+@@ -1780,6 +1804,9 @@
  
        rcs = sqlite3_step(pStmt);
        if( rcs==SQLITE_ROW ){
@@ -114,7 +79,7 @@
          return TCL_OK;
        }
        if( p->pVarName ){
-@@ -1822,6 +1863,14 @@
+@@ -1822,6 +1849,14 @@
    return TCL_BREAK;
  }
  
@@ -129,7 +94,7 @@
  /*
  ** Free all resources currently held by the DbEvalContext structure passed
  ** as the first argument. There should be exactly one call to this function
-@@ -1837,6 +1886,8 @@
+@@ -1837,6 +1872,8 @@
      Tcl_DecrRefCount(p->pVarName);
      p->pVarName = 0;
    }
@@ -138,7 +103,7 @@
    Tcl_DecrRefCount(p->pSql);
    dbReleaseColumnNames(p);
    delDatabaseRef(p->pDb);
-@@ -1849,6 +1900,11 @@
+@@ -1849,6 +1886,11 @@
  */
  static Tcl_Obj *dbEvalColumnValue(DbEvalContext *p, int iCol){
    sqlite3_stmt *pStmt = p->pPreStmt->pStmt;
@@ -150,7 +115,7 @@
    switch( sqlite3_column_type(pStmt, iCol) ){
      case SQLITE_BLOB: {
        int bytes = sqlite3_column_bytes(pStmt, iCol);
-@@ -1872,7 +1928,7 @@
+@@ -1872,7 +1914,7 @@
      }
    }
  
@@ -159,20 +124,7 @@
  }
  
  /*
-@@ -2037,7 +2093,11 @@
-   }
- 
- #ifdef SQLITE_ENABLE_PREUPDATE_HOOK
--  sqlite3_preupdate_hook(db, (pDb->pPreUpdateHook?DbPreUpdateHandler:0), pDb);
-+  /* While a changeset is recorded this hook belongs to the session extension,
-+  ** which takes the pointer that it finds there for a session of its own. */
-+  if( ppHook==&pDb->pPreUpdateHook ){
-+    sqlite3_preupdate_hook(db, (pDb->pPreUpdateHook?DbPreUpdateHandler:0), pDb);
-+  }
- #endif
-   sqlite3_update_hook(db, (pDb->pUpdateHook?DbUpdateHandler:0), pDb);
-   sqlite3_rollback_hook(db, (pDb->pRollbackHook?DbRollbackHandler:0), pDb);
-@@ -2389,7 +2449,7 @@
+@@ -2389,7 +2431,7 @@
      SqlPreparedStmt *pStmt = 0;        /* Next statement to run */
      char *zErr = 0;                    /* Error message from QRF */
  
@@ -181,31 +133,27 @@
      if( rc ) goto format_failed;
      if( pStmt==0 ) continue;
      rc = sqlite3_format_query_result(pStmt->pStmt, &qrf, &zErr);
-@@ -2451,7 +2511,8 @@
+@@ -2451,7 +2493,8 @@
      "status",                 "timeout",               "total_changes",
      "trace",                  "trace_v2",              "transaction",
      "unlock_notify",          "update_hook",           "version",
 -    "wal_hook",               0                        
 +    "wal_hook",               "inspect",               "readonly",
-+    "rows",                   "changeset",             0
++    "rows",                   0
    };
    enum DB_enum {
      DB_AUTHORIZER,            DB_BACKUP,               DB_BIND_FALLBACK,
-@@ -2468,7 +2529,8 @@
+@@ -2468,7 +2511,8 @@
      DB_STATUS,                DB_TIMEOUT,              DB_TOTAL_CHANGES,
      DB_TRACE,                 DB_TRACE_V2,             DB_TRANSACTION,
      DB_UNLOCK_NOTIFY,         DB_UPDATE_HOOK,          DB_VERSION,
 -    DB_WAL_HOOK
 +    DB_WAL_HOOK,              DB_INSPECT,              DB_READONLY,
-+    DB_ROWS,                  DB_CHANGESET
++    DB_ROWS
    };
    /* don't leave trailing commas on DB_enum, it confuses the AIX xlc compiler */
  
-@@ -2479,9 +2541,83 @@
-   if( Tcl_GetIndexFromObj(interp, objv[1], DB_strs, "option", 0, &choice) ){
-     return TCL_ERROR;
-   }
-+  dbUndo(pDb);
+@@ -2482,6 +2526,66 @@
  
    switch( (enum DB_enum)choice ){
  
@@ -269,23 +217,10 @@
 +    return rc;
 +  }
 +
-+  /*    $db changeset apply|invert|record ...
-+  **
-+  ** The session extension: record what a script changes, turn such a
-+  ** changeset around, and apply one.
-+  */
-+  case DB_CHANGESET: {
-+    addDatabaseRef(pDb);
-+    rc = MachteldSqlChangeset(interp, pDb->db, DbCommitHandler, &pDb->disableAuth, &pDb->zUndo,
-+                              &pDb->nRecording, pDb->pPreUpdateHook!=0, objc, objv);
-+    delDatabaseRef(pDb);
-+    return rc;
-+  }
-+
    /*    $db authorizer ?CALLBACK?
    **
    ** Invoke the given callback to authorize each SQL operation as it is
-@@ -3297,11 +3433,24 @@
+@@ -3297,11 +3401,24 @@
    ** accessible during the eval of $code.
    */
    case DB_EVAL: {
@@ -311,7 +246,7 @@
        }else if( strcmp(zOpt, "-asdict")==0 ){
          evalFlags |= SQLITE_EVAL_ASDICT;
        }else{
-@@ -3313,7 +3462,7 @@
+@@ -3313,7 +3430,7 @@
      }
      if( objc<3 || objc>5 ){
        Tcl_WrongNumArgs(interp, 2, objv,
@@ -320,7 +255,7 @@
        return TCL_ERROR;
      }
  
-@@ -3321,7 +3470,16 @@
+@@ -3321,7 +3438,16 @@
        DbEvalContext sEval;
        Tcl_Obj *pRet = Tcl_NewObj();
        Tcl_IncrRefCount(pRet);
@@ -338,7 +273,7 @@
        while( TCL_OK==(rc = dbEvalStep(&sEval)) ){
          int i;
          int nCol;
-@@ -3350,6 +3508,7 @@
+@@ -3350,6 +3476,7 @@
  
        p = (DbEvalContext *)Tcl_Alloc(sizeof(DbEvalContext));
        dbEvalInit(p, pDb, objv[2], pVarName, evalFlags);
@@ -346,7 +281,7 @@
  
        cd2[0] = (void *)p;
        cd2[1] = (void *)pScript;
-@@ -4065,6 +4224,7 @@
+@@ -4065,6 +4192,7 @@
  
      if( objc<3 ){
        Tcl_WrongNumArgs(interp, 2, objv, "SUB-COMMAND ?ARGS?");
@@ -354,19 +289,20 @@
      }
      if( Tcl_GetIndexFromObj(interp, objv[2], azSub, "sub-command", 0, &iSub) ){
        return TCL_ERROR;
-@@ -4082,6 +4242,11 @@
-           Tcl_WrongNumArgs(interp, 2, objv, "hook ?SCRIPT?");
+@@ -4083,6 +4211,12 @@
            return TCL_ERROR;
          }
-+        if( objc==4 && pDb->nRecording ){
-+          Tcl_SetObjResult(interp, Tcl_NewStringObj("a changeset is being recorded, and recording needs the preupdate hook", -1));
-+          Tcl_SetErrorCode(interp, "MACHTELD", "SQLITE", "changeset", (char*)0);
-+          return TCL_ERROR;
-+        }
          DbHookCmd(interp, pDb, (objc==4 ? objv[3] : 0), &pDb->pPreUpdateHook);
++        /* Without this hook SQLite compiles a DELETE of all rows so that it never
++        ** asks for one. A change of the authorizer makes it compile every kept
++        ** statement again, so the one that is there is set once more. */
++        if( pDb->pPreUpdateHook && objc==4 ){
++          sqlite3_set_authorizer(pDb->db, (pDb->zAuth?auth_callback:0), pDb);
++        }
          break;
        }
-@@ -4118,7 +4283,8 @@
+ 
+@@ -4118,7 +4252,8 @@
  
          if( rc==SQLITE_OK ){
            Tcl_Obj *pObj;
@@ -376,7 +312,7 @@
            Tcl_SetObjResult(interp, pObj);
          }else{
            Tcl_AppendResult(interp, sqlite3_errmsg(pDb->db), (char*)0);
-@@ -4228,7 +4394,7 @@
+@@ -4228,7 +4363,7 @@
  ){
    Tcl_WrongNumArgs(interp, 1, objv,
      "HANDLE ?FILENAME? ?-vfs VFSNAME? ?-readonly BOOLEAN? ?-create BOOLEAN?"
@@ -385,7 +321,7 @@
      " ?-nomutex BOOLEAN? ?-fullmutex BOOLEAN? ?-uri BOOLEAN?"
    );
    return TCL_ERROR;
-@@ -4264,6 +4430,7 @@
+@@ -4264,6 +4399,7 @@
    const char *zVfs = 0;
    int flags;
    int bTranslateFileName = 1;
@@ -393,7 +329,7 @@
    Tcl_DString translatedFilename;
    int rc;
  
-@@ -4309,6 +4476,10 @@
+@@ -4309,6 +4445,10 @@
        /* no-op */
      }else if( strcmp(zArg, "-vfs")==0 ){
        zVfs = Tcl_GetString(objv[i]);
@@ -404,7 +340,7 @@
      }else if( strcmp(zArg, "-readonly")==0 ){
        int b;
        if( Tcl_GetBooleanFromObj(interp, objv[i], &b) ) return TCL_ERROR;
-@@ -4396,6 +4567,29 @@
+@@ -4396,6 +4536,29 @@
      sqlite3_free(zErrMsg);
      return TCL_ERROR;
    }

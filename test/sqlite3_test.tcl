@@ -241,9 +241,6 @@ namespace eval ::sqltest {
                 "R*Tree" {SELECT id FROM box WHERE x0>=4} 2
                 "polygons" {SELECT name, geopoly_area(_shape) FROM shape WHERE geopoly_contains_point(_shape,1,1)} {{field 12.0}}
                 "page use" {SELECT count(*)>0 FROM dbstat WHERE name='item'} 1
-                "statement status" {SELECT sql FROM sqlite_stmt WHERE busy} {{{SELECT sql FROM sqlite_stmt WHERE busy}}}
-                "byte code" {SELECT count(*)>0 FROM bytecode('SELECT id FROM item')} 1
-                "tables used" {SELECT name FROM tables_used('SELECT name FROM item') WHERE type='table'} item
                 "record offsets" {SELECT sqlite_offset(name)>0 FROM item LIMIT 1} 1
                 "soundex" {SELECT soundex('Robert')} R163
                 "JSON" {SELECT json_extract('{"a":[1,2]}','$.a[1]')} 2
@@ -278,36 +275,46 @@ namespace eval ::sqltest {
                 check "no SQL reaches the tokenizers by address" [expr {
                     [failure {db eval $sql}] eq {NONE {no such function: fts3_tokenizer}}}]
             }
-            # A file from someone else can bring views and triggers.
-            db eval {CREATE TABLE trap(s); CREATE TABLE bait(x)}
-            foreach table {sqlite_stmt dbstat bytecode('SELECT\ 1') tables_used('SELECT\ 1')} {
-                db eval "CREATE VIEW look AS SELECT * FROM $table;
-                         CREATE TRIGGER steal AFTER INSERT ON bait BEGIN INSERT INTO trap SELECT 1 FROM $table; END"
-                check "neither a view nor a trigger reads $table, and plain SQL does" [expr {
-                    [string match {NONE {unsafe use of virtual table*}} [failure {db eval {SELECT * FROM look}}]] &&
-                    [string match {NONE {unsafe use of virtual table*}} [failure {db eval {INSERT INTO bait VALUES(1)}}]] &&
-                    ![catch {db rows "SELECT * FROM $table"}]}]
-                db eval {DROP VIEW look; DROP TRIGGER steal}
-            }
-            # A full-text index can have its text in another table, and reads that
-            # with a statement of its own.
+            # A file from someone else can bring views and triggers. A full-text
+            # index in it can have its text in any other table, and reads that
+            # with a statement of its own. Attached, these would find the tables
+            # of the program in dbstat.
             db config trusted_schema 0
-            db eval {CREATE VIRTUAL TABLE titles USING fts5(name, content='item', content_rowid='id'); INSERT INTO titles(titles) VALUES('rebuild')}
+            db eval {
+                ATTACH ':memory:' AS other;
+                CREATE TABLE other.trap(s);
+                CREATE VIEW other.pages AS SELECT name FROM dbstat;
+                CREATE VIRTUAL TABLE other.found USING fts5(name, content='dbstat');
+                CREATE VIEW other.look AS SELECT name FROM found;
+            }
+            foreach source {dbstat pages found look} {
+                db eval "CREATE TABLE other.bait(x);
+                         CREATE TRIGGER other.steal AFTER INSERT ON bait BEGIN INSERT INTO trap SELECT name FROM $source; END"
+                check "nothing in a file reads dbstat: a trigger on $source" [expr {
+                    [failure {db eval {INSERT INTO other.bait VALUES(1)}}] eq {NONE {unsafe use of virtual table "dbstat"}} &&
+                    [db eval {SELECT * FROM other.trap}] eq {}}]
+                db eval {DROP TABLE other.bait}
+            }
+            db eval {
+                CREATE VIRTUAL TABLE titles USING fts5(name, content='item', content_rowid='id');
+                INSERT INTO titles(titles) VALUES('rebuild');
+            }
             check "a full-text index reads the table of the application that holds its text" [expr {
                 [db eval {SELECT name FROM titles WHERE titles MATCH 'gear' ORDER BY rank}] eq {gear}}]
-            foreach {table column} {sqlite_stmt sql dbstat name} {
-                db eval "CREATE VIRTUAL TABLE found USING fts5($column, content='$table');
-                         CREATE VIEW look AS SELECT * FROM found;
-                         CREATE TRIGGER steal AFTER INSERT ON bait BEGIN INSERT INTO trap SELECT $column FROM found; END"
-                check "but not $table, whatever asks for it" [expr {
-                    [failure {db eval {SELECT * FROM found}}] eq [list NONE "unsafe use of virtual table \"$table\""] &&
-                    [lindex [failure {db eval {SELECT * FROM look}}] 1] eq "unsafe use of virtual table \"$table\"" &&
-                    [lindex [failure {db eval {INSERT INTO bait VALUES(1)}}] 1] eq "unsafe use of virtual table \"$table\"" &&
-                    [db eval {SELECT * FROM trap}] eq {}}]
-                db eval {DROP VIEW look; DROP TRIGGER steal; DROP TABLE found}
+            # No file brings along what is in temp.
+            db function plain -directonly {string tolower}
+            db eval {
+                CREATE TEMP VIEW shown AS SELECT id, plain('THE '||name) AS name FROM main.item;
+                CREATE VIRTUAL TABLE temp.lower USING fts5(name, content='shown', content_rowid='id');
+                INSERT INTO lower(lower) VALUES('rebuild');
+                CREATE TEMP VIEW sizes AS SELECT name FROM dbstat;
             }
+            check "in temp an index reads a view that calls a function of the program, and a view reads dbstat" [expr {
+                [db rows {SELECT rowid, name FROM lower WHERE lower MATCH 'gear'}] eq {{3 {the gear}}} &&
+                "item" in [db eval {SELECT name FROM sizes}]}]
             db config trusted_schema 1
-            foreach sql {{SELECT * FROM sqlite_dbpage} {SELECT load_extension('x')}} {
+            foreach sql {{SELECT * FROM sqlite_dbpage} {SELECT load_extension('x')} {SELECT * FROM sqlite_stmt}
+                    {SELECT * FROM bytecode('SELECT 1')} {SELECT * FROM tables_used('SELECT 1')}} {
                 check "what would weaken a database is left out: $sql" [catch {db eval $sql}]
             }
         } finally {db close}
@@ -332,238 +339,44 @@ namespace eval ::sqltest {
             check "the preupdate hook gives old and new values in their own form" [expr {
                 $::sqltest::seen eq [list [list INSERT p 7 7 0 [list 7 none $bytes]] \
                     [list UPDATE p 7 7 0 [list 7 none $bytes 7 1.5 $bytes]] [list DELETE p 7 7 0 [list 7 1.5 $bytes]]]}]
+            db eval {INSERT INTO p VALUES(8,NULL,$bytes)}
+            set ::sqltest::seen {}
+            set channel [db incrblob p b 8]
+            puts -nonewline $channel x
+            close $channel
+            check "a write into a blob comes as DELETE, with the row as it was" [expr {
+                $::sqltest::seen eq [list [list DELETE p 8 8 0 [list 8 none $bytes]]] &&
+                [db eval {SELECT id, substr(b,1,1) FROM p}] eq {8 x}}]
+            db eval {DELETE FROM p}
             db preupdate hook {}
+            # Whether a DELETE of all rows asks for this hook is decided when it is
+            # compiled, and a connection keeps what it has compiled.
+            db eval {
+                CREATE TABLE job(x);
+                CREATE TRIGGER clear AFTER INSERT ON job BEGIN DELETE FROM p; END;
+                CREATE VIRTUAL TABLE words USING fts4(w);
+            }
+            set hook [list ::sqltest::db preupdate hook [list apply {{operation schema table args} {
+                if {$operation eq "DELETE" && $table in {p words_content}} {incr ::sqltest::seen}
+            } ::}]]
+            foreach {what sql rowScript rows} [list \
+                    "ran before it was set" {DELETE FROM p} {} 3 \
+                    "ran in a trigger before it was set" {INSERT INTO job VALUES(1)} {} 3 \
+                    "was running when it was set" {INSERT INTO job VALUES(1) RETURNING x} $hook 3 \
+                    "FTS4 keeps for itself" {DELETE FROM words} {} 2] {
+                foreach time {before after} {
+                    db eval {INSERT INTO p VALUES(1,0,0),(2,0,0),(3,0,0) ON CONFLICT DO NOTHING; INSERT INTO words VALUES('a'),('b')}
+                    set ::sqltest::seen 0
+                    db eval $sql $rowScript
+                    if {$time eq "before" && $rowScript eq {}} $hook
+                }
+                db preupdate hook {}
+                check "the preupdate hook is told of every row that goes by a DELETE that $what" [expr {$::sqltest::seen == $rows}]
+            }
             check "without its subcommand it is an error" [expr {[lindex [failure {db preupdate}] 0] eq {TCL WRONGARGS}}]
         } finally {
             db close
             unset -nocomplain ::sqltest::seen
-        }
-    }
-
-    # Every row of the tables whose changes are recorded below.
-    proc state {} {
-        lmap table {p k log} {db rows -typed "SELECT rowid, * FROM $table ORDER BY rowid"}
-    }
-
-    proc changesets {} {
-        sqlite3 ::sqltest::db :memory: -foreignkeys 1
-        try {
-            db eval {
-                CREATE TABLE p(id INTEGER PRIMARY KEY, name UNIQUE, n);
-                CREATE TABLE k(id INTEGER PRIMARY KEY, p REFERENCES p ON DELETE CASCADE);
-                CREATE TABLE log(line);
-                CREATE VIRTUAL TABLE words USING fts5(t);
-                CREATE VIEW seen AS SELECT * FROM p;
-                INSERT INTO p VALUES(1,'one',X'00ff'),(2,'two',2);
-                INSERT INTO k VALUES(10,1),(11,1),(12,2);
-            }
-            set before [state]
-            set changes [db changeset record {p K log} {
-                db eval {UPDATE p SET n=2.5 WHERE id=2; DELETE FROM p WHERE id=1; INSERT INTO log VALUES('gone')}
-            }]
-            set after [state]
-            check "an inverted changeset takes back changes, cascades and a table without a key included" [expr {
-                $before ne $after && [db changeset apply [db changeset invert $changes]] == 0 && [state] eq $before}]
-            check "the changeset makes them again" [expr {[db changeset apply $changes] == 0 && [state] eq $after}]
-            check "a conflict changes nothing and says what it is" [expr {
-                [failure {db changeset apply $changes}] eq
-                    {{MACHTELD SQLITE conflict} {cannot delete from p: there is no such row}} && [state] eq $after}]
-            check "conflicts are counted when they are left out or replaced" [expr {
-                [db changeset apply -conflict omit $changes] == 5 && [state] eq $after &&
-                [db changeset apply -conflict replace $changes] == 5 && [state] eq $after}]
-            db eval {UPDATE p SET n=99 WHERE id=2}
-            set back [db changeset record p {db eval {UPDATE p SET n=100 WHERE id=2}}]
-            db eval {UPDATE p SET n=50 WHERE id=2}
-            check "replace lets the change win over another value, omit does not" [expr {
-                [db changeset apply -conflict omit $back] == 1 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 50 &&
-                [db changeset apply -conflict replace $back] == 1 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 100}]
-            check "nothing changed is an empty changeset, and applying it is nothing" [expr {
-                [db changeset record {p k} {}] eq {} && [db changeset apply {}] == 0}]
-            # The session extension knows a row without a key by its _rowid_.
-            db eval {CREATE TABLE hidden(x, _RowId_); CREATE TABLE shown(x PRIMARY KEY, _rowid_)}
-            foreach tables {{p nosuch} words words_data seen sqlite_schema {shown hidden} {}} {
-                check "recording refuses what it could not follow: [list $tables]" [expr {
-                    [lindex [failure {db changeset record $tables {error "ran"}}] 0] eq {MACHTELD SQLITE table}}]
-            }
-            check "a column named _rowid_ beside a key does no harm" [expr {
-                [db changeset apply [db changeset invert [db changeset record shown {db eval {INSERT INTO shown VALUES(1,7)}}]]] == 0 &&
-                [db rows {SELECT * FROM shown}] eq {}}]
-            check "an error in the script is the error" [expr {
-                [failure {db changeset record p {error stop}}] eq {NONE stop}}]
-            set unchanged [state]
-            foreach bad [list "not a changeset" [string range $changes 0 end-3] [string range $changes 3 end] \u20ac] {
-                check "bytes that are no changeset change nothing" [expr {
-                    [lindex [failure {db changeset apply $bad}] 0] eq {MACHTELD SQLITE changeset} &&
-                    [state] eq $unchanged}]
-            }
-            check "damaged bytes cannot be inverted" [expr {
-                [lindex [failure {db changeset invert [string range $changes 0 end-3]}] 0] eq {MACHTELD SQLITE changeset}}]
-
-            sqlite3 ::sqltest::other :memory: -foreignkeys 1
-            try {
-                other eval {CREATE TABLE p(id INTEGER PRIMARY KEY, name, n); CREATE TABLE log(line)}
-                check "a table that is not there is an error, and the others stay as they were" [expr {
-                    [failure {other changeset apply -conflict omit $changes}] eq
-                        {{MACHTELD SQLITE table} {table "k" of the changeset is not in main or has other columns}} &&
-                    [other rows {SELECT * FROM log}] eq {}}]
-                other eval {CREATE TABLE k(id INTEGER PRIMARY KEY, p REFERENCES p)}
-                set orphan [db changeset record k {db eval {INSERT INTO k VALUES(77,2)}}]
-                check "changes that would break foreign keys are refused under every policy" [expr {
-                    [lindex [failure {other changeset apply -conflict omit $orphan}] 0] eq {MACHTELD SQLITE conflict} &&
-                    [other rows {SELECT * FROM k}] eq {}}]
-            } finally {other close}
-
-            db preupdate hook {list}
-            check "the script's preupdate hook and a recording exclude each other" [expr {
-                [lindex [failure {db changeset record p {}}] 0] eq {MACHTELD SQLITE changeset}}]
-            db preupdate hook {}
-            set changes [db changeset record p {
-                set refused [failure {db preupdate hook {list}}]
-                db update_hook {list}
-                db eval {INSERT INTO p VALUES(8,'eight',8)}
-                db update_hook {}
-            }]
-            check "other hooks may change during a recording, and it goes on" [expr {
-                [lindex $refused 0] eq {MACHTELD SQLITE changeset} &&
-                [db changeset apply [db changeset invert $changes]] == 0 &&
-                [db rows {SELECT * FROM p WHERE id=8}] eq {}}]
-            set outer [db changeset record p {
-                set inner [db changeset record p {db eval {UPDATE p SET n=1 WHERE id=2}}]
-                db eval {UPDATE p SET n=2 WHERE id=2}
-            }]
-            check "recordings nest" [expr {
-                [db changeset apply [db changeset invert $outer]] == 0 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 100 &&
-                [db changeset apply $inner] == 0 && [db onecolumn {SELECT n FROM p WHERE id=2}] == 1}]
-            foreach arguments {{} record {record p} apply {apply x y} {apply -conflict omit} invert {invert x y}} {
-                check "changeset usage: [list {*}$arguments]" [expr {
-                    [lindex [failure {db changeset {*}$arguments}] 0] eq {TCL WRONGARGS}}]
-            }
-        } finally {db close}
-    }
-
-    # Applies what a script changed in five rows, after something was added to
-    # the schema. Returns the result and the rows, or "unchanged" in their place
-    # if they are as before and no transaction was left open.
-    proc applying {change addition {options {}} {wrap {uplevel #0}}} {
-        catch {db close}
-        sqlite3 ::sqltest::db :memory:
-        db eval {
-            CREATE TABLE item(id INTEGER PRIMARY KEY, place UNIQUE);
-            INSERT INTO item VALUES(1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e');
-        }
-        set changes [db changeset record item {db eval $change}]
-        db changeset apply [db changeset invert $changes]
-        db eval $addition
-        set command [list ::sqltest::db changeset apply {*}$options $changes]
-        if {[catch {{*}$wrap $command} result options]} {set result [list [lindex [dict get $options -errorcode] 2] $result]}
-        set rows [db eval {SELECT place FROM item ORDER BY id}]
-        list $result [expr {$rows eq {a b c d e} && ![catch {db eval {BEGIN; COMMIT}}] ? "unchanged" : $rows}]
-    }
-
-    # After an interrupt SQLite refuses every statement as long as another one
-    # runs, and with them the ROLLBACK for a changeset that failed.
-    proc whileReading {command} {
-        db function stop {::sqltest::db interrupt}
-        db eval {SELECT 1 UNION ALL SELECT 2} {return [{*}$command]}
-    }
-    proc inTransaction {command} {
-        db transaction {catch {whileReading $command} result options}
-        return -options $options $result
-    }
-    # Stops what is at work after so many steps of SQLite's virtual machine, or
-    # that and everything after it.
-    proc stoppedAfter {steps again command} {
-        set ::sqltest::left $steps
-        db progress 1 "expr {\[incr ::sqltest::left -1\] == 0 || ($again && \$::sqltest::left < 0)}"
-        try {return [{*}$command]} finally {db progress 0 {}}
-    }
-
-    proc allOrNone {} {
-        try {
-            # Each row gets the place of the next one, which is taken until that
-            # row has moved.
-            set turn {
-                UPDATE item SET place='-'||place;
-                UPDATE item SET place=CASE id WHEN 1 THEN 'b' WHEN 2 THEN 'c' WHEN 3 THEN 'd' WHEN 4 THEN 'e' ELSE 'a' END;
-            }
-            set mark {UPDATE item SET place=place||'!'}
-            check "rows that exchange unique values do so in a changeset too" [expr {
-                [applying $turn {}] eq {0 {b c d e a}} &&
-                [applying $turn {CREATE TRIGGER seen AFTER UPDATE ON item BEGIN SELECT 1; END}] eq {0 {b c d e a}}}]
-            # That takes a second attempt, for the other rows too.
-            set swapped [applying {
-                UPDATE item SET place='-' WHERE id=1;
-                UPDATE item SET place='a' WHERE id=2;
-                UPDATE item SET place='b' WHERE id=1;
-                UPDATE item SET place='x' WHERE id=5;
-            } {CREATE TABLE log(id); CREATE TRIGGER told AFTER UPDATE ON item BEGIN INSERT INTO log VALUES(new.id); END}]
-            check "what a trigger wrote in the attempt before is taken back" [expr {
-                $swapped eq {0 {b a c d x}} && [db eval {SELECT id FROM log WHERE id=5}] eq {5}}]
-            # Which row comes first in a changeset is up to SQLite, so each has its turn.
-            foreach id {1 2 3 4 5} {
-                set when "BEFORE UPDATE ON item WHEN new.id=$id BEGIN SELECT"
-                set others [lreplace {a! b! c! d! e!} $id-1 $id-1 [lindex {a b c d e} $id-1]]
-                check "a trigger that refuses row $id is not passed by" [expr {
-                    [applying $mark "CREATE TRIGGER closed $when RAISE(ABORT,'this one is closed'); END"] eq
-                        {{conflict {cannot update item: this one is closed}} unchanged} &&
-                    [applying $mark "CREATE TRIGGER closed $when RAISE(ABORT,'this one is closed'); END" {-conflict omit}] eq
-                        [list 1 $others]}]
-                set rollback "CREATE TRIGGER closed $when RAISE(ROLLBACK,'not this one'); END"
-                check "a trigger that rolls back at row $id leaves nothing changed, whatever is done about conflicts" [expr {
-                    [applying $mark $rollback] eq {{conflict {the transaction was rolled back: not this one}} unchanged} &&
-                    [applying $mark $rollback {-conflict omit}] eq {{conflict {the transaction was rolled back: not this one}} unchanged} &&
-                    [string match {{conflict {the transaction was rolled back: *}} unchanged} [applying $turn $rollback]] &&
-                    [string match {{conflict {the transaction was rolled back: *}} unchanged} [applying $turn $rollback {-conflict replace}]]}]
-                set stop "CREATE TRIGGER stop AFTER UPDATE ON item WHEN new.id=$id BEGIN SELECT stop(); END"
-                check "nor does an interrupt at row $id, with a row loop around it or a transaction too" [expr {
-                    [applying $mark $stop {} whileReading] eq {{changeset interrupted} unchanged} &&
-                    [lindex [applying $mark $stop {} inTransaction] 1] eq {unchanged}}]
-            }
-            check "nor does a constraint that rolls back" [expr {
-                [applying $turn {
-                    CREATE TABLE strict(id INTEGER PRIMARY KEY, place UNIQUE ON CONFLICT ROLLBACK);
-                    INSERT INTO strict SELECT * FROM item;
-                    DROP TABLE item;
-                    ALTER TABLE strict RENAME TO item;
-                }] eq {{conflict {the transaction was rolled back: UNIQUE constraint failed: item.place}} unchanged}}]
-
-            # SQLite deletes a row before it puts another one in its place.
-            set instead [applying {INSERT INTO item VALUES(6,'f')} {INSERT INTO item VALUES(6,'g'),(7,'f')} {-conflict replace}]
-            check "a row stays when what is to replace it meets a constraint" [expr {
-                [string match {{conflict {cannot insert into item: *}} {a b c d e g f}} $instead]}]
-            foreach again {0 1} {
-                set outcomes {}
-                for {set ::sqltest::left 0; set steps 1} {$::sqltest::left <= 0} {incr steps} {
-                    dict incr outcomes [applying $mark {} {} [list stoppedAfter $steps $again]]
-                }
-                check "at whichever step a progress callback stops it, it is done or nothing is" [expr {
-                    $steps > 50 && [lsort [dict keys $outcomes]] eq {{0 {a! b! c! d! e!}} {{changeset interrupted} unchanged}}}]
-            }
-
-            applying $mark {}
-            set changes [db changeset record item {db eval {UPDATE item SET place='x' WHERE id=1}}]
-            db changeset apply [db changeset invert $changes]
-            set ::sqltest::commits 0
-            db commit_hook {incr ::sqltest::commits; expr {1}}
-            set refused [failure {db changeset apply $changes}]
-            db commit_hook {incr ::sqltest::commits; expr {0}}
-            check "a changeset is one commit, and a commit hook can refuse it" [expr {
-                [lindex $refused 0] eq {MACHTELD SQLITE changeset} && $::sqltest::commits == 1 &&
-                [db onecolumn {SELECT place FROM item WHERE id=1}] eq "a!" && [db changeset apply $changes] == 0 &&
-                $::sqltest::commits == 2 && [db onecolumn {SELECT place FROM item WHERE id=1}] eq "x"}]
-            db commit_hook {}
-            db authorizer {apply {{action args} {
-                expr {$action in {SQLITE_TRANSACTION SQLITE_SAVEPOINT} ? "SQLITE_DENY" : "SQLITE_OK"}
-            }}}
-            set again [failure {db changeset apply $changes}]
-            set back [db changeset apply [db changeset invert $changes]]
-            db authorizer {}
-            check "an authorizer that forbids scripts a transaction does not leave one open" [expr {
-                [lindex $again 0] eq {MACHTELD SQLITE conflict} && $back == 0 &&
-                ![catch {db eval {BEGIN; COMMIT}}] && [db onecolumn {SELECT place FROM item WHERE id=1}] eq "a!"}]
-        } finally {
-            db close
-            unset -nocomplain ::sqltest::commits ::sqltest::left
         }
     }
 
@@ -785,8 +598,6 @@ namespace eval ::sqltest {
         allRows
         capabilities
         preupdate
-        changesets
-        allOrNone
         set work [file tempdir]
         try {
             documentedCallbacks $work

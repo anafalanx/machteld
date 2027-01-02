@@ -257,9 +257,10 @@ See [background jobs](execution-model.md) and the
 
 The engine has every capability of SQLite's amalgamation that a script can reach
 and that costs neither safety nor speed: full-text search, R*Tree and geopoly,
-mathematics, percentiles, JSON, `carray`, changesets, the preupdate hook and the
-tables that tell about pages and statements. The page
-`machteld/package/sqlite3` lists them and says what is left off and why.
+mathematics, percentiles, JSON, `carray`, the preupdate hook and `dbstat`, which
+tells how much of the file each table and index takes. The page
+`machteld/package/sqlite3` lists them, says what is left off and why, and how to
+open a file that comes from someone else.
 FTS5 has its trigram tokenizer. External-content indexes may join the
 application's tables by rowid. The application creates, rebuilds and maintains
 those indexes.
@@ -291,13 +292,6 @@ db eval -parameters $values {INSERT INTO readings(code,payload) VALUES(?3,?8)}
 list of lists, with `-typed` as cells that carry their storage class. It gives
 every row or an error, never a part of them: an error in the middle, an
 interrupt and text that is no UTF-8 leave no result.
-
-`db changeset record $tables $script` returns what the script changed in these
-tables as a value. `db changeset invert` turns it around and `db changeset apply`
-makes the changes, all or none, also when a trigger rolls back or an interrupt
-comes. A row that is not as it was, or that a constraint or a trigger refuses,
-is a conflict and raises `{MACHTELD SQLITE conflict}`. `-conflict omit` leaves
-such rows out. `-conflict replace` lets the change win over other values.
 
 `package require machteld::sqlite` provides `::machteld::sqlite::backup db destination`.
 It takes an online snapshot of the main database, converts the private copy
