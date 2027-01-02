@@ -490,6 +490,15 @@ namespace eval ::sqltest {
             check "rows that exchange unique values do so in a changeset too" [expr {
                 [applying $turn {}] eq {0 {b c d e a}} &&
                 [applying $turn {CREATE TRIGGER seen AFTER UPDATE ON item BEGIN SELECT 1; END}] eq {0 {b c d e a}}}]
+            # That takes a second attempt, for the other rows too.
+            set swapped [applying {
+                UPDATE item SET place='-' WHERE id=1;
+                UPDATE item SET place='a' WHERE id=2;
+                UPDATE item SET place='b' WHERE id=1;
+                UPDATE item SET place='x' WHERE id=5;
+            } {CREATE TABLE log(id); CREATE TRIGGER told AFTER UPDATE ON item BEGIN INSERT INTO log VALUES(new.id); END}]
+            check "what a trigger wrote in the attempt before is taken back" [expr {
+                $swapped eq {0 {b a c d x}} && [db eval {SELECT id FROM log WHERE id=5}] eq {5}}]
             # Which row comes first in a changeset is up to SQLite, so each has its turn.
             foreach id {1 2 3 4 5} {
                 set when "BEFORE UPDATE ON item WHEN new.id=$id BEGIN SELECT"
