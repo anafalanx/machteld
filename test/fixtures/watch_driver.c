@@ -34,8 +34,19 @@ static BOOL fake_result(HANDLE file, OVERLAPPED *ov, DWORD *got, BOOL wait) {
     return FALSE;
 }
 
+/* A read waits a quarter of a second for the second half of a rename. On a full
+ * processor the thread that hands it over can take longer. So the clock stands
+ * still while it is on its way. */
+static volatile LONG clock_stands;
+static ULONGLONG fake_clock(void) {
+    static ULONGLONG since;
+    if (!clock_stands) since = GetTickCount64();
+    return since;
+}
+
 #define ReadDirectoryChangesW fake_read
 #define GetOverlappedResult fake_result
+#define GetTickCount64 fake_clock
 #ifndef WATCH_SOURCE
 #define WATCH_SOURCE "../../src/proc.c"
 #endif
@@ -106,9 +117,6 @@ static void tell(const char *changes) {
     finish(at, ERROR_SUCCESS);
 }
 static DWORD WINAPI tell_later(void *changes) {
-    /* The read waits for a quarter of a second. On a busy PC an ordinary thread
-     * can sleep longer than that. */
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     Sleep(60);
     tell((const char *)changes);
     return 0;
@@ -183,6 +191,8 @@ int main(int argc, char **argv) {
     /* The second half of a rename can come after the read has begun. */
     tell("~c <a");
     settled(2);
+    (void)fake_clock();
+    clock_stands = 1;
     HANDLE later = CreateThread(NULL, 0, tell_later, (void *)">b", 0, NULL);
     expect("a read waits for the other half of a rename", "take",
            "{path c action modified} {path b action renamed from a}");
@@ -193,6 +203,7 @@ int main(int argc, char **argv) {
     later = CreateThread(NULL, 0, tell_later, (void *)">x/c", 0, NULL);
     expect("also when it is not the last change so far", "take",
            "{path y/d action renamed from y/b} {path x/c action renamed from x/a}");
+    clock_stands = 0;
     WaitForSingleObject(later, INFINITE);
     CloseHandle(later);
     tell("<a");
@@ -232,18 +243,25 @@ int main(int argc, char **argv) {
     /* Nobody reads: what is kept is limited by its size. What came first stays. */
     static wchar_t longest[32000];
     for (size_t i = 0; i < 32000; i++) longest[i] = L'x';
-    int rounds = 0;
-    for (; rounds < 80 && next_read(); rounds++) {
+    int sent = 0;
+    for (int rounds = 0; rounds < 80 && next_read(); rounds++) {
         for (at = 0; at < request.size;) {
             longest[0] = (wchar_t)(L'a' + rounds % 26);
             DWORD next = put_record(at, &last, FILE_ACTION_MODIFIED, longest, 32000);
             if (next == 0) break;
             at = next;
+            sent++;
         }
         finish(at, ERROR_SUCCESS);
     }
     if (next_read()) finish(0, ERROR_SUCCESS);
-    for (int i = 0; i < 400 && strcmp(eval("expr {[dict get [::machteld::watch info $w] dropped] >= 200}"), "1") != 0; i++) Sleep(5);
+    /* The watch issues its next read before it stores what came with the last
+     * one. So all of it has to be counted, with the loss at the end. */
+    char all[160];
+    snprintf(all, sizeof(all), "set i [::machteld::watch info $w]; "
+             "expr {[dict get $i pending] + [dict get $i dropped] == %d}", sent + 1);
+    for (int i = 0; i < 2000 && strcmp(eval(all), "1") != 0; i++) Sleep(5);
+    expect("every change is kept or counted", all, "1");
     expect("a watch that nobody reads keeps no more than 32 MiB", "set n [dict get [::machteld::watch info $w] pending];"
            "expr {$n > 900 && $n * 32000 <= 32 * 1024 * 1024}", "1");
     expect("and tells how many it dropped", "set rows [take -raw]; set lost [lindex $rows 0];"
