@@ -1,7 +1,8 @@
 /* Start a program the way different parents do, on a private, never-switched
- * desktop, and tell what it shows there. No window reaches the screen, unless a
- * program without a console asks for one: Windows may open that as a terminal
- * on the person's desktop. So never start cmd.exe as shortcut or service.
+ * desktop and without a sound (quiet_start.h), and tell what it shows there. No
+ * window reaches the screen, unless a program without a console asks for one:
+ * Windows may open that as a terminal on the person's desktop. So never start
+ * cmd.exe as shortcut or service.
  *
  *     start_fixture.exe start HOW EXE ?ARG ...?
  *     start_fixture.exe error-mode
@@ -22,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include "quiet_start.h"
 
 static HANDLE report;
 static HWND known[64];
@@ -122,10 +124,13 @@ start(const wchar_t *how, int argc, wchar_t **argv)
 
     STARTUPINFOW info = {.cb = sizeof info, .lpDesktop = full};
     SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
-    DWORD flags = CREATE_SUSPENDED;
+    DWORD flags = CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS;
+    SetEnvironmentVariableW(L"_NO_DEBUG_HEAP", L"1");
     HANDLE end = NULL, mine = NULL;
     int detached = wcscmp(how, L"detached") == 0;
-    if (detached || wcscmp(how, L"shortcut") == 0 || wcscmp(how, L"service") == 0) {
+    /* With neither a console nor streams a program may show a box. */
+    int bare = detached || wcscmp(how, L"shortcut") == 0 || wcscmp(how, L"service") == 0;
+    if (bare) {
         FreeConsole();
         SetStdHandle(STD_INPUT_HANDLE, NULL);
         SetStdHandle(STD_OUTPUT_HANDLE, NULL);
@@ -159,6 +164,7 @@ start(const wchar_t *how, int argc, wchar_t **argv)
         return 3;
     }
     ResumeThread(process.hThread);
+    if (!quiet_start(process.hProcess, bare)) return 3;
     if (end != NULL) {
         CloseHandle(end);
         CloseHandle(CreateThread(NULL, 0, drain, mine, 0, NULL));

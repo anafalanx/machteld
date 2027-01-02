@@ -1,5 +1,7 @@
 /* Run the packaged host's desktop regression on a private, never-switched
  * desktop. The awaited job owns the test's fixture windows and descendants.
+ * Message boxes and the bell of the program are not heard (quiet_start.h). It
+ * has to be one that is linked with user32.dll.
  *
  * desktop_runner ?--timeout-seconds N? program script ?file? ?file?
  * desktop_runner --suite output ?--own-station? ?--timeout-seconds N? program ?argument ...?
@@ -13,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include "quiet_start.h"
 
 static HANDLE inherit_stream(DWORD stream, DWORD access) {
     HANDLE original = GetStdHandle(stream), copy = NULL;
@@ -95,7 +98,8 @@ int wmain(int argc, wchar_t **argv) {
     if (own_station && (!(private_station = CreateWindowStationW(NULL, 0, GENERIC_ALL, NULL)) ||
             !SetProcessWindowStation(private_station))) goto failed;
     if (!GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME, station, sizeof(station), &needed) ||
-            !SetEnvironmentVariableW(L"MACHTELD_TEST_EXPECT_DESKTOP", name)) goto failed;
+            !SetEnvironmentVariableW(L"MACHTELD_TEST_EXPECT_DESKTOP", name) ||
+            !SetEnvironmentVariableW(L"_NO_DEBUG_HEAP", L"1")) goto failed;
     swprintf(full, 384, L"%ls\\%ls", station, name);
     desktop = CreateDesktopW(name, NULL, NULL, 0, GENERIC_ALL, NULL);
     if (!desktop || !SetThreadDesktop(desktop)) goto failed;
@@ -137,8 +141,10 @@ int wmain(int argc, wchar_t **argv) {
     startup.lpAttributeList = attributes;
     step = "private host launch";
     if (!CreateProcessW(argv[1], line, NULL, NULL, TRUE,
-            EXTENDED_STARTUPINFO_PRESENT | (suite ? CREATE_NO_WINDOW : DETACHED_PROCESS),
+            EXTENDED_STARTUPINFO_PRESENT | DEBUG_ONLY_THIS_PROCESS | (suite ? CREATE_NO_WINDOW : DETACHED_PROCESS),
             NULL, NULL, &startup.StartupInfo, &process)) goto failed;
+    step = "quiet start";
+    if (!quiet_start(process.hProcess, TRUE)) goto failed;
     step = "private host exit";
     DWORD wait = WaitForSingleObject(process.hProcess, timeout), code;
     if (wait == WAIT_TIMEOUT) {
