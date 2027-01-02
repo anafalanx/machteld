@@ -16,7 +16,8 @@ the same Job Object supervision used by `run`.
 ```tcl
 child start ?launch options? ?--? command ?arg ...?
 child present token ?-class name?
-child photo token ?-class name? ?-title pattern?
+child photo token ?-class name? ?-title pattern? \
+    ?-source screen|program? ?-timeout duration?
 child wait token ?-timeout duration?
 child shutdown token
 child kill token ?exitCode?
@@ -48,10 +49,10 @@ file.
 
 ## Errors
 
-Raised codes are `CHILD badvalue`, `CHILD launch`, `CHILD nohandle`,
-`CHILD notfound`, `CHILD oserror`, and `CHILD usage`. Tcl may additionally
-report wrong arity or value conversion. A wait deadline is a result state, not
-an exception.
+Raised codes are `CHILD badvalue`, `CHILD hung`, `CHILD launch`, `CHILD nohandle`,
+`CHILD notfound`, `CHILD oserror`, `CHILD timeout`, and `CHILD usage`. Tcl may
+additionally report wrong arity or value conversion. A wait deadline is a result
+state, not an exception; `hung` and `timeout` come from `child photo`.
 
 ## Lifetime and timeouts
 
@@ -259,7 +260,8 @@ foreground activation and may signal attention through the taskbar.
 
 #### Synopsis
 
-`child photo token ?-class name? ?-title pattern?`
+`child photo token ?-class name? ?-title pattern? ?-source screen|program?
+?-timeout duration?`
 
 #### Arguments and options
 
@@ -269,24 +271,45 @@ whole name of the window class, in any case. `-title` selects by the title, with
 pattern for `string match`. With either one every visible window counts, also a
 tooltip or a menu (its class is `#32768`).
 
+`-source` says who makes the picture.
+
+| `-source` | The picture |
+| --- | --- |
+| `screen` | The window as Windows shows it on the screen. This is the default. |
+| `program` | What the program draws itself. The content is the same, dot for dot, as long as the program draws in the ordinary way, as Tk and the controls of Windows do. What it draws with DirectX is missing, and that place is black or white: video, web pages, `surface`. The title bar has the look of older versions of Windows. |
+
+`-timeout` is the longest time that the call may take, two minutes by default.
+
 #### Results
 
-Returns the bytes of a PNG file. It shows the window as it looks on the screen, with
-its title bar and in the window's own pixels. Other windows in front of it do not
-matter, nor does `-desktop private`.
+Returns the bytes of a PNG file. It shows the window with its title bar and in the
+window's own pixels. Other windows in front of it do not matter, nor does
+`-desktop private`.
 
 #### Errors
 
-`CHILD notfound` means that there is no such window: not yet, or not any more. A
-minimized window does not count. `CHILD oserror` means that the program does not
-answer, or that Windows cannot draw the window. A bad class name reports
-`CHILD badvalue`.
+| Code | Meaning |
+| --- | --- |
+| `CHILD notfound` | There is no such window: not yet, or not any more. A minimized window does not count. |
+| `CHILD hung` | The program has not answered in the time that `-timeout` gives. |
+| `CHILD timeout` | The program answers, but Windows has not drawn its window in that time. |
+| `CHILD oserror` | Windows cannot draw the window. |
+
+A bad class name, source or duration reports `CHILD badvalue`.
 
 #### Lifetime and timeouts
 
-A picture takes some hundredths of a second. For a program that hangs the call
-gives up after 5 seconds, 15 at most. For a picture Windows has the program paint
-its window once more. Nothing else changes in the program.
+A picture takes some hundredths of a second. For the source `screen` it can also take
+half a minute or more, and the program is not to blame for it. One part of Windows,
+the window manager, draws the screen and these pictures, for all programs, one after
+the other. A program that shows hundreds of windows or widgets at once holds it up,
+also on a private desktop. The screen stands still then, too. The source `program`
+does without it. So take that one for a test that only looks at the content, and give
+the others a long `-timeout`.
+
+When the time is up the call returns, and a picture that comes later is thrown away.
+For a picture Windows has the program paint its window once more. Nothing else
+changes in the program.
 
 #### Examples
 

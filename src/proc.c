@@ -1445,30 +1445,58 @@ static int png_result(Tcl_Interp *interp, const wj_picture *picture) {
 static int child_photo(Tcl_Interp *interp, child_t *c, int objc, Tcl_Obj *const objv[]) {
     const wchar_t *window_class = NULL;
     const char *title = NULL, *err = NULL;
+    long long patience = 120000;
+    int by_program = 0;
     Tcl_DString wide;
     Tcl_DStringInit(&wide);
     for (int i = 3; i < objc; i += 2) {
-        const char *option = Tcl_GetString(objv[i]);
-        int class_given = strcmp(option, "-class") == 0;
-        if (i + 1 == objc || (!class_given && strcmp(option, "-title") != 0)) {
+        const char *option = i + 1 < objc ? Tcl_GetString(objv[i]) : "";
+        int rc = TCL_OK;
+        if (strcmp(option, "-class") == 0) {
             Tcl_DStringFree(&wide);
-            return mt_error(interp, "CHILD", "usage", "child photo token ?-class name? ?-title pattern?");
-        }
-        if (!class_given) {
+            rc = class_of(interp, objv[i + 1], &wide, &window_class);
+        } else if (strcmp(option, "-title") == 0) {
             title = Tcl_GetString(objv[i + 1]);
+        } else if (strcmp(option, "-timeout") == 0) {
+            patience = wait_duration(interp, "CHILD", option, objv[i + 1]);
+            if (patience < 0) rc = TCL_ERROR;
+        } else if (strcmp(option, "-source") == 0) {
+            by_program = word_of(interp, "CHILD", option, objv[i + 1], (const char *const[]){ "screen", "program", NULL });
+            if (by_program < 0) rc = TCL_ERROR;
         } else {
-            Tcl_DStringFree(&wide);
-            if (class_of(interp, objv[i + 1], &wide, &window_class) != TCL_OK) return TCL_ERROR;
+            rc = mt_error(interp, "CHILD", "usage", "child photo token ?-class name? ?-title pattern? "
+                          "?-source screen|program? ?-timeout duration?");
         }
+        if (rc != TCL_OK) { Tcl_DStringFree(&wide); return TCL_ERROR; }
     }
     wj_picture picture = {0};
-    int found = c->reaped ? 0 : wj_photograph(c->job, c->desktop, window_class, title, &picture, &err);
+    wj_photo result = c->reaped ? WJ_PHOTO_NO_WINDOW
+                                : wj_photograph(c->job, c->desktop, window_class, title, by_program,
+                                                (unsigned long)patience, &picture, &err);
     Tcl_DStringFree(&wide);
-    if (found == 0) return mt_errorf(interp, "CHILD", "notfound", "\"%s\" shows no window%s", c->token,
-                                     window_class != NULL || title != NULL ? " of that class or title" : "");
-    if (found < 0) return mt_error(interp, "CHILD", "oserror", err);
-    int rc = png_result(interp, &picture);
-    free(picture.pixels);
+    char limit[32];
+    snprintf(limit, sizeof(limit), patience % 1000 != 0 ? "%lld ms" : "%lld s", patience % 1000 != 0 ? patience : patience / 1000);
+    int rc = TCL_ERROR;
+    switch (result) {
+    case WJ_PHOTO_NO_WINDOW:
+        rc = mt_errorf(interp, "CHILD", "notfound", "\"%s\" shows no window%s", c->token,
+                       window_class != NULL || title != NULL ? " of that class or title" : "");
+        break;
+    case WJ_PHOTO_HUNG:
+        rc = mt_errorf(interp, "CHILD", "hung", "\"%s\" has not answered for %s: its window cannot be drawn", c->token, limit);
+        break;
+    case WJ_PHOTO_BUSY:
+        rc = mt_errorf(interp, "CHILD", "timeout", "Windows has not drawn the window of \"%s\" within %s: its window manager is "
+                       "held up, perhaps by a program with very many windows", c->token, limit);
+        break;
+    case WJ_PHOTO_FAILED:
+        rc = mt_error(interp, "CHILD", "oserror", err);
+        break;
+    case WJ_PHOTO_DONE:
+        rc = png_result(interp, &picture);
+        free(picture.pixels);
+        break;
+    }
     return rc;
 }
 

@@ -167,12 +167,24 @@ typedef struct {
     int width, height;
 } wj_picture;
 
+typedef enum {
+    WJ_PHOTO_DONE,
+    WJ_PHOTO_NO_WINDOW,         /* none fits */
+    WJ_PHOTO_HUNG,              /* the program did not answer in time */
+    WJ_PHOTO_BUSY,              /* the program answers, but Windows did not draw its window in time */
+    WJ_PHOTO_FAILED             /* *err says why */
+} wj_photo;
+
 /* Photograph the topmost visible window of this job on `desktop` (NULL: the
  * caller's) whose class and title fit; NULL accepts any. The class is compared
- * without regard to case, the title is a pattern for string match. 1: done; 0:
- * there is no such window; -1: *err says why not. */
-int wj_photograph(wj_job *job, wj_desktop *desktop, const wchar_t *window_class, const char *title,
-                  wj_picture *picture, const char **err);
+ * without regard to case, the title is a pattern for string match.
+ *
+ * The window manager of Windows composes the picture, as it does for the screen. It
+ * can be held up for many seconds by programs that have nothing to do with this one.
+ * With `by_program` it is not needed: the program draws its window itself. Then what
+ * is drawn with DirectX is missing, and the title bar is not that of the screen. */
+wj_photo wj_photograph(wj_job *job, wj_desktop *desktop, const wchar_t *window_class, const char *title,
+                       int by_program, unsigned long patience_ms, wj_picture *picture, const char **err);
 
 /* ---- born-in-job launch (winjob_launch.c) ------------------------------ */
 
