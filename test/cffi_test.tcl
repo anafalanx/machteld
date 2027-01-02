@@ -188,7 +188,30 @@ proc declarations {dll} {
             list [::Packed size -vlacount 3] [::Packed frombinary [::Packed tobinary {n 2 v {1 -2}}]]
         } {13 {n 2 v {1 -2}}}
         {a packed structure that ends in such a structure} {::PackedPart size -vlacount 3} 17
-        {a packed structure by value} {$dll function FixtureShort2 int {v struct.Packed}} {error *}
+        {structures that pass by reference only: packed, with an array, text or a UUID, or around one of these} {
+            cffi::Struct create ::Tight {a uchar b int} -pack 1
+            cffi::Struct create ::Numbers {v int[2]}
+            cffi::Struct create ::Text {t chars[4]}
+            cffi::Struct create ::Ident {id uuid}
+            cffi::Struct create ::Around {text struct.Text}
+            lmap {type fields} {
+                Tight {a 1 b 2} Numbers {v {1 2}} Text {t abc} Ident {id 01020304-0506-0708-090a-0b0c0d0e0f00} Around {text {t abc}}
+            } {
+                $dll function {FixtureUntouched FixtureRead} int [list v [list struct.$type byref] other {pointer nullok}]
+                set tried [list [FixtureRead $fields NULL]]
+                foreach {returns parameters arguments} [list int [list v struct.$type] [list $fields] struct.$type {} {}] {
+                    lappend tried [catch {$dll function FixtureShort2 $returns $parameters; FixtureShort2 {*}$arguments}]
+                }
+                set tried
+            }
+        } {{0 1 1} {0 1 1} {0 1 1} {0 1 1} {0 1 1}}
+        {a structure whose function says that there is more than it has room for} {
+            set alone {count 2 values {1 2}}
+            set within {c 7 i {count 2 values {3 4}}}
+            FixtureReport alone 0 1000000
+            FixtureReportWithin within 1 2000000000
+            list $alone $within
+        } {{count 1000000 values {1 2}} {c 7 i {count 2000000000 values {3 4}}}}
         {a structure beyond 2 GB} {cffi::Struct create ::Huge {a uchar[2000000000] b uchar[2000000000]}} {error *too large*}
         {an array beyond 2 GB} {cffi::type size {int[1073741824]}} {error *array size*}
         {a length beyond 2 GB} {::Counted size -vlacount 1073741823} {error *too large*}
@@ -215,6 +238,21 @@ proc declarations {dll} {
         {an output that may be left out, with a variable and without} {
             list [FixtureOptional fresh pointer] $fresh [FixtureOptional {} pointer]
         } {0 {text {} name {}} 0}
+        {handles that a function disposes of: one, none, and the array left out} {
+            set handle [cffi::pointer safe [cffi::pointer make 4096 ::H]]
+            set gone [list [cffi::pointer isvalid $handle] [FixtureDispose [list $handle] 1] [cffi::pointer isvalid $handle]]
+            # Write zeros and then something else over the memory that the next
+            # call takes its arguments from.
+            set area [cffi::memory allocate 3000]
+            foreach {type text} [list {winchars[1500] multisz} [lrepeat 1400 {}] {winchars[1500]} [string repeat \u4141 1400]] {
+                foreach call {{FixtureDispose {} 0} {FixtureDisposeChanged {} 2}} {
+                    cffi::memory set $area $type $text
+                    lappend gone [{*}$call]
+                }
+            }
+            cffi::memory free $area
+            set gone
+        } {1 0 0 0 0 0 0}
         {a result shorter than its buffer} {set n 20; FixtureFill buffer n; list $buffer $n} {xx 3}
         {a list of texts as large as its buffer} {set list {ab cd}; FixtureFillMany list 60000; llength $list} 1
         {a variadic function that returns an output} {FixtureVariadic 2 {int 4} {int 5}} 9
@@ -234,6 +272,10 @@ proc declarations {dll} {
             FixtureLength int {bytes binary n int}
             {FixtureUntouched FixtureUntouched} int {record {struct.Borrowed out} text {string out}}
             {FixtureUntouched FixtureOptional} int {record {struct.Borrowed out nullifempty} pointer {pointer out}}
+            {FixtureUntouched FixtureDispose} int {handles {pointer.::H[n] dispose novaluechecks} n int}
+            {FixtureUntouched FixtureDisposeChanged} int {handles {pointer.::H[n] inout dispose nullifempty} n int}
+            FixtureReport int {counted {struct.Counted inout} field int count int}
+            {FixtureReport FixtureReportWithin} int {outer {struct.Outer inout} field int count int}
             FixtureFill int {buffer {chars[size] out} size {int inout}}
             {FixtureFillWide FixtureFillMany} int {list {winchars[n] inout multisz} n int}
             FixtureVariadic {int nonzero} {sum {int out retval} count int ...}

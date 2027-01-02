@@ -280,10 +280,10 @@
       "id": "cffi-checks",
       "appliesTo": "cffi@2.0.3",
       "kind": "machteld",
-      "reason": "Correct checks that end the process. Tcl 9 leaves clientData NULL for object commands, so every declaration that named a structure failed an assertion. The alignment assertions do not hold for packed structures, nor the argument count of a variadic function with a result parameter, nor the end mark of an array that the function shortened. Refuse sizes beyond an int, arrays of types without a size and short binary values; take bytes only from text that is bytes; leave the list of tags of pointer castable as it is; stop at the end of a full character array; read nothing where a function returned no address or left its output alone.",
+      "reason": "Correct checks that end the process. Tcl 9 leaves clientData NULL for object commands, so every declaration that named a structure failed an assertion. The alignment assertions do not hold for packed structures, nor the argument count of a variadic function with a result parameter, nor the end mark of an array that the function shortened, nor the array of pointers to dispose of when it is left out or has no elements. Refuse sizes beyond an int, arrays of types without a size and short binary values; take bytes only from text that is bytes; leave the list of tags of pointer castable as it is; stop at the end of a full character array and of the structure that was passed; read nothing where a function returned no address or left its output alone.",
       "regression": "test/cffi_test.tcl",
       "file": "patches/cffi-2.0.3-checks.patch",
-      "sha256": "b062575bd23315de117fd86bbd1d47a475a7ef9aa55946d65c19f580c6ee6188",
+      "sha256": "49733d9130b383794e7c1758ed82290d4539dcb5c9b6006d46eedb230823b8f7",
       "targets": [
         {
           "target": "tclh-6afd30630d13404cfe5ea49de7018f2c30dd9e30/include/tclhEncodingImpl.c",
@@ -303,7 +303,12 @@
         {
           "target": "tcl-cffi-2.0.3/generic/tclCffiFunction.c",
           "beforeSha256": "fe523838117e99a6568524805e0c410338c4c39ca627e6f0fd3b6691581e6031",
-          "afterSha256": "446bca820cf88ba75ffc55c50d94cdba34e34a7df915fb1a133fc363985bc412"
+          "afterSha256": "4be7a02fc895374ddfeca3262384fb998ead535a3558c1c3fc250c28a46468fa"
+        },
+        {
+          "target": "tcl-cffi-2.0.3/generic/tclCffiInt.h",
+          "beforeSha256": "5a655deefbf5cbf51acb57d3058d1c676573cb6ce9c2af94a8c2920e11e358fa",
+          "afterSha256": "fc331644e40259991884849bc8db621e3f21f892ff57657c02d2f5ccf09efb9f"
         },
         {
           "target": "tcl-cffi-2.0.3/generic/tclCffiInterface.c",
@@ -323,7 +328,7 @@
         {
           "target": "tcl-cffi-2.0.3/generic/tclCffiStruct.c",
           "beforeSha256": "0029aa410537a49709534929b95d4649a2531888068d96452d5451f3836f41bd",
-          "afterSha256": "fcea131ead54f5becec0c4df48e9826fb37d32e89a040aedd036a84676a03bc5"
+          "afterSha256": "e0f8c023cc6466479c2f215a7ab8a3fbf866719a0a0f196d90809b6928a03056"
         },
         {
           "target": "tcl-cffi-2.0.3/generic/tclCffiTypes.c",

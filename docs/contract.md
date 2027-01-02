@@ -366,9 +366,10 @@ upstream syntax. The following rules apply to the bundled build.
 - Give a Windows system DLL's bare filename, or an absolute path to the
   application's DLL. A bare name loads from System32. For an absolute
   filename, Windows searches the DLL's directory and System32 for imports.
-- Structures pass by value and by reference, alone, nested, in arrays and with
-  arrays inside. Declare them with `cffi::Struct create`. A packed structure or
-  a union passes by reference only.
+- Structures pass by reference, alone, nested, in arrays and with arrays
+  inside. They also pass by value, except for a union, a packed structure and
+  one that holds an array, text of a fixed length or a UUID. Declare them with
+  `cffi::Struct create`.
 - A declaration that is wrong in itself is a Tcl error. No check can compare it
   with the function: match each one to the native prototype, including the
   calling convention, integer widths, structure layout, pointer types, buffer

@@ -42,12 +42,16 @@ puts [PtInRect $rect {x 24 y 15}]
 
 | Declaration | The function receives |
 | --- | --- |
-| `point struct.POINT` | The structure by value, of any size |
+| `point struct.POINT` | The structure by value |
 | `rect {struct.RECT byref}` | The address of a copy that it reads |
 | `rect {struct.RECT inout}`, `rect {struct.RECT out}` | The address of a structure that it changes or fills. The argument is the name of a variable. |
 | `points {struct.POINT[n] inout} n int` | The address of `n` structures. The value is a list of dictionaries. |
 
-A field may itself be a structure, an array of structures or a character array. The last field may have as many elements as another field says: `{count int values int[count]}`. A field `{uint structsize}` gets the size of the structure when the value leaves it out. Windows' structures need no option, since cffi aligns fields as the compiler does. `-pack` is for the few that Windows packs, and packed structures and unions pass by reference only. A structure or an array is at most 2 GB.
+A field may itself be a structure, an array of structures or a character array. A field `{uint structsize}` gets the size of the structure when the value leaves it out. Windows' structures need no option, since cffi aligns fields as the compiler does. `-pack` is for the few that Windows packs. A structure or an array is at most 2 GB.
+
+Some structures pass by reference only: unions, packed ones, and those with an array, a character array or a UUID in them or in a structure inside. cffi refuses a union or a packed structure by value in the declaration, and the others at the first call.
+
+The last field may have as many elements as another field says: `{count int values int[count]}`. Such a structure passes `byref` or `inout`. When the function puts a number into `count` that is larger than the structure has room for, as functions of Windows do to ask for a larger one, the result has that number in `count` and in `values` the elements that there was room for.
 
 An `out` structure is zero before the call, so a function that fails and leaves it alone gives zeros and empty strings.
 

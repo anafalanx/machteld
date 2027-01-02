@@ -71,7 +71,17 @@
  Tcl_WideInt
  CffiGrabSystemError(const CffiTypeAndAttrs *typeAttrsP,
                      Tcl_WideInt winError)
-@@ -275,7 +283,13 @@
+@@ -88,7 +96,8 @@
+                     /* Array */
+                     int j;
+                     void **ptrArray = argsP[i].savedValue.u.ptr;
+-                    CFFI_ASSERT(ptrArray);
++                    if (ptrArray == NULL)
++                        continue; /* No elements, or the whole array left out */
+                     for (j = 0; j < nptrs; ++j) {
+                         if (ptrArray[j] != NULL)
+                             Tclh_PointerUnregister(
+@@ -275,7 +284,13 @@
                                            "String length is greater than "
                                            "specified maximum buffer size.");
          }
@@ -86,18 +96,7 @@
          return TCL_OK;
      }
  
-@@ -420,6 +434,10 @@
- 
-     flags = typeAttrsP->flags;
-     baseType = typeAttrsP->dataType.baseType;
-+    /* A function that fails can leave its output alone. What the storage held
-+     * before must not pass for a pointer then. */
-+    if (flags & CFFI_F_ATTR_OUT)
-+        memset(&argP->value, 0, sizeof(argP->value));
-     if (CffiTypeIsArray(&typeAttrsP->dataType)) {
-         switch (baseType) {
-         case CFFI_K_TYPE_BINARY:
-@@ -684,12 +702,15 @@
+@@ -684,12 +699,15 @@
  
                  if (passOutputPointerAsNull)
                      dict_size = 0;
@@ -113,22 +112,17 @@
                      /* BYREF but really a pointer so STOREARG, not STOREARGBYREF */
                      STOREARGBYVAL(CffiStoreArgPointer, ptr);
                      break;
-@@ -709,9 +730,11 @@
-                                         valueObj, 0,
-                                         structValueP, &ipCtxP->memlifo));
-             }
--            else if (typeAttrsP->dataType.u.structP->structSizeFieldIndex >= 0) {
--                CffiStructInitSizeField(typeAttrsP->dataType.u.structP,
--                                        structValueP);
-+            else {
-+                memset(structValueP, 0, needed);
-+                if (typeAttrsP->dataType.u.structP->structSizeFieldIndex >= 0)
-+                    CffiStructInitSizeField(typeAttrsP->dataType.u.structP,
-+                                            structValueP);
-             }
-             if (flags & CFFI_F_ATTR_BYREF) {
-                 argP->value.u.ptr =
-@@ -771,11 +794,14 @@
+@@ -703,6 +721,9 @@
+                                        &needed,
+                                        NULL));
+             structValueP = Tclh_LifoAlloc(&ipCtxP->memlifo, needed);
++            /* Also where no field is, as an array at the end may reach there */
++            memset(structValueP, 0, needed);
++            argP->structSize = needed;
+             if (flags & (CFFI_F_ATTR_IN | CFFI_F_ATTR_INOUT)) {
+                 CHECK(CffiStructFromObj(ipCtxP,
+                                         typeAttrsP->dataType.u.structP,
+@@ -771,11 +792,14 @@
                      memset(toP, 0, (argP->arraySize - i) * struct_size);
                  }
              }
@@ -148,7 +142,7 @@
                  }
              }
              argP->value.u.ptr = valueArray;
-@@ -785,7 +811,7 @@
+@@ -785,7 +809,7 @@
  
      case CFFI_K_TYPE_POINTER:
          if (argP->arraySize < 0) {
@@ -157,7 +151,7 @@
                  argP->value.u.ptr = NULL; /* Being paranoid */
              else {
                  CHECK(
-@@ -805,8 +831,10 @@
+@@ -805,8 +829,10 @@
                  goto pass_null_array;
              valueArray = Tclh_LifoAlloc(&ipCtxP->memlifo,
                                        argP->arraySize * sizeof(void *));
@@ -169,7 +163,7 @@
              else {
                  Tcl_Obj **valueObjList;
                  Tcl_Size i, nvalues;
-@@ -898,7 +926,9 @@
+@@ -898,7 +924,9 @@
      case CFFI_K_TYPE_BINARY:
          CFFI_ASSERT(typeAttrsP->flags & CFFI_F_ATTR_IN);
          /* Pure input but could still shimmer so copy to memlifo */
@@ -180,7 +174,7 @@
          /* If zero length, always store null pointer regardless of nullifempty */
          if (len) {
              argP->value.u.ptr = Tclh_LifoAlloc(&ipCtxP->memlifo, len);
-@@ -1083,15 +1113,16 @@
+@@ -1083,15 +1111,16 @@
          break;
  
      case CFFI_K_TYPE_CHAR_ARRAY:
@@ -200,7 +194,7 @@
              goto overRunPanic;
          }
          ret = CffiNativeValueToObj(
-@@ -1099,7 +1130,7 @@
+@@ -1099,7 +1128,7 @@
          break;
  #ifdef _WIN32
      case CFFI_K_TYPE_WINCHAR_ARRAY:
@@ -209,7 +203,41 @@
              goto overRunPanic;
          }
          ret = CffiNativeValueToObj(
-@@ -1731,7 +1762,11 @@
+@@ -1112,8 +1141,16 @@
+         break;
+ 
+     case CFFI_K_TYPE_STRUCT:
+-        ret = CffiNativeValueToObj(
+-            ipCtxP, typeAttrsP, valueP->u.ptr, 0, arraySize, &valueObj);
++        /* A function with too little room can still report the full count */
++        if (arraySize < 0)
++            ret = CffiStructWithinToObj(ipCtxP,
++                                        typeAttrsP->dataType.u.structP,
++                                        valueP->u.ptr,
++                                        argP->structSize,
++                                        &valueObj);
++        else
++            ret = CffiNativeValueToObj(
++                ipCtxP, typeAttrsP, valueP->u.ptr, 0, arraySize, &valueObj);
+         break;
+ 
+     case CFFI_K_TYPE_BINARY:
+@@ -1626,8 +1663,12 @@
+     argsP = (CffiArgument *)Tclh_LifoAlloc(
+         &ipCtxP->memlifo, callP->nArgs * sizeof(CffiArgument));
+     callP->argsP = argsP;
+-    for (i = 0; i < callP->nArgs; ++i)
+-        argsP[i].flags = 0; /* Mark as uninitialized */
++    /*
++     * Mark as uninitialized. What is never stored later, like the pointers to
++     * dispose of when an array is left out or the output of a function that
++     * fails, must not look like what the storage held before.
++     */
++    memset(argsP, 0, callP->nArgs * sizeof(CffiArgument));
+ #ifdef CFFI_USE_LIBFFI
+     callP->argValuesPP = (void **)Tclh_LifoAlloc(
+         &ipCtxP->memlifo, callP->nArgs * sizeof(void *));
+@@ -1731,7 +1772,11 @@
                  &actualCount)
              != TCL_OK)
              goto cleanup_and_error;
@@ -222,7 +250,7 @@
  
          argsP[i].typeAttrsP = typeAttrsP;
          argsP[i].arraySize = (int) actualCount;
-@@ -1781,7 +1816,7 @@
+@@ -1781,7 +1826,7 @@
      Tclh_LifoMark mark;
      CffiResult ret = TCL_OK;
      CffiResult fnCheckRet = TCL_OK; /* Whether function return check passed */
@@ -231,7 +259,7 @@
  
      CFFI_ASSERT(ip == ipCtxP->interp);
  
-@@ -1937,9 +1972,8 @@
+@@ -1937,9 +1982,8 @@
           * within objv[]. i is start of varargs within argObjs[].
           */
          if (nVarArgs) {
@@ -243,7 +271,7 @@
                  CFFI_ASSERT(j < objc);
                  Tcl_Obj **typeAndValueObj;
                  Tcl_Size n;
-@@ -1949,7 +1983,7 @@
+@@ -1949,7 +1993,7 @@
                       * CffiLibInitProtoCif above */
                      Tclh_ErrorInvalidValue(
                          ip,
@@ -252,7 +280,7 @@
                          "A vararg must be a type and value pair.");
                      goto pop_and_error;
                  }
-@@ -2004,7 +2038,7 @@
+@@ -2004,7 +2048,7 @@
          CffiValue cretval; /* Actual C function result */                      \
          if (protoP->returnType.typeAttrs.flags & CFFI_F_ATTR_BYREF) {          \
              type_ *p = CffiCallPointerFunc(&callCtx);                          \
@@ -261,7 +289,7 @@
                  cretval.u.fld_ = *p;                                           \
              else {                                                             \
                  fnCheckRet = Tclh_ErrorInvalidValue(                           \
-@@ -2089,7 +2123,7 @@
+@@ -2089,7 +2133,7 @@
          pointer = CffiCallPointerFunc(&callCtx);
          SAVEERROR();
          if (protoP->returnType.typeAttrs.flags & CFFI_F_ATTR_BYREF) {
@@ -270,7 +298,7 @@
                  pointer = *(void **)pointer; /* By ref so dereference */
              else {
                  fnCheckRet = Tclh_ErrorInvalidValue(
-@@ -2098,6 +2132,9 @@
+@@ -2098,6 +2142,9 @@
                  break;
              }
          }
@@ -280,7 +308,7 @@
          /* Do check IMMEDIATELY so as to not lose GetLastError */
          fnCheckRet = CffiCheckPointer(
              ip, &protoP->returnType.typeAttrs, pointer, &sysError);
-@@ -2151,6 +2188,8 @@
+@@ -2151,6 +2198,8 @@
          if (protoP->returnType.typeAttrs.flags & CFFI_F_ATTR_BYREF) {
              pointer = CffiCallPointerFunc(&callCtx);
              SAVEERROR();
@@ -289,6 +317,28 @@
              fnCheckRet = CffiCheckPointer(
                  ip, &protoP->returnType.typeAttrs, pointer, &sysError);
              CffiPointerArgsDispose(ipCtxP, callCtx.nArgs, callCtx.argsP, fnCheckRet);
+--- a/tcl-cffi-2.0.3/generic/tclCffiInt.h
++++ b/tcl-cffi-2.0.3/generic/tclCffiInt.h
+@@ -532,6 +532,7 @@
+     int arraySize;      /* For arrays, stores the actual size of an
+                            array parameter, > 0 for arrays, < 0  for scalars.
+                            Should never be 0. */
++    int structSize;     /* Number of bytes passed for a single struct */
+     int flags;
+ #define CFFI_F_ARG_INITIALIZED 0x1
+ #define CFFI_F_IGNORE_OUTPUT 0x2 /* Do not store output variable */
+@@ -733,6 +734,11 @@
+                            const CffiStruct *structP,
+                            void *valueP,
+                            Tcl_Obj **valueObjP);
++CffiResult CffiStructWithinToObj(CffiInterpCtx *ipCtxP,
++                                 const CffiStruct *structP,
++                                 void *valueP,
++                                 int nBytes,
++                                 Tcl_Obj **valueObjP);
+ CffiResult
+ CffiStructObjDefault(CffiInterpCtx *ipCtxP, CffiStruct *structP, void *valueP);
+ 
 --- a/tcl-cffi-2.0.3/generic/tclCffiInterface.c
 +++ b/tcl-cffi-2.0.3/generic/tclCffiInterface.c
 @@ -59,7 +59,7 @@
@@ -593,7 +643,76 @@
      }
  
      /*
-@@ -1565,10 +1573,10 @@
+@@ -1383,6 +1391,23 @@
+                 void *valueP,
+                 Tcl_Obj **valueObjP)
+ {
++    return CffiStructWithinToObj(ipCtxP, structP, valueP, INT_MAX, valueObjP);
++}
++
++/* Function: CffiStructWithinToObj
++ * Like CffiStructToObj for a struct whose storage is known to end.
++ *
++ * Parameters:
++ * nBytes - size of the storage at valueP. A variable length array is read as
++ *    far as its elements lie within, whatever the field with the count says.
++ */
++CffiResult
++CffiStructWithinToObj(CffiInterpCtx *ipCtxP,
++                      const CffiStruct *structP,
++                      void *valueP,
++                      int nBytes,
++                      Tcl_Obj **valueObjP)
++{
+     int i;
+     Tcl_Obj *valueObj;
+     int ret;
+@@ -1401,23 +1426,34 @@
+     valueObj = Tcl_NewListObj(structP->nFields, NULL);
+     for (i = 0; i < structP->nFields; ++i) {
+         const CffiField *fieldP = &structP->fields[i];
++        const CffiType *typeP = &fieldP->fieldType.dataType;
+         Tcl_Obj *fieldObj;
+         int count;
+-        if (CffiTypeIsVLA(&fieldP->fieldType.dataType)) {
++        int nFieldBytes = nBytes - (int)fieldP->offset;
++        if (CffiTypeIsVLA(typeP)) {
+             count = CffiStructGetDynamicCountNative(ipCtxP, structP, valueP);
+             if (count < 0)
+-                return TCL_ERROR;
++                goto error_return;
++            if (count > nFieldBytes / typeP->baseTypeSize)
++                count = nFieldBytes / typeP->baseTypeSize;
+         } else {
+-            count = fieldP->fieldType.dataType.arraySize;
++            count = typeP->arraySize;
+         }
+         /* fields other than last cannot be dynamic size */
+-        CFFI_ASSERT((i == structP->nFields - 1) || ! CffiTypeIsVLA(&fieldP->fieldType.dataType));
+-        ret = CffiNativeValueToObj(ipCtxP,
+-                                   &fieldP->fieldType,
+-                                   fieldP->offset + (char *)valueP,
+-                                   0,
+-                                   count,
+-                                   &fieldObj);
++        CFFI_ASSERT((i == structP->nFields - 1) || ! CffiTypeIsVLA(typeP));
++        if (count < 0 && typeP->baseType == CFFI_K_TYPE_STRUCT)
++            ret = CffiStructWithinToObj(ipCtxP,
++                                        typeP->u.structP,
++                                        fieldP->offset + (char *)valueP,
++                                        nFieldBytes,
++                                        &fieldObj);
++        else
++            ret = CffiNativeValueToObj(ipCtxP,
++                                       &fieldP->fieldType,
++                                       fieldP->offset + (char *)valueP,
++                                       0,
++                                       count,
++                                       &fieldObj);
+         if (ret != TCL_OK)
+             goto error_return;
+         Tcl_ListObjAppendElement( ip, valueObj, fieldP->nameObj);
+@@ -1565,10 +1601,10 @@
  
      CHECK(CffiStructSizeForVLACount(
          structCtxP->ipCtxP, structP, vlaCount, &structSize, NULL));
@@ -606,7 +725,7 @@
  
      if (Tclh_PointerRegister(ip,
                               structCtxP->ipCtxP->tclhCtxP,
-@@ -2461,7 +2469,9 @@
+@@ -2461,7 +2497,9 @@
      Tcl_Obj *resultObj;
      CffiStruct *structP = structCtxP->structP;
  
@@ -617,7 +736,7 @@
      if (objc == 4)
          CHECK(Tclh_ObjToUInt(ip, objv[3], &offset));
      else
-@@ -2618,7 +2628,9 @@
+@@ -2618,7 +2656,9 @@
      CFFI_ASSERT(objc == 4);
      CFFI_ASSERT(CffiStructIsUnion(structP));
  
@@ -628,7 +747,7 @@
      if (len < structP->size)
          return Tclh_ErrorInvalidValue(
              ip, objv[2], "Union binary value is truncated.");
-@@ -2782,7 +2794,7 @@
+@@ -2782,7 +2822,7 @@
          goto notfound;
  
      CffiStructCmdCtx *structCtxP;

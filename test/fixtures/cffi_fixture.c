@@ -97,6 +97,14 @@ __declspec(dllexport) int FixtureCounted(Counted *c)
     return sum;
 }
 
+/* Some functions of Windows say how many elements there are also when the
+ * structure that they got has no room for them. */
+__declspec(dllexport) int FixtureReport(int *fields, int field, int count)
+{
+    fields[field] = count;
+    return 0;
+}
+
 /* Functions as they occur in Windows: one that leaves its outputs alone when
  * it fails, one that reports how much it wrote, and one that returns a
  * pointer value that stands for failure. */
